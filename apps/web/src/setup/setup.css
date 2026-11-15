@@ -1,0 +1,475 @@
+/* First-run setup in the Paper look. Tokens come from.ui-studio. */
+.ui-setup {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  height: auto;
+  overflow-y: auto;
+}
+.ui-setup h1,
+.ui-setup h2 {
+  font-family: var(--serif);
+  font-weight: 600;
+  margin: 0;
+}
+.ui-setup a {
+  color: var(--accent);
+}
+.ui-setup .su-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 28px;
+}
+.ui-setup .su-top b {
+  font: 600 15px var(--serif);
+}
+.ui-setup .su-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--text);
+  color: var(--bg);
+  display: grid;
+  place-items: center;
+  font: 600 15px/1 var(--serif);
+}
+.ui-setup .su-progress {
+  flex: 1;
+  max-width: 360px;
+  margin-left: auto;
+  margin-right: 60px;
+  display: grid;
+  gap: 6px;
+}
+.ui-setup .su-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--line-soft);
+  overflow: hidden;
+}
+.ui-setup .su-bar i,
+.ui-setup .su-prep i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s;
+}
+.ui-setup .su-progress span {
+  font-size: 12px;
+  color: var(--faint);
+  text-align: right;
+}
+.ui-setup .su-leave {
+  margin-left: 0;
+}
+.ui-setup .su-main {
+  flex: 1;
+  display: grid;
+  place-items: start center;
+  padding: 24px 24px 60px;
+}
+.ui-setup .su-step {
+  width: 100%;
+  max-width: 560px;
+  animation: su-fade 0.35s ease both;
+}
+.ui-setup .su-step h1 {
+  font-size: 28px;
+  line-height: 1.25;
+  margin-bottom: 10px;
+}
+.ui-setup .su-step h1:focus {
+  outline: none;
+}
+.ui-setup .su-step h2 {
+  font-size: 15px;
+  margin-bottom: 8px;
+}
+.ui-setup .su-lead {
+  font: 17px/1.6 var(--serif);
+  color: var(--text);
+  margin: 0 0 22px;
+}
+.ui-setup .su-muted {
+  color: var(--muted);
+}
+.ui-setup .su-faint {
+  color: var(--faint);
+}
+.ui-setup .su-optional {
+  color: var(--faint);
+  font: 400 15px var(--sans);
+}
+.ui-setup .su-nav {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 26px;
+  flex-wrap: wrap;
+}
+.ui-setup .su-sp {
+  flex: 1;
+}
+.ui-setup .su-row {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+/* buttons */
+.ui-setup .su-btn {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px 16px;
+  border-radius: 9px;
+  font: 500 13.5px var(--sans);
+  cursor: pointer;
+}
+.ui-setup .su-btn:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+.ui-setup .su-btn.primary {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+}
+.ui-setup .su-btn.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.ui-setup .su-btn.quiet:hover:not(:disabled) {
+  color: var(--text);
+}
+.ui-setup .su-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ui-setup .su-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.ui-setup :is(.su-btn, .su-link, input, .su-ideas button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* cards, fields, notes */
+.ui-setup .su-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+.ui-setup .su-field {
+  display: grid;
+  gap: 6px;
+}
+.ui-setup .su-field label,
+.ui-setup .su-label {
+  font-weight: 500;
+}
+.ui-setup .su-field small {
+  color: var(--muted);
+}
+.ui-setup .su-gap {
+  margin-top: 12px;
+}
+.ui-setup input[type='text'],
+.ui-setup input[type='password'],
+.ui-setup input[type='search'] {
+  font: 14px var(--sans);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 12px;
+  width: 100%;
+}
+.ui-setup input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.ui-setup .su-err-text {
+  color: var(--danger) !important;
+}
+.ui-setup .su-warn-text {
+  color: var(--warn);
+}
+.ui-setup .su-ok-text {
+  color: var(--accent);
+}
+.ui-setup .su-note {
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  margin-top: 10px;
+}
+.ui-setup .su-note.ok {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.ui-setup .su-note.warn {
+  background: var(--warn-soft);
+  color: var(--text);
+}
+.ui-setup .su-note.err {
+  background: var(--danger-soft, color-mix(in srgb, var(--danger) 12%, var(--surface)));
+  color: var(--text);
+  border-left: 3px solid var(--danger);
+}
+.ui-setup .su-good {
+  margin-top: 12px;
+}
+.ui-setup .su-tip {
+  font-size: 13px;
+}
+
+/* step 0 */
+.ui-setup .su-check {
+  list-style: none;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+.ui-setup .su-check li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.ui-setup .su-check .x {
+  color: var(--danger);
+}
+.ui-setup .su-check .v {
+  color: var(--accent);
+}
+
+/* step 1 */
+.ui-setup .su-points p {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin: 0 0 10px;
+}
+.ui-setup .su-points p:last-child {
+  margin: 0;
+}
+
+/* step 2 */
+.ui-setup .su-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ui-setup .su-cols ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.ui-setup .su-cols li {
+  margin: 4px 0;
+}
+
+/* step 3 */
+.ui-setup .su-disk {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 12px;
+  font-size: 13.5px;
+  margin: 0 0 4px;
+}
+.ui-setup .su-disk dt {
+  color: var(--muted);
+}
+.ui-setup .su-disk dd {
+  margin: 0;
+}
+.ui-setup .su-prep {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--line-soft);
+  overflow: hidden;
+  margin: 16px 0 6px;
+}
+.ui-setup .su-prep-msg {
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 20px;
+}
+
+/* steps 4 and 5 */
+.ui-setup .su-keyrow {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.ui-setup .su-saved {
+  padding: 9px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 9px;
+  color: var(--muted);
+}
+.ui-setup .su-result {
+  min-height: 8px;
+}
+.ui-setup .su-models {
+  border: 0;
+  padding: 0;
+  margin: 14px 0 0;
+  display: grid;
+  gap: 8px;
+}
+.ui-setup .su-models > .su-link {
+  justify-self: start;
+}
+.ui-setup .su-models legend {
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-bottom: 8px;
+  padding: 0;
+}
+.ui-setup .su-model {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.ui-setup .su-model:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.ui-setup .su-model input {
+  accent-color: var(--accent);
+}
+.ui-setup .su-model b {
+  display: block;
+}
+.ui-setup .su-model small {
+  color: var(--muted);
+  display: block;
+}
+.ui-setup .su-price {
+  display: grid;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: right;
+  max-width: 150px;
+}
+
+/* step 6 */
+.ui-setup .su-money {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ui-setup .su-money input {
+  font-size: 18px !important;
+}
+
+/* step 8 */
+.ui-setup .su-summary {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+.ui-setup .su-summary > div {
+  display: grid;
+  grid-template-columns: 140px 1fr auto;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.ui-setup .su-summary dt {
+  color: var(--muted);
+}
+.ui-setup .su-summary dd {
+  margin: 0;
+}
+.ui-setup .su-ideas {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+.ui-setup .su-ideas button {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 6px 12px;
+  cursor: pointer;
+  color: var(--text);
+  font: 13px var(--sans);
+}
+.ui-setup .su-ideas button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@keyframes su-fade {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-setup .su-step {
+    animation: none;
+  }
+  .ui-setup .su-bar i,
+  .ui-setup .su-prep i {
+    transition: none;
+  }
+}
+@media (max-width: 620px) {
+  .ui-setup .su-cols,
+  .ui-setup .su-money {
+    grid-template-columns: 1fr;
+  }
+  .ui-setup .su-progress {
+    display: none;
+  }
+  .ui-setup .su-summary > div {
+    grid-template-columns: 1fr auto;
+  }
+  .ui-setup .su-summary dt {
+    grid-column: 1 / -1;
+  }
+}
+
+/* banners in the app when setup left something for later (FS-Q4, FS-Q5) */
+.ui-studio .st-setup-banner {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: 13px;
+}
+.ui-studio .st-setup-banner button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

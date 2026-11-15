@@ -1,0 +1,404 @@
+/**
+ * HTTP + SSE layer. Local-only guard: Host and Origin checks (R15).
+ */
+import {
+  ApplyChangesRequest,
+  ApprovalStatus,
+  GrantFolderRequest,
+  CreateConversationRequest,
+  DecideApprovalRequest,
+  PROTOCOL_VERSION,
+  SendMessageRequest,
+  UpdateConversationRequest,
+  type ApiError,
+  type ApiErrorCode,
+  type AppSettings,
+  type BudgetTotals,
+  type ConversationEvent,
+  type ListEvent,
+} from '@alexagent/protocol';
+import { Hono, type Context } from 'hono';
+import { streamSSE, type SSEStreamingApi } from 'hono/streaming';
+import { ZodError } from 'zod';
+import type { ApprovalService } from '../approvals/service.ts';
+import { BudgetExceeded } from '../conversations/budget.ts';
+import { Refused } from '../conversations/errors.ts';
+import {
+  clearSessionCookie,
+  cookieOf,
+  LAUNCH_PARAM,
+  OPEN_AGAIN,
+  SESSION_COOKIE,
+  sessionCookie,
+  type LaunchAuth,
+} from './auth.ts';
+import { Conflict, NotFound, type ConversationService } from '../conversations/service.ts';
+import type { WorkspaceService } from '../conversations/workspace.ts';
+import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
+import { CheckpointError, type CheckpointService } from '../tools/checkpoints/service.ts';
+import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
+import { redactedJson } from '../runtime/log.ts';
+import { addReleaseRoutes, type ReleaseDeps } from './release-routes.ts';
+
+export type HttpDeps = {
+  service: ConversationService;
+  pool: HarnessPool;
+  approvals: ApprovalService;
+  workspace: WorkspaceService;
+  checkpoints: CheckpointService;
+  sandbox: SandboxFeed;
+  port: number;
+  devOrigin?: string | undefined;
+  heartbeatMs?: number;
+  /** The launch secret and sessions (R15). Absent only in tests of other layers. */
+  auth?: LaunchAuth;
+  settings: () => AppSettings;
+  /** Stored settings, keys, AI services and setup. Absent in some layer tests. */
+  release?: ReleaseDeps;
+};
+
+function fail(
+  status: 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503,
+  code: ApiErrorCode,
+  message: string,
+  budget?: BudgetTotals,
+) {
+  const body: ApiError = { error: { code, message, ...(budget ? { budget } : {}) } };
+  return Response.json(body, { status });
+}
+
+function allowedLists(port: number, devOrigin: string | undefined) {
+  const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const origins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  if (devOrigin) {
+    const u = new URL(devOrigin);
+    for (const name of ['localhost', '127.0.0.1']) {
+      hosts.add(`${name}:${u.port}`);
+      origins.add(`${u.protocol}//${name}:${u.port}`);
+    }
+  }
+  return { hosts, origins };
+}
+
+export function createHttpApp(deps: HttpDeps): Hono {
+  const { service, pool, approvals, workspace, checkpoints, sandbox } = deps;
+  const heartbeatMs = deps.heartbeatMs ?? 15_000;
+  const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
+  const app = new Hono();
+
+  // nothing from the agent can run as script; no third-party content.
+  app.use('*', async (c, next) => {
+    await next();
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+  });
+
+  // Open, so a launcher can tell the server is up; it says nothing about your conversations.
+  app.get('/healthz', (c) => c.json({ ok: true, openConversations: pool.openCount() }));
+
+  // Other websites and other devices must not drive the agent.
+  app.use('/api/*', async (c, next) => {
+    const host = c.req.header('host');
+    if (!host || !hosts.has(host)) return fail(403, 'forbidden', 'Unexpected Host header');
+    const origin = c.req.header('origin');
+    if (origin ? !origins.has(origin) : c.req.method !== 'GET') {
+      return fail(403, 'forbidden', 'Unexpected or missing Origin header');
+    }
+    await next();
+  });
+
+  // R15, D13: only the browser that opened this launch's link may use the app.
+  app.use('*', async (c, next) => {
+    if (!deps.auth) return next();
+    const url = new URL(c.req.url);
+    const offered = url.searchParams.get(LAUNCH_PARAM);
+    if (offered !== null && c.req.method === 'GET') {
+      const host = c.req.header('host');
+      if (!host || !hosts.has(host)) return fail(403, 'forbidden', 'Unexpected Host header');
+      const token = deps.auth.exchange(offered);
+      const existing = cookieOf(c.req.header('cookie'), SESSION_COOKIE);
+      c.header('Cache-Control', 'no-store');
+      if (token) c.header('Set-Cookie', sessionCookie(token, deps.auth.sessionIdleMs));
+      else if (existing && deps.auth.isSession(existing, true))
+        c.header('Set-Cookie', sessionCookie(existing, deps.auth.sessionIdleMs));
+      else return c.text(OPEN_AGAIN, 401);
+      return c.redirect('/', 302);
+    }
+    const token = cookieOf(c.req.header('cookie'), SESSION_COOKIE);
+    const stream =
+      url.pathname === '/api/events' || /^\/api\/conversations\/[^/]+\/events$/.test(url.pathname);
+    // Static assets and SSE reconnects must not keep an unattended tab signed in.
+    const counted =
+      !stream &&
+      (url.pathname.startsWith('/api/') ||
+        (c.req.method === 'GET' && !url.pathname.startsWith('/assets/')));
+    c.header('Cache-Control', 'no-store');
+    if (deps.auth.isSession(token, counted)) {
+      if (counted && token) c.header('Set-Cookie', sessionCookie(token, deps.auth.sessionIdleMs));
+      return next();
+    }
+    if (url.pathname.startsWith('/api/')) return fail(401, 'unauthorized', OPEN_AGAIN);
+    return c.text(OPEN_AGAIN, 401);
+  });
+
+  app.onError((error) => {
+    if (error instanceof ZodError)
+      return fail(400, 'bad_request', error.issues.map((i) => i.message).join('; '));
+    if (error instanceof SyntaxError) return fail(400, 'bad_request', 'Body must be JSON');
+    if (error instanceof NotFound) return fail(404, 'not_found', error.message);
+    if (error instanceof Conflict) return fail(409, 'conflict', error.message);
+    if (error instanceof Refused) return fail(422, 'refused', error.message);
+    if (error instanceof BudgetExceeded)
+      return fail(429, 'budget_exceeded', error.message, error.totals);
+    if (error instanceof CheckpointError) return fail(500, 'internal', error.message);
+    if (error instanceof ConversationBroken) return fail(503, 'cant_open', error.message);
+    console.error(redactedJson({ error: String(error) }));
+    return fail(500, 'internal', 'Something went wrong');
+  });
+
+  app.post('/api/sessions/revoke-all', (c) => {
+    deps.auth?.revokeAll();
+    c.header('Set-Cookie', clearSessionCookie);
+    return c.body(null, 204);
+  });
+
+  // The models a conversation can switch to now, with labels and prices.
+  app.get('/api/models', (c) => {
+    const models = deps.settings().models;
+    return c.json(deps.release ? deps.release.registry.describe(models) : []);
+  });
+
+  if (deps.release) addReleaseRoutes(app, deps.release);
+
+  // What this launch offers (models, whether web search is set up, limits). Never a key.
+  app.get('/api/settings', (c) => c.json(deps.settings()));
+
+  app.get('/api/conversations', (c) => c.json(service.list()));
+
+  app.post('/api/conversations', async (c) => {
+    const body = CreateConversationRequest.parse(await c.req.json().catch(() => ({})));
+    return c.json(service.create(body), 201);
+  });
+
+  app.get('/api/conversations/:id', (c) => c.json(service.get(c.req.param('id'))));
+
+  app.patch('/api/conversations/:id', async (c) => {
+    const body = UpdateConversationRequest.parse(await c.req.json());
+    return c.json(await service.update(c.req.param('id'), body));
+  });
+
+  app.delete('/api/conversations/:id', async (c) => {
+    await service.delete(c.req.param('id'));
+    return c.body(null, 204);
+  });
+
+  app.post('/api/conversations/:id/messages', async (c) => {
+    const body = SendMessageRequest.parse(await c.req.json());
+    return c.json(await service.send(c.req.param('id'), body), 202);
+  });
+
+  app.post('/api/conversations/:id/abort', async (c) => {
+    await service.abort(c.req.param('id'));
+    return c.body(null, 204);
+  });
+
+  // ----- approvals -----
+
+  app.get('/api/conversations/:id/approvals', (c) => {
+    const id = c.req.param('id');
+    service.get(id); // 404 for an unknown conversation
+    const raw = c.req.query('status');
+    const status = raw === undefined ? undefined : ApprovalStatus.parse(raw);
+    return c.json(approvals.list(id, status));
+  });
+
+  // The only way to approve (invariant 7): a person, through this route.
+  app.post('/api/approvals/:approvalId', async (c) => {
+    const body = DecideApprovalRequest.parse(await c.req.json());
+    return c.json(await approvals.decide(c.req.param('approvalId'), body));
+  });
+
+  // ----- folder, finish, review, apply, undo points -----
+
+  app.post('/api/conversations/:id/folder', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    const body = GrantFolderRequest.parse(await c.req.json());
+    return c.json(await workspace.grant(id, body.path));
+  });
+
+  app.post('/api/conversations/:id/finish', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    return c.json(await workspace.finish(id));
+  });
+
+  app.get('/api/conversations/:id/changes', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    return c.json(await workspace.changes(id));
+  });
+
+  app.post('/api/conversations/:id/changes/apply', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    const body = ApplyChangesRequest.parse(await c.req.json());
+    return c.json(await workspace.apply(id, body.version));
+  });
+
+  // the Pause button. 202: a pause asked during a command happens when it ends.
+  app.post('/api/conversations/:id/sandbox/pause', (c) => {
+    const id = c.req.param('id');
+    service.get(id); // 404
+    void sandbox.pause(id).catch((error: unknown) => {
+      console.error('sandbox pause failed', error);
+    });
+    return c.body(null, 202);
+  });
+
+  // (G5): Reset computer, only from your click. 204 when done; 409 while a
+  // step runs.
+  app.post('/api/conversations/:id/sandbox/reset', async (c) => {
+    const id = c.req.param('id');
+    service.get(id); // 404
+    await sandbox.reset(id);
+    return c.body(null, 204);
+  });
+
+  app.get('/api/conversations/:id/checkpoints', (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    return c.json(workspace.checkpoints(id));
+  });
+
+  app.post('/api/conversations/:id/checkpoints/:cid/restore', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    return c.json(await workspace.restore(id, c.req.param('cid')));
+  });
+
+  // ----- live updates -----
+
+  function sse(
+    c: Context,
+    run: (
+      send: (data: unknown) => void,
+      stream: SSEStreamingApi,
+      closed: Promise<void>,
+      close: () => void,
+    ) => Promise<void>,
+  ) {
+    return streamSSE(c, async (stream) => {
+      let close!: () => void;
+      const closed = new Promise<void>((resolve) => (close = resolve));
+      stream.onAbort(close);
+      const send = (data: unknown) =>
+        void stream.writeSSE({ data: JSON.stringify(data) }).catch(close);
+      const heartbeat = setInterval(() => {
+        if (deps.auth && !deps.auth.isSession(cookieOf(c.req.header('cookie'), SESSION_COOKIE))) {
+          close();
+          return;
+        }
+        void stream.write(': heartbeat\n\n').catch(close);
+      }, heartbeatMs);
+      try {
+        await run(send, stream, closed, close);
+      } finally {
+        clearInterval(heartbeat);
+      }
+    });
+  }
+
+  app.get('/api/events', (c) =>
+    sse(c, async (send, _stream, closed) => {
+      const unsubscribe = service.subscribe((e: ListEvent) => send(e));
+      send({ type: 'snapshot', conversations: service.list() } satisfies ListEvent);
+      await closed;
+      unsubscribe();
+    }),
+  );
+
+  app.get('/api/conversations/:id/events', (c) => {
+    const id = c.req.param('id');
+    service.get(id); // 404 before the stream starts
+    return sse(c, async (send, _stream, closed, close) => {
+      const emit = (e: ConversationEvent) => send(e);
+      const unsubDeleted = service.onDeleted(id, () => {
+        emit({ type: 'deleted' });
+        close();
+      });
+      const unsubList = service.subscribe((e) => {
+        if (e.type === 'upsert' && e.conversation.id === id)
+          emit({ type: 'conversation', conversation: e.conversation });
+      });
+      // Approvals that change before the snapshot is sent are already in it; later ones follow.
+      let snapshotSent = false;
+      const unsubApprovals = approvals.subscribe(id, (approval) => {
+        if (snapshotSent) emit({ type: 'approval', approval });
+      });
+      const unsubCheckpoints = checkpoints.subscribe(id, (checkpoint) =>
+        emit({ type: 'checkpoint', checkpoint }),
+      );
+      // Changes before the snapshot are already in it (`snapshot.sandbox`); later ones follow.
+      const unsubSandbox = sandbox.subscribe(id, (view) => {
+        if (snapshotSent) emit({ type: 'sandbox', sandbox: view });
+      });
+      let lease: Awaited<ReturnType<HarnessPool['lease']>> | undefined;
+      let stopWatch: (() => Promise<void>) | undefined;
+      try {
+        lease = await pool.lease(id);
+        const sent = new Set<string>();
+        let lastLive = '';
+        let first = true;
+        stopWatch = await lease.harness.watch((view) => {
+          const liveKey = JSON.stringify([view.live, view.queued]);
+          if (first) {
+            first = false;
+            for (const item of view.items) sent.add(item.id);
+            lastLive = liveKey;
+            emit({
+              type: 'snapshot',
+              protocolVersion: PROTOCOL_VERSION,
+              conversation: service.get(id),
+              items: view.items,
+              hasEarlier: view.hasEarlier,
+              live: view.live,
+              queued: view.queued,
+              pendingApprovals: approvals.list(id, 'pending'),
+              sandbox: sandbox.view(id),
+            });
+            snapshotSent = true;
+            return;
+          }
+          for (const item of view.items) {
+            if (sent.has(item.id)) continue;
+            sent.add(item.id);
+            emit({ type: 'item', item });
+          }
+          if (liveKey !== lastLive) {
+            lastLive = liveKey;
+            emit({ type: 'live', live: view.live, queued: view.queued });
+          }
+        });
+      } catch (error) {
+        if (!(error instanceof ConversationBroken)) throw error;
+        emit({ type: 'conversation', conversation: service.get(id) });
+        close();
+      }
+      await closed;
+      unsubDeleted();
+      unsubList();
+      unsubApprovals();
+      unsubCheckpoints();
+      unsubSandbox();
+      await stopWatch?.().catch(() => undefined);
+      lease?.release();
+    });
+  });
+
+  return app;
+}

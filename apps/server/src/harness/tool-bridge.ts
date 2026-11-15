@@ -1,0 +1,436 @@
+/**
+ * The tool bridge: one Pi extension, `alexagent-tools`, with
+ * - Pi's built-in `read`, `write`, `edit` and `bash` (D-HA6), running in the agent's sandbox through
+ *   SandboxExecutionEnv, and
+ * - our own ToolDefinitions (none yet), run by the ToolRunner;
+ * - host tools (`web_search`, build step 4): no process, `runsIn: "none"`, replay-safe.
+ *
+ * Permission check (D-HA2, decided 2026-11-11): it runs in Pi's `beforeTool` hook, which Pi awaits
+ * before it saves the call's intent (test/dha2-permission-hook.test.ts). So:
+ * - a refused call never gets an "about to run" record and never reaches the sandbox;
+ * - if the app crashes while the check waits, Pi asks the hook again after the restart, so the check
+ * must be safe to repeat (D-HA2 for the approval case).
+ * The hook checks every tool: one it doesn't know is blocked.
+ *
+ * An allowed call's ticket is handed to the tool by Pi's call id; a tool without one refuses to run.
+ * Hook and execute run in the same task phase, so a ticket never has to survive a restart.
+ */
+import {
+  defineExtension,
+  defineTool,
+  hook,
+  ToolTask,
+  type ToolExecutionApi,
+  type ToolExecutionResult,
+  type ToolRegistration,
+} from '@earendil-works/pi-durable';
+import {
+  createBashTool,
+  createEditTool,
+  createReadTool,
+  createWriteTool,
+  DEFAULT_IMAGE_LIMITS,
+  type ImageLimits,
+  type ImageProcessor,
+} from '@earendil-works/pi-durable/tools';
+import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
+import { posix } from 'node:path';
+import type { Context } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
+import { z } from 'zod';
+import type { AllowedCall, PermissionGate } from '../approvals/gate.ts';
+import { resultText } from '../tools/result-text.ts';
+import { sandboxErrorResult, StepStopped, type ToolRunner } from '../tools/runner.ts';
+import { SandboxError } from '../tools/sandbox/contract.ts';
+import { stepSummary } from '../tools/summary.ts';
+import type { HostToolDefinition, RunsIn, ToolResult } from '../tools/types.ts';
+import {
+  isPdf,
+  PAGES_PARAMETER,
+  PDF_DESCRIPTION,
+  PDF_STRUCTURED_OUTPUT,
+  readPdf,
+  type PdfReadOptions,
+} from './pdf-read.ts';
+import { SandboxExecutionEnv } from './sandbox-env.ts';
+
+export type ToolBridgeDeps = {
+  gate: PermissionGate;
+  runner: ToolRunner;
+  /** Where the conversation's tools start inside the sandbox: its folder, or `/work`. */
+  workdirOf?: (conversationId: string) => string;
+  agentOf?: (conversationId: string) => string | undefined;
+  /** Tools that run on the host and start no process, e.g. `web_search`. */
+  hostTools?: readonly HostToolDefinition<never>[];
+  /** Prepares page pictures for the model. Default: Pi's Photon, made once. */
+  images?: () => Promise<ImageProcessor>;
+  /** PDF reading limits and paths (pdf-read.ts PDF_READ_DEFAULTS). */
+  pdf?: Partial<PdfReadOptions>;
+};
+
+let photon: Promise<ImageProcessor> | undefined;
+/** Pi's Photon image processor, shared by every conversation. */
+const defaultImages = () => (photon ??= createNodePhotonImages());
+
+/**
+ * Pi's `read` with PDF reading: the `pages` field, the description,
+ * and a program-facing schema that also allows a PDF's result (text plus several pictures).
+ */
+function readWithPdf(read: ToolRegistration): ToolRegistration {
+  const params = read.parameters as { properties?: Record<string, unknown> };
+  const original = read.structuredOutputSchema as { anyOf?: unknown[] } | undefined;
+  return {
+    ...read,
+    description: `${read.description} ${PDF_DESCRIPTION}`,
+    parameters: { ...params, properties: { ...params.properties, pages: PAGES_PARAMETER } },
+    structuredOutputSchema: {
+      anyOf: [...(original?.anyOf ?? (original ? [original] : [])), PDF_STRUCTURED_OUTPUT],
+    },
+  };
+}
+
+/** The conversation model's picture input, worked out as Pi's `read` does (dist/tools/read.js). */
+async function modelImages(
+  api: ToolExecutionApi,
+  context: Context,
+): Promise<{ vision: boolean; limits: ImageLimits }> {
+  const ref = (await api.agent(context)).model;
+  const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
+  const resize = model?.inputLimits?.images?.resize;
+  return {
+    vision: model?.input.includes('image') ?? true,
+    limits: {
+      maxWidth: resize?.maxWidth ?? DEFAULT_IMAGE_LIMITS.maxWidth,
+      maxHeight: resize?.maxHeight ?? DEFAULT_IMAGE_LIMITS.maxHeight,
+      maxBytes: resize?.maxBytes ?? DEFAULT_IMAGE_LIMITS.maxBytes,
+    },
+  };
+}
+
+/** Details shown on the step card while a step runs. */
+export type RunningDetails = { tool: string; command: string };
+
+/** What a finished built-in step stores in `details`, read by the projection. */
+export type StepDetails = {
+  status: ToolResult['status'];
+  exitCode: number | null;
+  truncated: boolean;
+  details: {
+    tool: string;
+    command: string;
+    location: RunsIn;
+    durationMs: number;
+    timeoutMs?: number;
+    sandboxNotice?: string;
+  };
+  /** `edit`'s own details (the diff). */
+  pi?: JsonValue;
+};
+
+/** What a finished host step (e.g. `web_search`) stores: the text the model saw, and its details. */
+export type StoredHostResult = {
+  status: 'ok' | 'error';
+  exitCode: null;
+  truncated: false;
+  output: string;
+  details: { tool: string; command: string; location: 'none'; durationMs: number } & Record<
+    string,
+    unknown
+  >;
+};
+
+/** "Limits": 32 KB, the end of the output. */
+export const BASH_OUTPUT_BYTES = 32 * 1024;
+const BASH_MAX_TIMEOUT_S = 60 * 60;
+
+function jsonSchema(def: { parameters: z.ZodType<never> }): object {
+  const { $schema: _ignored, ...schema } = z.toJSONSchema(def.parameters as z.ZodType) as Record<
+    string,
+    unknown
+  >;
+  return schema;
+}
+
+const refused = {
+  isError: true,
+  output: [{ type: 'text' as const, text: 'This step has no permission to run.' }],
+};
+
+/**
+ * Pi's tools read their environment from `api.env`. We hand them ours, bound to this step, by passing
+ * a view of `api` whose `env` is the sandbox's ([verify], checked in tests).
+ */
+function withEnv<T extends JsonValue>(api: ToolExecutionApi<T>, env: SandboxExecutionEnv) {
+  return new Proxy(api, {
+    get(target, prop, receiver) {
+      if (prop === 'env') return env;
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return typeof value === 'function'
+        ? (value as (...a: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
+export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
+  const tickets = new Map<string, AllowedCall>();
+  const take = (callId: string) => {
+    const t = tickets.get(callId);
+    tickets.delete(callId);
+    return t;
+  };
+  const defs = new Map(deps.runner.tools.map((d) => [d.name, d]));
+  const runsIn = new Map<string, RunsIn>(
+    [...defs.values()].map((d) => [d.name, d.runsIn] as const),
+  );
+
+  // ----- our own tools (ToolDefinition) -----
+  const own = [...defs.values()].map((def) =>
+    defineTool({
+      name: def.name,
+      description: def.description,
+      parameters: jsonSchema(def),
+      replay: 'unsafe', // invariant 4: never re-run after a crash
+      outputLimits: { maxBytes: 64 * 1024, retain: 'tail' },
+      execute: async (args, api, context) => {
+        const ticket = take(api.callId);
+        if (!ticket) return refused;
+        const parsed = def.parameters.safeParse(args);
+        const running: RunningDetails = {
+          tool: def.name,
+          command: parsed.success ? def.summary(parsed.data) : JSON.stringify(args),
+        };
+        await api.details(running, context);
+        const signal = context.abortSignal ?? new AbortController().signal;
+        const result = await deps.runner.run(ticket, { output: (c) => api.output(c), signal });
+        if (signal.aborted) throw new Error('The step was cancelled');
+        return {
+          output: [{ type: 'text', text: resultText(result) }],
+          isError: result.status !== 'ok',
+          details: result as unknown as JsonValue,
+        };
+      },
+    }),
+  );
+
+  // ----- host tools, e.g. web_search (runsIn "none", replay-safe: no side effects) -----
+  const host = (deps.hostTools ?? []).map((def) => {
+    runsIn.set(def.name, 'none');
+    return defineTool({
+      name: def.name,
+      description: def.description,
+      parameters: jsonSchema(def),
+      replay: 'safe',
+      execute: async (args, api, context) => {
+        const ticket = take(api.callId);
+        if (!ticket) return refused;
+        const started = performance.now();
+        const parsed = def.parameters.safeParse(args);
+        const command = parsed.success ? def.summary(parsed.data) : stepSummary(def.name, args);
+        const running: RunningDetails = { tool: def.name, command };
+        await api.details(running, context);
+        const signal = context.abortSignal ?? new AbortController().signal;
+        const result = parsed.success
+          ? await def.run(parsed.data, { conversationId, signal })
+          : {
+              ok: false,
+              text: `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+              details: {},
+            };
+        if (signal.aborted) throw new Error('The step was cancelled');
+        const stored: StoredHostResult = {
+          status: result.ok ? 'ok' : 'error',
+          exitCode: null,
+          truncated: false,
+          output: result.text,
+          details: {
+            tool: def.name,
+            command,
+            location: 'none',
+            durationMs: Math.round(performance.now() - started),
+            ...result.details,
+          },
+        };
+        return {
+          output: [{ type: 'text', text: result.text }],
+          isError: !result.ok,
+          details: stored as unknown as JsonValue,
+        };
+      },
+    });
+  });
+
+  // ----- Pi's built-in tools, in the sandbox -----
+  const builtins = [
+    readWithPdf(createReadTool() as unknown as ToolRegistration),
+    createWriteTool() as unknown as ToolRegistration,
+    createEditTool() as unknown as ToolRegistration,
+    createBashTool() as unknown as ToolRegistration,
+  ].map(sandboxed);
+  for (const b of builtins) runsIn.set(b.name, 'vm');
+
+  function sandboxed(tool: ToolRegistration): ToolRegistration {
+    const isBash = tool.name === 'bash';
+    const isRead = tool.name === 'read';
+    return {
+      ...tool,
+      replay: 'unsafe', // invariant 4
+      ...(isBash ? { outputLimits: { maxBytes: BASH_OUTPUT_BYTES, retain: 'tail' as const } } : {}),
+      execute: async (
+        rawArgs: unknown,
+        api: ToolExecutionApi,
+        context: Context,
+      ): Promise<ToolExecutionResult> => {
+        const ticket = take(api.callId);
+        if (!ticket) return refused;
+        const started = performance.now();
+        const signal = context.abortSignal ?? new AbortController().signal;
+        const command = stepSummary(tool.name, rawArgs);
+        let timeoutMs: number | undefined;
+        await api.details({ tool: tool.name, command } satisfies RunningDetails, context);
+        const details = (
+          status: ToolResult['status'],
+          exitCode: number | null,
+          notice: string | undefined,
+          pi?: JsonValue,
+        ): StepDetails => ({
+          status,
+          exitCode,
+          truncated: isBash ? api.retainedOutput().truncated : false,
+          details: {
+            tool: tool.name,
+            command,
+            location: 'vm',
+            durationMs: Math.round(performance.now() - started),
+            ...(timeoutMs ? { timeoutMs } : {}),
+            ...(notice ? { sandboxNotice: notice } : {}),
+          },
+          ...(pi === undefined ? {} : { pi }),
+        });
+        let notice: string | undefined;
+        try {
+          return await deps.runner.step(ticket, signal, async (box) => {
+            // Pi's bash has no default time limit: fill in the ToolRunner's (10 min; at most 60).
+            const asked = (rawArgs as { timeout?: number } | null)?.timeout;
+            const seconds = Math.min(
+              asked ?? Infinity,
+              box.defaultTimeoutMs / 1000,
+              BASH_MAX_TIMEOUT_S,
+            );
+            if (isBash) timeoutMs = seconds * 1000;
+            const args = isBash ? { ...(rawArgs as object), timeout: seconds } : rawArgs;
+            const env = new SandboxExecutionEnv(box, {
+              agentId: deps.agentOf?.(conversationId) ?? conversationId,
+              cwd: deps.workdirOf?.(conversationId) ?? '/work',
+            });
+            try {
+              // a PDF (by its content) is read here; anything else by Pi.
+              const path = (rawArgs as { path?: unknown } | null)?.path;
+              const pdfPath =
+                isRead && typeof path === 'string' ? posix.resolve(env.cwd, path) : undefined;
+              const result =
+                pdfPath !== undefined && (await isPdf(box, pdfPath))
+                  ? await (async () => {
+                      const pictures = await modelImages(api, context);
+                      return readPdf(box, pdfPath, rawArgs as { path: string }, {
+                        toolCallId: api.callId,
+                        vision: pictures.vision,
+                        imageLimits: pictures.limits,
+                        images: deps.images ?? defaultImages,
+                        ...(deps.pdf ? { options: deps.pdf } : {}),
+                      });
+                    })()
+                  : await tool.execute(args, withEnv(api, env), context);
+              notice = box.notice;
+              if (signal.aborted) throw new Error('The step was cancelled');
+              const exitCode = isBash
+                ? ((result.structuredOutput as { exitCode?: number } | undefined)?.exitCode ?? null)
+                : null;
+              const status: ToolResult['status'] = isBash
+                ? exitCode === 0
+                  ? 'ok'
+                  : 'failed'
+                : result.isError
+                  ? 'error'
+                  : 'ok';
+              return {
+                ...result,
+                ...(notice
+                  ? {
+                      diagnostics: [
+                        ...(result.diagnostics ?? []),
+                        { severity: 'info' as const, code: 'sandbox_notice', message: notice },
+                      ],
+                    }
+                  : {}),
+                details: details(status, exitCode, notice, result.details) as unknown as JsonValue,
+              };
+            } finally {
+              notice ??= box.notice;
+            }
+          });
+        } catch (error) {
+          // Cancelled by Pi (Stop, or the app closing): let Pi write the ending, so a step cut off by
+          // a restart reports `interrupted` and never runs again (invariant 4).
+          if (signal.aborted) throw error;
+          if (error instanceof StepStopped)
+            return {
+              isError: true,
+              output: [{ type: 'text', text: error.message }],
+              details: details('stopped', null, notice) as unknown as JsonValue,
+            };
+          if (error instanceof SandboxError) {
+            const mapped = sandboxErrorResult(error);
+            return {
+              isError: true,
+              output: [{ type: 'text', text: mapped.output }],
+              details: details(mapped.status, null, notice) as unknown as JsonValue,
+            };
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          if (isBash && /timed out/i.test(message))
+            return {
+              isError: true,
+              diagnostics: [
+                {
+                  severity: 'error',
+                  code: 'timeout',
+                  message: `The command took too long, so it was stopped at its time limit (${String((timeoutMs ?? 0) / 1000)} s).`,
+                },
+              ],
+              details: details('timed-out', null, notice) as unknown as JsonValue,
+            };
+          return {
+            isError: true,
+            output: [{ type: 'text', text: message }],
+            details: details('error', null, notice) as unknown as JsonValue,
+          };
+        }
+      },
+    };
+  }
+
+  return defineExtension({
+    name: 'alexagent-tools',
+    tools: [...builtins, ...own, ...host],
+    hooks: [
+      hook(ToolTask, {
+        beforeTool: async (call) => {
+          const where = runsIn.get(call.name);
+          // HA5: every tool passes the check; one we don't know is never let through.
+          if (!where) return { block: `There is no tool called ${call.name}.` };
+          const decision = await deps.gate.check({
+            conversationId,
+            toolCallId: call.id,
+            tool: call.name,
+            args: call.arguments,
+            runsIn: where,
+          });
+          if (decision.kind === 'block') return { block: decision.message };
+          tickets.set(call.id, decision.ticket);
+          return undefined;
+        },
+      }),
+    ],
+  });
+}

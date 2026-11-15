@@ -1,0 +1,438 @@
+.ui-studio .st-account {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.ui-studio .st-account-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  border-radius: 9px;
+  padding: 8px;
+  cursor: pointer;
+}
+.ui-studio .st-account-row:hover,
+.ui-studio .st-account-row[aria-expanded='true'] {
+  background: var(--line-soft);
+}
+.ui-studio .st-account-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--text);
+  color: var(--bg);
+  display: grid;
+  place-items: center;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+.ui-studio .st-account-identity {
+  display: grid;
+  min-width: 0;
+  line-height: 1.4;
+}
+.ui-studio .st-account-identity strong {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ui-studio .st-account-identity small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.ui-studio .st-account-chevron {
+  margin-left: auto;
+  color: var(--muted);
+}
+.ui-studio .st-account-dot {
+  display: inline-block;
+  height: 6px;
+  width: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 5px;
+}
+.ui-studio .st-account-dot.is-warning {
+  background: var(--warn);
+}
+.ui-studio .st-account-success {
+  color: var(--accent);
+}
+.ui-studio .st-account-warning {
+  color: var(--warn);
+}
+.ui-studio .st-account-danger {
+  color: var(--danger);
+}
+.ui-studio .st-account-muted {
+  color: var(--muted);
+  font-size: 12.5px;
+  margin: 5px 0 10px;
+}
+.ui-studio .st-account-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 330px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100dvh - 110px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  box-shadow: 0 12px 36px #0002;
+  z-index: 8;
+  padding: 5px 0;
+}
+.ui-studio .st-account-group {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.ui-studio .st-account-caption {
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ui-studio .st-account-service {
+  display: grid;
+  font-size: 13px;
+  gap: 2px;
+  margin: 6px 0;
+}
+.ui-studio .st-account-service > span {
+  font-size: 12px;
+}
+.ui-studio .st-account-menu button {
+  font: inherit;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 6px 3px;
+  border-radius: 6px;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.ui-studio .st-account-menu button:hover,
+.ui-studio .st-account-menu button:focus-visible {
+  background: var(--line-soft);
+}
+.ui-studio .st-account-menu button strong {
+  display: block;
+  font-weight: 500;
+}
+.ui-studio .st-account-menu button > span:last-child {
+  color: var(--muted);
+}
+.ui-studio .st-account-appearance {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+  margin: 5px 0;
+  font-size: 12.5px;
+}
+.ui-studio .st-account-appearance > span {
+  flex: 1;
+}
+.ui-studio .st-account-appearance button {
+  width: auto;
+  text-align: center;
+  padding: 5px 7px;
+}
+.ui-studio .st-account-appearance button[aria-checked='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ui-studio .st-account-version {
+  margin: 8px 16px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.ui-studio .st-account-meter {
+  width: 100%;
+  height: 7px;
+  display: block;
+  accent-color: var(--accent);
+}
+.ui-studio .st-account-meter::-webkit-meter-bar {
+  background: var(--line-soft);
+  border: 0;
+}
+.ui-studio .st-account-meter::-webkit-meter-optimum-value {
+  background: var(--accent);
+}
+.ui-studio .st-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.ui-studio .st-account-actions input {
+  flex: 1;
+  min-width: 140px;
+}
+.ui-studio .st-key-dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  width: min(460px, calc(100vw - 40px));
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  padding: 26px;
+  box-shadow: 0 18px 65px #0004;
+  font: 14px/1.5 var(--sans);
+}
+.ui-studio .st-key-dialog::backdrop {
+  background: #0006;
+}
+.ui-studio .st-key-dialog h2 {
+  font-size: 20px;
+  margin: 0 0 12px;
+}
+.ui-studio .st-key-dialog label {
+  display: block;
+  font-weight: 500;
+  margin-bottom: 5px;
+}
+.ui-studio .st-key-dialog a,
+.ui-studio .st-settings-screen a {
+  color: var(--accent);
+}
+.ui-studio .st-key-dialog input,
+.ui-studio .st-settings-screen input:not([type='radio']):not([type='checkbox']) {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+  min-width: 0;
+}
+.ui-studio .st-dialog-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 22px;
+}
+.ui-studio .st-settings-screen {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.ui-studio .st-settings-screen .st-header > button:last-child {
+  margin-left: auto;
+}
+.ui-studio .st-settings-body {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+}
+.ui-studio .st-settings-nav {
+  border-right: 1px solid var(--line-soft);
+  padding: 20px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ui-studio .st-settings-nav a {
+  color: var(--muted);
+  padding: 7px 10px;
+  text-decoration: none;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.ui-studio .st-settings-nav a:hover,
+.ui-studio .st-settings-nav a:focus-visible {
+  background: var(--surface);
+  color: var(--text);
+}
+.ui-studio .st-settings-content {
+  overflow: auto;
+  padding: 26px 32px 60px;
+}
+.ui-studio .st-settings-section {
+  max-width: 740px;
+  margin: 0 0 38px;
+  scroll-margin-top: 22px;
+}
+.ui-studio .st-settings-section h2 {
+  font-size: 19px;
+  font-weight: 600;
+  margin: 0 0 6px;
+}
+.ui-studio .st-settings-section h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 5px;
+}
+.ui-studio .st-settings-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 18px;
+  margin: 12px 0;
+}
+.ui-studio .st-settings-service {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.ui-studio .st-settings-service > .st-account-actions {
+  grid-column: 2;
+}
+.ui-studio .st-settings-logo {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font: 600 15px var(--serif);
+}
+.ui-studio .st-settings-models {
+  display: grid;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+}
+.ui-studio .st-settings-model {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  background: var(--bg);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 10px;
+}
+.ui-studio .st-settings-model > span {
+  flex: 1;
+}
+.ui-studio .st-settings-model small,
+.ui-studio .st-settings-details small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ui-studio .st-settings-model > small {
+  text-align: right;
+}
+.ui-studio .st-settings-field {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: end;
+  margin: 8px 0 12px;
+}
+.ui-studio .st-settings-field label,
+.ui-studio label.st-settings-field {
+  display: grid;
+  gap: 5px;
+  flex: 1;
+  font-size: 13px;
+}
+.ui-studio .st-settings-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.ui-studio .st-settings-details {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) 2fr;
+  gap: 16px;
+  font-size: 13px;
+}
+.ui-studio .st-settings-details dt {
+  color: var(--muted);
+}
+.ui-studio .st-settings-details dd {
+  margin: 0;
+}
+.ui-studio .st-settings-switch {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.ui-studio .st-settings-themes {
+  display: flex;
+  gap: 20px;
+}
+.ui-studio input[type='radio'],
+.ui-studio input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+.ui-studio .st-settings-notice {
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  background: var(--accent-soft);
+}
+.ui-studio .st-privacy-content {
+  overflow: auto;
+  padding: 28px max(24px, calc((100% - 800px) / 2)) 60px;
+}
+.ui-studio .st-privacy-content h2 {
+  font: 600 23px var(--serif);
+  margin: 25px 0 12px;
+}
+.ui-studio .st-privacy-content h2:first-child {
+  margin-top: 0;
+}
+.ui-studio .st-privacy-content p,
+.ui-studio .st-privacy-content li {
+  line-height: 1.7;
+}
+@container (max-width: 700px) {
+  .ui-studio .st-settings-body {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+  .ui-studio .st-settings-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: 0;
+    border-bottom: 1px solid var(--line-soft);
+    padding: 10px;
+  }
+  .ui-studio .st-settings-content {
+    overflow: visible;
+    padding: 20px 16px 50px;
+  }
+  .ui-studio .st-settings-columns {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}
+
+.ui-studio .st-settings-notice {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.ui-studio .st-settings-danger {
+  border-color: var(--danger);
+}
+.ui-studio .st-remove-data {
+  background: var(--danger);
+  color: var(--bg);
+}
+.ui-studio .st-account-menu button:disabled {
+  cursor: default;
+  color: var(--muted);
+}

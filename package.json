@@ -1,0 +1,47 @@
+{
+  "name": "alexagent",
+  "private": true,
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "alexagent": "apps/server/src/cli.ts"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "bun run --filter '@alexagent/server' --filter '@alexagent/web' dev",
+    "build": "bun run --filter '@alexagent/web' build",
+    "start": "bun run build && bun run --filter '@alexagent/server' start",
+    "open": "bun apps/server/src/cli.ts open",
+    "open:dev": "ALEXAGENT_DATA_DIR=\"${ALEXAGENT_DATA_DIR:-$HOME/Library/Application Support/AlexAgent Dev/data}\" bun apps/server/src/cli.ts open",
+    "setup": "bun apps/server/scripts/setup.ts",
+    "preview": "bun apps/server/scripts/preview.ts",
+    "release:branch": "bun apps/server/scripts/release-branch.ts",
+    "release:install-guard": "bun apps/server/scripts/install-push-guard.ts",
+    "image:publish": "bun apps/server/scripts/publish-image.ts",
+    "test": "bun test",
+    "typecheck": "bun run --filter '*' typecheck",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "bun run typecheck && bun run lint && bun run format:check && bun test",
+    "prepare": "lefthook install"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/bun": "1.4.4",
+    "eslint": "10.14.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.14.0",
+    "lefthook": "2.2.2",
+    "prettier": "3.10.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.2"
+  },
+  "engines": {
+    "bun": "1.4.4"
+  }
+}

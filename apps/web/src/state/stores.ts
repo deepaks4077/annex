@@ -1,0 +1,264 @@
+/**
+ * Live stores: the conversation list and one open conversation, each fed by server-sent events.
+ * React reads them through useSyncExternalStore (hooks.ts).
+ */
+import {
+  ConversationEvent,
+  ListEvent,
+  type AppSettings,
+  type ConversationSummary,
+} from '@alexagent/protocol';
+import { api, ApiFailure } from '../api.ts';
+import {
+  initialState,
+  reduce,
+  type Action,
+  type ConversationState,
+  type PendingSend,
+} from './conversation-state.ts';
+
+type Listener = () => void;
+
+class Emitter<S> {
+  protected state: S;
+  private readonly listeners = new Set<Listener>();
+  constructor(initial: S) {
+    this.state = initial;
+  }
+  get = (): S => this.state;
+  subscribe = (l: Listener): (() => void) => {
+    this.listeners.add(l);
+    return () => this.listeners.delete(l);
+  };
+  protected set(next: S): void {
+    if (next === this.state) return;
+    this.state = next;
+    for (const l of this.listeners) l();
+  }
+}
+
+// ---------- conversation list ----------
+
+export class SettingsStore extends Emitter<AppSettings | undefined> {
+  private request = 0;
+  private readonly read: () => Promise<AppSettings>;
+  constructor(read = api.settings) {
+    super(undefined);
+    this.read = read;
+  }
+  async refresh(): Promise<void> {
+    const request = ++this.request;
+    try {
+      const settings = await this.read();
+      if (request === this.request) this.set(settings);
+    } catch {
+      /* Keep the last settings while reconnecting. */
+    }
+  }
+}
+
+export type ListState = { ready: boolean; online: boolean; conversations: ConversationSummary[] };
+
+function sortList(list: ConversationSummary[]): ConversationSummary[] {
+  return [...list].sort(
+    (a, b) =>
+      b.lastActiveAt.localeCompare(a.lastActiveAt) || b.createdAt.localeCompare(a.createdAt),
+  );
+}
+
+export class ListStore extends Emitter<ListState> {
+  private source: EventSource | undefined;
+  private readonly refreshSettings: () => void;
+  private readonly makeSource: (url: string) => EventSource;
+
+  constructor(
+    refreshSettings = () => void settingsStore.refresh(),
+    makeSource = (url: string) => new EventSource(url),
+  ) {
+    super({ ready: false, online: false, conversations: [] });
+    this.refreshSettings = refreshSettings;
+    this.makeSource = makeSource;
+  }
+
+  start(): void {
+    if (this.source) return;
+    const source = this.makeSource('/api/events');
+    this.source = source;
+    source.onopen = () => {
+      this.set({ ...this.state, online: true });
+      this.refreshSettings();
+    };
+    source.onerror = () => this.set({ ...this.state, online: false });
+    source.onmessage = (m: MessageEvent<string>) => {
+      const parsed = ListEvent.safeParse(JSON.parse(m.data));
+      if (!parsed.success) return; // unknown event: ignore
+      const e = parsed.data;
+      const list = this.state.conversations;
+      if (e.type === 'snapshot')
+        this.set({ ready: true, online: true, conversations: sortList(e.conversations) });
+      else if (e.type === 'upsert')
+        this.set({
+          ...this.state,
+          conversations: sortList([
+            ...list.filter((c) => c.id !== e.conversation.id),
+            e.conversation,
+          ]),
+        });
+      else this.set({ ...this.state, conversations: list.filter((c) => c.id !== e.id) });
+    };
+  }
+
+  /** Stop reconnecting after this copy has removed its data and shut down. */
+  stop(): void {
+    this.source?.close();
+    this.source = undefined;
+  }
+
+  /** Show a change at once; the server's event confirms it. */
+  upsertLocal(c: ConversationSummary): void {
+    this.set({
+      ...this.state,
+      conversations: sortList([...this.state.conversations.filter((x) => x.id !== c.id), c]),
+    });
+  }
+
+  removeLocal(id: string): void {
+    this.set({ ...this.state, conversations: this.state.conversations.filter((c) => c.id !== id) });
+  }
+}
+
+// ---------- one conversation ----------
+
+const pendingKey = (id: string) => `alexagent.pending.${id}`;
+
+function loadPending(id: string): PendingSend[] {
+  try {
+    return JSON.parse(sessionStorage.getItem(pendingKey(id)) ?? '[]') as PendingSend[];
+  } catch {
+    return [];
+  }
+}
+
+function savePending(id: string, pending: PendingSend[]): void {
+  try {
+    if (pending.length) sessionStorage.setItem(pendingKey(id), JSON.stringify(pending));
+    else sessionStorage.removeItem(pendingKey(id));
+  } catch {
+    // storage unavailable: sends still work, they just don't survive a reload
+  }
+}
+
+export class ConversationStore extends Emitter<ConversationState> {
+  readonly id: string;
+  private source: EventSource | undefined;
+  private refs = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private backoffMs = 500;
+
+  constructor(id: string) {
+    super({ ...initialState, pending: loadPending(id) });
+    this.id = id;
+  }
+
+  private dispatch(action: Action): void {
+    const next = reduce(this.state, action);
+    if (next.pending !== this.state.pending) savePending(this.id, next.pending);
+    this.set(next);
+  }
+
+  retain(): () => void {
+    if (this.refs++ === 0) {
+      this.connect();
+      // Messages that were still sending when the page reloaded go again, same requestId (UI3).
+      for (const p of this.state.pending) if (p.state === 'sending') void this.post(p);
+    }
+    return () => {
+      if (--this.refs === 0) this.disconnect();
+    };
+  }
+
+  private connect(): void {
+    const source = new EventSource(`/api/conversations/${this.id}/events`);
+    this.source = source;
+    source.onopen = () => {
+      this.backoffMs = 500;
+    };
+    source.onmessage = (m: MessageEvent<string>) => {
+      const parsed = ConversationEvent.safeParse(JSON.parse(m.data));
+      if (parsed.success) this.dispatch({ type: 'event', event: parsed.data });
+      if (parsed.success && parsed.data.type === 'deleted') this.disconnect();
+    };
+    source.onerror = () => {
+      // Reconnect ourselves with backoff (0.5 s → 10 s); every connect starts with a fresh snapshot.
+      source.close();
+      if (this.source !== source) return;
+      this.dispatch({ type: 'connection', connection: 'reconnecting' });
+      this.reconnectTimer = setTimeout(() => {
+        if (this.source === source) this.connect();
+      }, this.backoffMs);
+      this.backoffMs = Math.min(this.backoffMs * 2, 10_000);
+    };
+  }
+
+  private disconnect(): void {
+    clearTimeout(this.reconnectTimer);
+    this.source?.close();
+    this.source = undefined;
+  }
+
+  send(content: string, mode?: 'queue' | 'steer'): void {
+    const pending: PendingSend = {
+      requestId: crypto.randomUUID(),
+      content,
+      state: 'sending',
+      createdAt: Date.now(),
+      ...(this.state.live.running && mode !== 'steer' ? { waitingForAnswer: true } : {}),
+    };
+    this.dispatch({ type: 'send', pending });
+    void this.post(pending, mode);
+  }
+
+  retry(requestId: string): void {
+    const p = this.state.pending.find((x) => x.requestId === requestId);
+    if (!p) return;
+    this.dispatch({ type: 'send-retry', requestId });
+    void this.post(p);
+  }
+
+  discard(requestId: string): void {
+    this.dispatch({ type: 'discard', requestId });
+  }
+
+  private async post(p: PendingSend, mode?: 'queue' | 'steer'): Promise<void> {
+    for (let attempt = 0, wait = 500; ; attempt++, wait = Math.min(wait * 2, 10_000)) {
+      try {
+        await api.send(this.id, p.requestId, p.content, mode);
+        return;
+      } catch (error) {
+        const retryable = !(error instanceof ApiFailure) || error.status >= 500;
+        if (!retryable || attempt >= 5) {
+          const message = error instanceof Error ? error.message : 'Not sent';
+          this.dispatch({ type: 'send-failed', requestId: p.requestId, error: message });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  }
+
+  abort(): Promise<void> {
+    return api.abort(this.id);
+  }
+}
+
+// ---------- registry ----------
+
+export const settingsStore = new SettingsStore();
+export const listStore = new ListStore();
+const conversationStores = new Map<string, ConversationStore>();
+
+export function conversationStore(id: string): ConversationStore {
+  let store = conversationStores.get(id);
+  if (!store) conversationStores.set(id, (store = new ConversationStore(id)));
+  return store;
+}

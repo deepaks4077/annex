@@ -1,0 +1,14 @@
+# Installed by `bun install` (the root `prepare` script).
+pre-commit:
+  parallel: true
+  commands:
+    format:
+      glob: '*.{ts,tsx,js,json,css,md,yml}'
+      run: bunx prettier --check {staged_files}
+    lint:
+      glob: '*.{ts,tsx}'
+      run: bunx eslint --max-warnings=0 {staged_files}
+pre-push:
+  commands:
+    check:
+      run: bun run typecheck && bun test

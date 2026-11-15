@@ -1,0 +1,31 @@
+// The only public surface of harness/ (invariant 9: nothing else imports Pi).
+export type { ConversationHarness, RunState } from './open.ts';
+export type { ProjectedView } from './projection.ts';
+export { approvalTextForYou } from './projection.ts';
+export { ConversationBroken, HarnessPool, conversationFile } from './pool.ts';
+export { createScriptedModels } from './scripted-model.ts';
+export {
+  addOpenRouter,
+  isNoEndpointsError,
+  NO_PRIVATE_HOST,
+  OPENROUTER_MODEL,
+  OPENROUTER_ROUTING,
+  OpenRouterModels,
+} from './models.ts';
+export {
+  fetchOpenRouterModels,
+  keyProblemMessage,
+  modelInfoOf,
+  OPENROUTER_KEY_PAGE,
+  openRouterModelId,
+  problemOfStatus,
+  runKeyTest,
+  testOpenRouterKey,
+  MODEL_LIST_TTL_MS,
+  type OpenRouterModel,
+} from './openrouter.ts';
+export {
+  describeInstructionsChange,
+  renderInstructions,
+  type InstructionsInput,
+} from './instructions.ts';

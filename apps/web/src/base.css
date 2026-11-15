@@ -1,0 +1,186 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  background: #fff;
+  color: #1a1a1a;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid #4c8dff;
+  outline-offset: 2px;
+}
+
+/* Shared markdown basics. */
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md pre {
+  overflow-x: auto;
+  padding: 10px 12px;
+  border-radius: 6px;
+}
+.md code {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 0.9em;
+}
+.md-image {
+  font-style: italic;
+  opacity: 0.7;
+}
+
+/* Shared composer skeleton. */
+.composer {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+.composer textarea {
+  flex: 1;
+  resize: none;
+  field-sizing: content;
+  max-height: 40vh;
+  min-height: 40px;
+}
+.composer-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Streamdown markup is styled locally; no Tailwind or runtime stylesheets. */
+.md {
+  --md-muted: var(--muted, #777);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.md > div > :first-child {
+  margin-top: 0;
+}
+.md > div > :last-child {
+  margin-bottom: 0;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  line-height: 1.3;
+  margin: 1.2em 0 0.5em;
+}
+.md h1 {
+  font-size: 1.6em;
+}
+.md h2 {
+  font-size: 1.35em;
+}
+.md h3 {
+  font-size: 1.15em;
+}
+.md p,
+.md ul,
+.md ol {
+  margin: 0.7em 0;
+}
+.md li {
+  margin: 0.2em 0;
+}
+.md strong {
+  font-weight: 650;
+}
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line, #8886);
+  margin: 1em 0;
+}
+.md-table {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+  border: 1px solid var(--line, #8886);
+  border-radius: 8px;
+}
+.md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94em;
+}
+.md th,
+.md td {
+  padding: 9px 12px;
+  text-align: left;
+  border: 1px solid var(--line, #8886);
+  white-space: nowrap;
+}
+.md th {
+  background: var(--panel, #8881);
+  font-weight: 600;
+}
+.md .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+}
+.md .katex-error,
+.md .md-math-source {
+  color: var(--md-muted) !important;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.md-copy {
+  margin-top: 10px;
+  padding: 3px 8px;
+  border: 1px solid var(--line, #8886);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--md-muted);
+  font-size: 12px;
+}
+.md-copy:hover:not(:disabled) {
+  background: var(--panel, #8881);
+  color: inherit;
+}
+.md-copy:disabled {
+  opacity: 0.5;
+}
+/* Shown when this browser has no session. */
+.signin-message {
+  max-width: 42rem;
+  padding: 4rem 2rem;
+  margin: auto;
+}

@@ -1,0 +1,209 @@
+/**
+ * Pure state for one open conversation: server events plus your not-yet-confirmed messages.
+ * No React, no network: tested directly.
+ */
+import {
+  IDLE_LIVE,
+  type Approval,
+  type Checkpoint,
+  PROTOCOL_VERSION,
+  type ConversationEvent,
+  type ConversationSummary,
+  type LiveState,
+  type Message,
+  type QueuedMessage,
+  type SandboxView,
+  type Step,
+} from '@alexagent/protocol';
+
+export type Connection = 'connecting' | 'live' | 'reconnecting' | 'deleted' | 'outdated';
+
+export type PendingSend = {
+  requestId: string;
+  content: string;
+  state: 'sending' | 'failed';
+  error?: string;
+  createdAt: number;
+  /** Sent during an answer; the server may still be busy admitting it. */
+  waitingForAnswer?: boolean;
+};
+
+export type ConversationState = {
+  connection: Connection;
+  conversation: ConversationSummary | null;
+  items: Message[];
+  hasEarlier: boolean;
+  live: LiveState;
+  queued: QueuedMessage[];
+  pending: PendingSend[];
+  /** Approval requests waiting for you. */
+  approvals: Approval[];
+  /** The newest undo point seen on this connection (the undo list reloads when it changes). */
+  lastCheckpoint: Checkpoint | null;
+  /** The conversation's sandbox, or null before its first step. */
+  sandbox: SandboxView | null;
+};
+
+export const initialState: ConversationState = {
+  connection: 'connecting',
+  conversation: null,
+  items: [],
+  hasEarlier: false,
+  live: IDLE_LIVE,
+  queued: [],
+  pending: [],
+  approvals: [],
+  lastCheckpoint: null,
+  sandbox: null,
+};
+
+export type Action =
+  | { type: 'event'; event: ConversationEvent }
+  | { type: 'connection'; connection: Connection }
+  | { type: 'send'; pending: PendingSend }
+  | { type: 'send-failed'; requestId: string; error: string }
+  | { type: 'send-retry'; requestId: string }
+  | { type: 'discard'; requestId: string };
+
+/** Drop "sending…" copies once the server shows the message (saved or waiting in line). */
+function prune(pending: PendingSend[], items: Message[], queued: QueuedMessage[]): PendingSend[] {
+  if (pending.length === 0) return pending;
+  const seen = new Set<string>();
+  for (const i of items) if (i.requestId) seen.add(i.requestId);
+  for (const q of queued) if (q.requestId) seen.add(q.requestId);
+  const next = pending.filter((p) => !seen.has(p.requestId));
+  return next.length === pending.length ? pending : next;
+}
+
+export function reduce(state: ConversationState, action: Action): ConversationState {
+  switch (action.type) {
+    case 'connection':
+      if (state.connection === 'deleted' || state.connection === 'outdated') return state;
+      return { ...state, connection: action.connection };
+    case 'send':
+      return { ...state, pending: [...state.pending, action.pending] };
+    case 'send-failed':
+      return {
+        ...state,
+        pending: state.pending.map((p) =>
+          p.requestId === action.requestId ? { ...p, state: 'failed', error: action.error } : p,
+        ),
+      };
+    case 'send-retry':
+      return {
+        ...state,
+        pending: state.pending.map((p) => {
+          if (p.requestId !== action.requestId) return p;
+          const { error: _error, ...rest } = p;
+          return { ...rest, state: 'sending' };
+        }),
+      };
+    case 'discard':
+      return { ...state, pending: state.pending.filter((p) => p.requestId !== action.requestId) };
+    case 'event':
+      return applyEvent(state, action.event);
+  }
+}
+
+function applyEvent(state: ConversationState, event: ConversationEvent): ConversationState {
+  switch (event.type) {
+    case 'snapshot':
+      if (event.protocolVersion !== PROTOCOL_VERSION) return { ...state, connection: 'outdated' };
+      return {
+        ...state,
+        connection: 'live',
+        conversation: event.conversation,
+        items: event.items,
+        hasEarlier: event.hasEarlier,
+        live: event.live,
+        queued: event.queued,
+        pending: prune(state.pending, event.items, event.queued),
+        approvals: event.pendingApprovals,
+        sandbox: event.sandbox,
+      };
+    case 'item': {
+      if (state.items.some((i) => i.id === event.item.id)) return state;
+      const items = [...state.items, event.item];
+      return { ...state, items, pending: prune(state.pending, items, state.queued) };
+    }
+    case 'live':
+      return {
+        ...state,
+        live: event.live,
+        queued: event.queued,
+        pending: prune(state.pending, state.items, event.queued),
+      };
+    case 'conversation':
+      return { ...state, conversation: event.conversation };
+    case 'approval': {
+      // Only waiting requests get a card; a decided one leaves (its follow-up message shows instead).
+      const others = state.approvals.filter((a) => a.id !== event.approval.id);
+      return {
+        ...state,
+        approvals: event.approval.status === 'pending' ? [...others, event.approval] : others,
+      };
+    }
+    case 'checkpoint':
+      return { ...state, lastCheckpoint: event.checkpoint };
+    case 'sandbox':
+      return { ...state, sandbox: event.sandbox };
+    case 'deleted':
+      return { ...state, connection: 'deleted' };
+  }
+}
+
+/** One list of things to draw, oldest first: saved messages, then waiting ones, then sending ones. */
+export type TimelineEntry =
+  | { kind: 'message'; key: string; message: Message }
+  | { kind: 'queued'; key: string; text: string }
+  | { kind: 'pending'; key: string; pending: PendingSend }
+  | { kind: 'live'; key: string; text: string | null }
+  /** A step that is still running; its output so far is provisional. */
+  | { kind: 'step'; key: string; step: Step }
+  /** A request waiting for your Approve or Decline. */
+  | { kind: 'approval'; key: string; approval: Approval };
+
+export function timeline(state: ConversationState): TimelineEntry[] {
+  const out: TimelineEntry[] = state.items.map((m) => ({ kind: 'message', key: m.id, message: m }));
+  if (state.live.running) {
+    for (const step of state.live.steps)
+      out.push({ kind: 'step', key: `s-${step.toolCallId}`, step });
+    // While a step runs there's nothing to say yet, so the "Thinking…" line is left out.
+    if (state.live.text !== null || state.live.steps.length === 0)
+      out.push({ kind: 'live', key: 'live', text: state.live.text });
+  }
+  for (const a of state.approvals) out.push({ kind: 'approval', key: `a-${a.id}`, approval: a });
+  for (const q of state.queued) out.push({ kind: 'queued', key: `q-${q.id}`, text: q.text });
+  for (const p of state.pending) {
+    if (p.state === 'sending' && p.waitingForAnswer && state.live.running)
+      out.push({ kind: 'queued', key: `p-${p.requestId}`, text: p.content });
+    else out.push({ kind: 'pending', key: `p-${p.requestId}`, pending: p });
+  }
+  return out;
+}
+
+/** A plain-language line for why the latest answer ended early, or null. */
+export function failureText(live: LiveState): string | null {
+  if (live.running || !live.failure) return null;
+  switch (live.failure.reason) {
+    case 'aborted':
+      return null; // shown on the stopped message itself
+    case 'model_error':
+      return `The model failed: ${live.failure.detail ?? 'unknown error'}`;
+    case 'interrupted':
+    case 'restart_limit':
+      return 'The answer was cut off by repeated restarts.';
+    default:
+      return `The answer ended early (${live.failure.reason}).`;
+  }
+}
+
+/** "Approved <id>" / "Declined <id>: <note>": the follow-up the app sends for your decision. */
+export function approvalFollowUp(
+  text: string,
+): { decision: 'approved' | 'declined'; note?: string } | null {
+  const m = /^(Approved|Declined) [0-9a-f-]{36}(?::\s*([\s\S]*))?$/.exec(text.trim());
+  if (!m) return null;
+  const note = m[2]?.trim();
+  return { decision: m[1] === 'Approved' ? 'approved' : 'declined', ...(note ? { note } : {}) };
+}

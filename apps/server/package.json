@@ -1,0 +1,21 @@
+{
+  "name": "@alexagent/server",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "ALEXAGENT_SECRETS=${ALEXAGENT_SECRETS:-env} ALEXAGENT_DATA_DIR=\"${ALEXAGENT_DATA_DIR:-$HOME/Library/Application Support/AlexAgent Dev/data}\" ALEXAGENT_DEV_ORIGIN=${ALEXAGENT_DEV_ORIGIN:-http://localhost:5174} bun --watch src/cli.ts",
+    "start": "ALEXAGENT_WEB_DIST=../web/dist bun src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@alexagent/protocol": "workspace:*",
+    "@earendil-works/chord": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-durable": "1.5.2",
+    "@hono/bun": "1.0.1",
+    "hono": "4.13.18",
+    "zod": "4.6.7"
+  }
+}

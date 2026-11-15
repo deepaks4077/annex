@@ -1,0 +1,406 @@
+/**
+ * The shared SandboxManager contract suite. Every implementation must pass it: the
+ * fake (`test/sandbox-contract.test.ts`) and the real one from the sandboxing work.
+ *
+ * Commands are plain argv with no shell (`echo`, `sleep`, `cat`, `ls`), so they work
+ * the same in a Linux VM and in the fake. Timings are generous so a real VM passes.
+ * Real-VM-only checks (memory given back, network, escapes, kill -9 recovery) live in
+ * the sandboxing work's own tests, not here.
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  asAgentId,
+  SandboxError,
+  type AgentId,
+  type ExecEvent,
+  type SandboxErrorCode,
+  type SandboxManager,
+  type SandboxManagerConfig,
+  type SandboxNeeds,
+  type SandboxStatus,
+} from '../../src/tools/sandbox/contract.ts';
+
+export interface ContractSetup {
+  manager: SandboxManager;
+  /** The `dataDir` the manager was created with; it must refuse to mount it. */
+  dataDir: string;
+  /** Make the next resume of this (paused) agent fall back to a cold start. */
+  simulateColdStart: (agentId: AgentId) => Promise<void>;
+  cleanup: () => Promise<void>;
+}
+/** Builds a manager with `DEFAULT_SANDBOX_CONFIG` plus these overrides. */
+export type MakeManager = (config: Partial<SandboxManagerConfig>) => Promise<ContractSetup>;
+
+const NO_NET: SandboxNeeds = { network: { allow: [] }, mounts: [] };
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const newAgent = () => asAgentId(crypto.randomUUID());
+
+async function collect(it: AsyncIterable<ExecEvent>) {
+  let stdout = '';
+  let exit: Extract<ExecEvent, { type: 'exit' }> | undefined;
+  for await (const ev of it) {
+    if (ev.type === 'stdout') stdout += ev.data;
+    if (ev.type === 'exit') exit = ev;
+  }
+  return { stdout, exit };
+}
+
+async function eventually(check: () => boolean, timeoutMs: number) {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await Bun.sleep(20);
+  }
+}
+
+async function expectCode(p: Promise<unknown>, codes: SandboxErrorCode[]) {
+  try {
+    await p;
+  } catch (err) {
+    expect(err).toBeInstanceOf(SandboxError);
+    expect(codes).toContain((err as SandboxError).code);
+    return;
+  }
+  throw new Error(`expected a SandboxError (${codes.join(' or ')})`);
+}
+
+export function sandboxManagerContract(
+  name: string,
+  make: MakeManager,
+  opts = { timeoutMs: 30_000 },
+) {
+  describe(`SandboxManager contract: ${name}`, () => {
+    const cleanups: (() => Promise<void>)[] = [];
+    afterEach(async () => {
+      for (const c of cleanups.splice(0).reverse()) await c();
+    });
+    const setup = async (config: Partial<SandboxManagerConfig> = {}) => {
+      const s = await make(config);
+      cleanups.push(s.cleanup);
+      return s;
+    };
+    const tempDir = async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'alexagent-contract-'));
+      cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      return dir;
+    };
+    const t = (title: string, fn: () => Promise<void>) => {
+      test(title, fn, opts.timeoutMs);
+    };
+
+    t('starts a sandbox for a new agent and runs a command', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      expect(h.agentId).toBe(agent);
+      expect(h.notice).toBeUndefined();
+      expect(m.status(agent)?.state).toBe('running');
+      const r = await collect(
+        h.exec({ argv: ['echo', 'hello'], timeoutMs: 10_000, toolCallId: 't1' }),
+      );
+      expect(r.stdout.trim()).toBe('hello');
+      expect(r.exit).toEqual({ type: 'exit', code: 0 });
+    });
+
+    t('concurrent ensureRunning calls share one sandbox', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      await Promise.all([m.ensureRunning(agent, NO_NET), m.ensureRunning(agent, NO_NET)]);
+      expect(m.list().filter((s) => s.agentId === agent)).toHaveLength(1);
+    });
+
+    t('agents are isolated from each other', async () => {
+      const { manager: m } = await setup();
+      const a = await m.ensureRunning(newAgent(), NO_NET);
+      const b = await m.ensureRunning(newAgent(), NO_NET);
+      await a.writeFile('/tmp/secret.txt', enc.encode('a only'));
+      await expectCode(b.readFile('/tmp/secret.txt'), ['no_such_file']);
+    });
+
+    t('a timeout kills the command', async () => {
+      const { manager: m } = await setup();
+      const h = await m.ensureRunning(newAgent(), NO_NET);
+      const started = Date.now();
+      const r = await collect(h.exec({ argv: ['sleep', '10'], timeoutMs: 300 }));
+      expect(r.exit?.signal).toBe('timeout');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    t('aborting kills the command', async () => {
+      const { manager: m } = await setup();
+      const h = await m.ensureRunning(newAgent(), NO_NET);
+      const ac = new AbortController();
+      setTimeout(() => {
+        ac.abort();
+      }, 200);
+      const started = Date.now();
+      const r = await collect(
+        h.exec({ argv: ['sleep', '10'], timeoutMs: 20_000, signal: ac.signal }),
+      );
+      expect(r.exit?.signal).toBe('aborted');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    t('stopping iteration early kills the command', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const started = Date.now();
+      for await (const _ of h.exec({ argv: ['echo', 'x'], timeoutMs: 10_000 })) break;
+      // The sandbox must be free again: a user pause completes promptly.
+      await m.pause(agent, 'user');
+      expect(m.status(agent)?.state).toBe('paused');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    t(
+      'a user pause waits for a running command; resume keeps live files (invariant 12)',
+      async () => {
+        const { manager: m } = await setup();
+        const agent = newAgent();
+        const h = await m.ensureRunning(agent, NO_NET);
+        await h.writeFile('/tmp/state.txt', enc.encode('kept'));
+        const cmd = collect(h.exec({ argv: ['sleep', '1'], timeoutMs: 10_000 }));
+        await Bun.sleep(100);
+        const paused = m.pause(agent, 'user');
+        await Bun.sleep(200);
+        expect(m.status(agent)?.state).not.toBe('paused');
+        expect((await cmd).exit).toEqual({ type: 'exit', code: 0 });
+        await paused;
+        expect(m.status(agent)?.state).toBe('paused');
+
+        const again = await m.ensureRunning(agent, NO_NET);
+        expect(m.status(agent)?.state).toBe('running');
+        expect(again.notice).toBeUndefined();
+        expect(dec.decode(await again.readFile('/tmp/state.txt'))).toBe('kept');
+      },
+    );
+
+    t('an idle pause gives up while a command runs', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const cmd = collect(h.exec({ argv: ['sleep', '1'], timeoutMs: 10_000 }));
+      await Bun.sleep(100);
+      await m.pause(agent, 'idle');
+      expect(m.status(agent)?.state).toBe('running');
+      await cmd;
+    });
+
+    t('a handle stops working once the sandbox pauses', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      await m.pause(agent, 'user');
+      await expectCode(h.readFile('/tmp/x'), ['busy', 'not_found']);
+    });
+
+    t(
+      'idle activity pauses after idlePauseAfterMs; active never does; listeners hear it',
+      async () => {
+        const { manager: m } = await setup({ idlePauseAfterMs: 200 });
+        const seen: SandboxStatus[] = [];
+        const off = m.onStatusChange((s) => seen.push(s));
+        const idle = newAgent();
+        const busy = newAgent();
+        await m.ensureRunning(idle, NO_NET);
+        await m.ensureRunning(busy, NO_NET);
+        m.noteActivity(idle, 'idle');
+        m.noteActivity(busy, 'active');
+        await eventually(() => m.status(idle)?.state === 'paused', opts.timeoutMs / 2);
+        expect(m.status(busy)?.state).toBe('running');
+        expect(seen.some((s) => s.agentId === idle && s.state === 'paused')).toBe(true);
+        off();
+      },
+    );
+
+    t('noteActivity on an unknown agent is ignored', async () => {
+      const { manager: m } = await setup();
+      expect(() => {
+        m.noteActivity(newAgent(), 'idle');
+      }).not.toThrow();
+    });
+
+    t('capacity: pauses the longest-idle sandbox, never one with a command running', async () => {
+      const { manager: m } = await setup({ maxRunning: 2, capacityWaitTimeoutMs: 1_000 });
+      const old = newAgent();
+      const working = newAgent();
+      await m.ensureRunning(old, NO_NET);
+      const w = await m.ensureRunning(working, NO_NET);
+      const cmd = collect(w.exec({ argv: ['sleep', '2'], timeoutMs: 10_000 }));
+      await Bun.sleep(100);
+      await m.ensureRunning(newAgent(), NO_NET);
+      expect(m.status(old)?.state).toBe('paused');
+      expect(m.status(working)?.state).toBe('running');
+      await cmd;
+    });
+
+    t('capacity: fails with capacity when every slot is busy', async () => {
+      const { manager: m } = await setup({ maxRunning: 1, capacityWaitTimeoutMs: 300 });
+      const w = await m.ensureRunning(newAgent(), NO_NET);
+      const cmd = collect(w.exec({ argv: ['sleep', '3'], timeoutMs: 10_000 }));
+      await Bun.sleep(100);
+      await expectCode(m.ensureRunning(newAgent(), NO_NET), ['capacity']);
+      await cmd;
+    });
+
+    t('a mounted folder is shared both ways; a read-only one refuses writes', async () => {
+      const { manager: m } = await setup();
+      const rw = await tempDir();
+      const ro = await tempDir();
+      await writeFile(join(rw, 'in.txt'), 'from the mac');
+      await writeFile(join(ro, 'fixed.txt'), 'read only');
+      const h = await m.ensureRunning(newAgent(), {
+        network: { allow: [] },
+        mounts: [
+          { hostPath: rw, guestPath: '/work/rw', readOnly: false },
+          { hostPath: ro, guestPath: '/work/ro', readOnly: true },
+        ],
+      });
+      const cat = await collect(h.exec({ argv: ['cat', '/work/rw/in.txt'], timeoutMs: 10_000 }));
+      expect(cat.stdout).toBe('from the mac');
+      await h.writeFile('/work/rw/out.txt', enc.encode('from the sandbox'));
+      expect(await readFile(join(rw, 'out.txt'), 'utf8')).toBe('from the sandbox');
+      await expectCode(h.writeFile('/work/ro/new.txt', enc.encode('x')), ['runtime']);
+      await expectCode(h.readFile('/work/rw/missing.txt'), ['no_such_file']);
+      const ls = await collect(h.exec({ argv: ['ls', '/work/ro'], timeoutMs: 10_000 }));
+      expect(ls.stdout.trim()).toBe('fixed.txt');
+    });
+
+    t('forbidden folders, including the app data folder, are refused', async () => {
+      const { manager: m, dataDir } = await setup();
+      for (const hostPath of [join(homedir(), '.ssh'), dataDir]) {
+        await expectCode(
+          m.ensureRunning(newAgent(), {
+            network: { allow: [] },
+            mounts: [{ hostPath, guestPath: '/work/x', readOnly: true }],
+          }),
+          ['mount_forbidden'],
+        );
+      }
+    });
+
+    t('changed folders or network are flagged until the next fresh start', async () => {
+      const { manager: m } = await setup();
+      const dir = await tempDir();
+      const agent = newAgent();
+      const changed: SandboxNeeds = {
+        network: { allow: ['example.com'] },
+        mounts: [{ hostPath: dir, guestPath: '/work/new', readOnly: false }],
+      };
+      await m.ensureRunning(agent, NO_NET);
+      await m.ensureRunning(agent, changed);
+      expect(m.status(agent)?.pendingRestart.mounts).toBe(true);
+      // Network may apply live on some runtimes, so only the mounts flag is required.
+      await m.stop(agent, 'test');
+      await m.ensureRunning(agent, changed);
+      expect(m.status(agent)?.pendingRestart).toEqual({ mounts: false, network: false });
+    });
+
+    t('stop keeps mounted files, drops live state, and the next start is clean', async () => {
+      const { manager: m } = await setup();
+      const dir = await tempDir();
+      const agent = newAgent();
+      const needs: SandboxNeeds = {
+        network: { allow: [] },
+        mounts: [{ hostPath: dir, guestPath: '/work/keep', readOnly: false }],
+      };
+      const h = await m.ensureRunning(agent, needs);
+      await h.writeFile('/work/keep/a.txt', enc.encode('kept'));
+      await h.writeFile('/tmp/b.txt', enc.encode('gone'));
+      await m.stop(agent, 'test');
+      expect(m.status(agent)?.state).toBe('stopped');
+      const again = await m.ensureRunning(agent, needs);
+      expect(dec.decode(await again.readFile('/work/keep/a.txt'))).toBe('kept');
+      await expectCode(again.readFile('/tmp/b.txt'), ['no_such_file']);
+    });
+
+    t(
+      'a resume that falls back to a cold start hands a notice to the next handle once',
+      async () => {
+        const { manager: m, simulateColdStart } = await setup();
+        const agent = newAgent();
+        await m.ensureRunning(agent, NO_NET);
+        await m.pause(agent, 'user');
+        await simulateColdStart(agent);
+        const h = await m.ensureRunning(agent, NO_NET);
+        expect(h.notice?.kind).toBe('cold-start');
+        expect(m.status(agent)?.notice?.kind).toBe('cold-start');
+        const next = await m.ensureRunning(agent, NO_NET);
+        expect(next.notice).toBeUndefined();
+      },
+    );
+
+    t('destroy kills running commands, is idempotent, and invalidates handles', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const cmd = collect(h.exec({ argv: ['sleep', '10'], timeoutMs: 20_000 }));
+      await Bun.sleep(100);
+      await m.destroy(agent);
+      expect((await cmd).exit?.signal).toBe('killed');
+      await m.destroy(agent);
+      expect(m.status(agent)).toBeUndefined();
+      await expectCode(h.readFile('/tmp/x'), ['not_found']);
+      // A new sandbox for the same agent starts clean.
+      const fresh = await m.ensureRunning(agent, NO_NET);
+      await expectCode(fresh.readFile('/tmp/x'), ['no_such_file']);
+    });
+
+    t(
+      'reset gives a fresh computer: mounts kept, everything else gone, a reset notice once',
+      async () => {
+        const { manager: m } = await setup();
+        const agent = newAgent();
+        const host = await tempDir();
+        await writeFile(join(host, 'kept.txt'), 'safe');
+        const needs: SandboxNeeds = {
+          network: { allow: [] },
+          mounts: [{ hostPath: host, guestPath: '/work/Docs', readOnly: false }],
+        };
+        const h = await m.ensureRunning(agent, needs);
+        await h.writeFile('/tmp/lost.txt', enc.encode('gone after reset'));
+        await h.writeFile('/work/Docs/made.txt', enc.encode('made before reset'));
+        await m.reset(agent);
+        expect(m.status(agent)?.state).toBe('running');
+        expect(m.status(agent)?.notice?.kind).toBe('reset');
+        expect(m.status(agent)?.unresponsive).toBeFalsy();
+        await expectCode(h.readFile('/tmp/x'), ['not_found']); // the old handle is no longer valid
+        const next = await m.ensureRunning(agent, needs);
+        expect(next.notice?.kind).toBe('reset');
+        await expectCode(next.readFile('/tmp/lost.txt'), ['no_such_file']);
+        expect(dec.decode(await next.readFile('/work/Docs/kept.txt'))).toBe('safe');
+        expect(dec.decode(await next.readFile('/work/Docs/made.txt'))).toBe('made before reset');
+        expect((await m.ensureRunning(agent, needs)).notice).toBeUndefined();
+      },
+    );
+
+    t('reset refuses while a command runs, and for an unknown agent', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const cmd = collect(h.exec({ argv: ['sleep', '1'], timeoutMs: 20_000 }));
+      await Bun.sleep(100);
+      await expectCode(m.reset(agent), ['busy']);
+      expect((await cmd).exit).toEqual({ type: 'exit', code: 0 });
+      await expectCode(m.reset(newAgent()), ['not_found']);
+    });
+
+    t('close kills commands past the drain deadline, then pauses everything', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const cmd = collect(h.exec({ argv: ['sleep', '10'], timeoutMs: 20_000 }));
+      await Bun.sleep(100);
+      const started = Date.now();
+      await m.close({ drainMs: 200 });
+      expect((await cmd).exit?.signal).toBe('killed');
+      expect(m.status(agent)?.state).toBe('paused');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+  });
+}

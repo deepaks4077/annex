@@ -1,0 +1,1212 @@
+.ui-studio {
+  --bg: #fbfaf7;
+  --panel: #f4f1ec;
+  --surface: #ffffff;
+  --line: #e6e1d8;
+  --line-soft: #efebe4;
+  --text: #24211d;
+  /* Darker than the mock-up so small labels meet AA on every Paper surface. */
+  --muted: #6b645a;
+  --faint: #70685e;
+  --accent: #0f766e;
+  --accent-soft: #e3f1ee;
+  --bubble: #eeeae3;
+  --warn: #a15c07;
+  --warn-soft: #fbf0dc;
+  --danger: #b42318;
+  --live: var(--text);
+  --serif: ui-serif, 'New York', 'Iowan Old Style', Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  position: relative;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 var(--sans);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  .ui-studio[data-theme='system'] {
+    --bg: #1b1a18;
+    --panel: #22211f;
+    --surface: #272624;
+    --line: #393632;
+    --line-soft: #2f2d2a;
+    --text: #ebe7e0;
+    --muted: #aaa296;
+    --faint: #a39b8f;
+    --accent: #2dd4bf;
+    --accent-soft: #173a36;
+    --bubble: #312f2b;
+    --warn: #f1b45c;
+    --warn-soft: #3a2d17;
+    --danger: #f97066;
+    color-scheme: dark;
+  }
+}
+.ui-studio[data-theme='dark'] {
+  --bg: #1b1a18;
+  --panel: #22211f;
+  --surface: #272624;
+  --line: #393632;
+  --line-soft: #2f2d2a;
+  --text: #ebe7e0;
+  --muted: #aaa296;
+  --faint: #a39b8f;
+  --accent: #2dd4bf;
+  --accent-soft: #173a36;
+  --bubble: #312f2b;
+  --warn: #f1b45c;
+  --warn-soft: #3a2d17;
+  --danger: #f97066;
+  color-scheme: dark;
+}
+
+/* ----- sidebar ----- */
+.ui-studio.st-sidebar-open {
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+}
+.ui-studio .st-content,
+.ui-studio .st-main {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.ui-studio .st-content {
+  container-type: inline-size;
+}
+.ui-studio .st-sidebar-resizer {
+  position: absolute;
+  z-index: 2;
+  left: calc(var(--sidebar-width) - 5px);
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.ui-studio .st-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+}
+.ui-studio .st-sidebar-resizer:hover::after,
+.ui-studio .st-sidebar-resizer:focus-visible::after,
+.ui-studio.st-resizing .st-sidebar-resizer::after {
+  background: var(--accent);
+}
+.ui-studio.st-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+.ui-studio .st-sidebar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+}
+.ui-studio .st-sidebar-toggle svg {
+  flex: none;
+}
+.ui-studio .st-sidebar-backdrop {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  border: 0;
+  background: #0006;
+}
+.ui-studio.st-sidebar-overlay > .st-sidebar {
+  position: absolute;
+  z-index: 4;
+  inset: 0 auto 0 0;
+  width: var(--sidebar-overlay-width);
+  box-shadow: 4px 0 20px #0003;
+}
+.ui-studio .st-overlay-close {
+  align-self: flex-start;
+  margin: 12px 12px 0;
+}
+.ui-studio .st-welcome-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.ui-studio .st-welcome-shell > .st-welcome {
+  flex: 1;
+  height: auto;
+  padding: 24px;
+}
+@container (max-width: 640px) {
+  .ui-studio .st-sidebar-toggle span {
+    display: none;
+  }
+}
+
+.ui-studio .st-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+.ui-studio .st-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 18px 12px;
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.ui-studio .st-logo {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--text);
+  color: var(--bg);
+}
+.ui-studio .st-new {
+  margin: 4px 14px 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  text-align: left;
+  font: 500 13px var(--sans);
+}
+.ui-studio .st-new:hover {
+  border-color: var(--accent);
+}
+.ui-studio .st-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+.ui-studio .st-empty-list {
+  padding: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ui-studio .st-row {
+  position: relative;
+  border-radius: 8px;
+}
+.ui-studio .st-row:hover,
+.ui-studio .st-row.is-active {
+  background: var(--line-soft);
+}
+.ui-studio .st-row.is-active {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.ui-studio .st-row-main {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+.ui-studio .st-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ui-studio .st-row-time {
+  grid-row: 1;
+  grid-column: 2;
+  color: var(--faint);
+  font-size: 11.5px;
+}
+.ui-studio .st-row-preview {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ui-studio .st-row-tools {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: none;
+  gap: 2px;
+  background: var(--surface);
+  border-radius: 6px;
+}
+.ui-studio .st-row:hover .st-row-tools,
+.ui-studio .st-row:focus-within .st-row-tools {
+  display: flex;
+}
+.ui-studio .st-row-tools button {
+  border: 0;
+  background: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ui-studio .st-row-tools button:hover {
+  background: var(--panel);
+}
+.ui-studio .st-row-tools .is-armed {
+  color: var(--bg);
+  background: var(--danger);
+}
+.ui-studio .st-row-rename {
+  width: calc(100% - 16px);
+  margin: 6px 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.ui-studio .st-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.ui-studio .st-dot-working {
+  background: var(--accent);
+  animation: st-pulse 1.2s ease-in-out infinite;
+}
+.ui-studio .st-dot-cant-open {
+  background: var(--danger);
+}
+.ui-studio .st-needs-you {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+@keyframes st-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+.ui-studio .st-offline {
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+}
+
+/* ----- main ----- */
+.ui-studio .st-main {
+  min-width: 0;
+  min-height: 0;
+}
+.ui-studio .st-welcome {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  height: 100%;
+  gap: 4px;
+  text-align: center;
+}
+.ui-studio .st-welcome h1 {
+  font-family: var(--serif);
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.ui-studio .st-welcome p {
+  color: var(--muted);
+}
+.ui-studio .st-primary {
+  padding: 10px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+.ui-studio .st-chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.ui-studio .st-chat > .st-scroll {
+  flex: 1;
+}
+/* Folder bar: grant, Finish, review and undo (step 3). */
+.ui-studio .st-folder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.ui-studio .st-folder-label {
+  font-weight: 600;
+}
+.ui-studio .st-folder-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.ui-studio .st-folder .st-primary {
+  padding: 7px 14px;
+}
+.ui-studio .st-folder-hint,
+.ui-studio .st-folder-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+}
+.ui-studio .st-folder-error {
+  color: var(--danger);
+}
+.ui-studio .st-folder-row {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ui-studio .st-folder-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ui-studio .st-folder-copy,
+.ui-studio .st-muted {
+  color: var(--muted);
+}
+.ui-studio .st-folder-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.ui-studio .st-review {
+  flex-basis: 100%;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.ui-studio .st-review-group h4 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+.ui-studio .st-review-group ul {
+  margin: 0 0 10px;
+  padding-left: 18px;
+}
+.ui-studio .st-review .st-approval-actions {
+  margin: 4px 0 8px;
+}
+.ui-studio .st-undo {
+  list-style: none;
+  padding-left: 0 !important;
+}
+.ui-studio .st-undo li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+}
+.ui-studio .st-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 28px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.ui-studio .st-header > .st-title {
+  flex: 1;
+  min-width: 60px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ui-studio .title-button,
+.ui-studio .title-input {
+  font-family: var(--serif);
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  background: none;
+  font-size: 16px;
+  font-weight: 600;
+  text-align: left;
+}
+.ui-studio .title-button:hover {
+  border-color: var(--line);
+}
+.ui-studio .title-input {
+  border-color: var(--accent);
+  background: var(--surface);
+  width: min(480px, 100%);
+}
+.ui-studio .st-header-tools {
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: auto;
+  gap: 8px;
+  align-items: center;
+}
+.ui-studio select,
+.ui-studio .st-ghost {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 13px;
+}
+.ui-studio .st-ghost.is-armed {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--bg);
+}
+.ui-studio .st-banner {
+  padding: 8px 24px;
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+.ui-studio .st-scroll {
+  min-height: 0;
+  overflow-y: auto;
+}
+.ui-studio .st-log {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 700px;
+  margin: 0 auto;
+  padding: 32px 28px 24px;
+}
+.ui-studio .st-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+.ui-studio .st-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+}
+.ui-studio .st-suggest p {
+  width: 100%;
+  margin: 0 0 4px;
+}
+.ui-studio .st-suggest button {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+.ui-studio .st-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.ui-studio .st-bubble {
+  max-width: 80%;
+  padding: 10px 14px;
+  border-radius: 16px 16px 4px 16px;
+  background: var(--bubble);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ui-studio .is-waiting .st-bubble,
+.ui-studio .is-sending .st-bubble {
+  opacity: 0.6;
+}
+.ui-studio .is-failed .st-bubble {
+  outline: 1px solid var(--danger);
+}
+.ui-studio .st-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ui-studio .st-meta button {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+  padding: 0;
+}
+.ui-studio .st-agent {
+  display: block;
+  font: 17px/1.62 var(--serif);
+}
+/* Only the arriving answer fades in. The saved message that replaces it is a new element,
+ * so animating every .st-agent would fade the finished answer in a second time. */
+.ui-studio .st-agent.is-live {
+  animation: st-fade 0.5s ease both;
+}
+.ui-studio .st-agent-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ui-studio .is-live .st-agent-body {
+  color: var(--live);
+}
+.ui-studio .st-thinking {
+  color: var(--muted);
+  font-style: italic;
+}
+.ui-studio .st-caret {
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  animation: st-pulse 1s steps(1) infinite;
+}
+.ui-studio .st-tag {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+.ui-studio .st-tag-error,
+.ui-studio .st-failure {
+  color: var(--danger);
+}
+.ui-studio .st-failure {
+  padding: 10px 14px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  font-size: 14px;
+}
+.ui-studio .md pre {
+  background: var(--panel);
+}
+.ui-studio .md a {
+  color: var(--accent);
+}
+.ui-studio .md blockquote {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+.ui-studio .st-composer-wrap {
+  max-width: 700px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 8px 28px 16px;
+}
+.ui-studio .st-composer {
+  display: block;
+  position: relative;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.05);
+}
+.ui-studio .st-composer:focus-within {
+  border-color: var(--accent);
+}
+.ui-studio .st-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 64px;
+  padding: 6px 48px 6px 8px;
+  border: 0;
+  background: none;
+  font: 15px/1.5 var(--sans);
+  outline: none;
+}
+.ui-studio .btn-send,
+.ui-studio .btn-stop {
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 10px;
+  font-weight: 600;
+}
+.ui-studio .btn-send {
+  background: var(--text);
+  color: var(--bg);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 9px;
+  font-size: 15px;
+}
+.ui-studio .btn-send:disabled {
+  opacity: 0.4;
+}
+.ui-studio .btn-stop {
+  background: var(--text);
+  color: var(--bg);
+}
+.ui-studio .st-hint {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ----- step card (a tool call) ----- */
+.ui-studio .st-step {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  font-size: 13px;
+}
+.ui-studio .st-step-head {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.ui-studio .st-step-tool {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ui-studio .st-step-command {
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+}
+.ui-studio .st-step-notice {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+.ui-studio .st-step-output {
+  margin: 0;
+  max-height: 320px;
+  padding: 8px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.ui-studio .st-step.is-live .st-step-output {
+  color: var(--live);
+}
+.ui-studio .st-step-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px 8px;
+}
+.ui-studio .st-step-exit {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ----- approval card ----- */
+.ui-studio .st-approval {
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  border-radius: 12px;
+  background: var(--warn-soft);
+  font-size: 13.5px;
+}
+.ui-studio .st-approval-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+/* The exact command, shown in full (multi-line too): a pill that grows into a block. */
+.ui-studio .st-approval-command {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12.5px/1.5 var(--mono);
+}
+.ui-studio .st-approval-where code {
+  font-size: 12.5px;
+}
+.ui-studio .st-approval-note {
+  box-sizing: border-box;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.ui-studio .st-approval-actions {
+  display: flex;
+  gap: 8px;
+}
+.ui-studio .st-approval-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: 500 13px var(--sans);
+  cursor: pointer;
+}
+.ui-studio .st-approval-actions .st-primary {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+}
+.ui-studio .st-approval-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ui-studio .st-approval-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+/* Sandbox status chip and Pause button (SandboxChip.tsx). */
+.ui-studio .st-sandbox {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.ui-studio .st-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ui-studio .st-chip-running {
+  color: var(--text);
+}
+.ui-studio .st-chip-broken {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.ui-studio .st-chip-notice {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.85em;
+}
+/* Reset computer's confirmation, a small popover under the bar so the
+   header doesn't wrap (same look as the menu popover). */
+.ui-studio .st-reset-confirm {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 6px 20px #0002;
+  font-size: 12px;
+}
+.ui-studio .st-reset-confirm > span {
+  flex-basis: 100%;
+}
+/* Step 4: what this conversation has cost, next to its limit. */
+.ui-studio .st-spend {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Shown instead of the app when this browser has no session (R15). */
+.ui-studio .st-locked {
+  max-width: 520px;
+  margin: 15vh auto 0;
+  padding: 0 16px;
+}
+
+/* Paper controls and disclosure cards. All presentation stays in this local stylesheet. */
+.ui-studio :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.ui-studio code,
+.ui-studio pre {
+  font-family: var(--mono);
+}
+.ui-studio .st-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ui-studio .st-search:hover,
+.ui-studio .st-search:focus-within {
+  border-color: var(--line);
+  background: var(--surface);
+}
+.ui-studio .st-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.ui-studio input::placeholder,
+.ui-studio textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+/* One focus ring, on the whole box, instead of a second ring inside it around the input. */
+.ui-studio .st-search input:focus-visible {
+  outline: none;
+}
+.ui-studio .st-search:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ui-studio .st-search kbd {
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: 11px var(--mono);
+  white-space: nowrap;
+}
+.ui-studio .st-list-group {
+  margin: 0;
+  padding: 14px 10px 6px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.ui-studio .st-sidebar-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+/* Quiet conversation actions button. */
+.ui-studio .st-header-menu > summary {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+}
+.ui-studio .st-header-menu > summary:hover,
+.ui-studio .st-header-menu[open] > summary {
+  background: var(--line-soft);
+  color: var(--text);
+}
+.ui-studio .st-header-menu {
+  position: relative;
+}
+.ui-studio .st-header-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.ui-studio .st-header-menu > summary::-webkit-details-marker {
+  display: none;
+}
+.ui-studio .st-menu-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 3;
+  min-width: 180px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 6px 20px #0002;
+}
+.ui-studio .st-menu-popover button {
+  width: 100%;
+  text-align: left;
+}
+.ui-studio .st-status {
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ui-studio .st-composer .composer-actions {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+}
+.ui-studio .md-copy,
+.ui-studio .md-model,
+.ui-studio .st-tag {
+  font-family: var(--sans);
+}
+.ui-studio .md-copy {
+  padding: 0;
+  border: 0;
+}
+.ui-studio .md-model {
+  margin-left: 14px;
+  color: var(--faint);
+  font-size: 12px;
+}
+.ui-studio .md table {
+  font: 14px/1.5 var(--sans);
+}
+.ui-studio .md-table {
+  border: 0;
+  border-radius: 0;
+}
+.ui-studio .md td,
+.ui-studio .md th {
+  padding: 7px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.ui-studio .md th {
+  background: transparent;
+  border-bottom-color: var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.ui-studio .md td,
+.ui-studio .md th {
+  font-variant-numeric: tabular-nums;
+}
+.ui-studio .md .md-number {
+  text-align: right;
+}
+/* A formula on a line of its own, centred like display maths (as in the mock-up). */
+.ui-studio .md .md-math-line {
+  margin: 14px 0;
+  text-align: center;
+}
+/* A total row, only when the model wrote one in bold: a rule above it, as in the mock-up. */
+.ui-studio .md tbody tr:last-child:has(> td > strong) td {
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+}
+.ui-studio .st-activity {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface);
+  font-size: 13px;
+}
+.ui-studio .st-activity-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+}
+.ui-studio .st-activity-icons {
+  display: inline-flex;
+  gap: 4px;
+}
+.ui-studio .st-activity-icon {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--panel);
+  font-size: 11px;
+}
+.ui-studio .st-activity-failed {
+  color: var(--danger);
+}
+.ui-studio .st-activity-chevron {
+  margin-left: auto;
+  font-size: 15px;
+  transition: transform 0.15s ease;
+}
+.ui-studio .st-activity.is-open .st-activity-chevron {
+  transform: rotate(90deg);
+}
+.ui-studio .st-activity-steps {
+  padding: 4px 0;
+  border-top: 1px solid var(--line-soft);
+}
+/* Inside the card a step is a plain row: mark, what it did, and a tag unless it went fine. */
+.ui-studio .st-activity .st-step-head {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 0;
+  background: transparent;
+  color: var(--text);
+}
+.ui-studio .st-activity .st-step-head:hover {
+  background: var(--line-soft);
+}
+.ui-studio .st-activity .st-step-tool {
+  color: var(--text);
+  font-weight: 400;
+}
+.ui-studio .st-activity .st-step-command {
+  font-size: 12.5px;
+}
+/* One line per step; the full command is in the opened row (.st-step-full). */
+.ui-studio .st-activity .st-step-what {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ui-studio .st-step-full,
+.ui-studio .st-activity .st-step-output {
+  margin: 0 14px 4px 46px;
+  border-radius: 8px;
+  background: var(--panel);
+}
+.ui-studio .st-step-full {
+  padding: 8px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12.5px/1.45 var(--mono);
+}
+.ui-studio .st-step-mark {
+  color: var(--accent);
+  text-align: center;
+}
+.ui-studio .st-activity .st-step-foot {
+  padding-left: 46px;
+}
+.ui-studio .st-activity .st-step {
+  border: 0;
+  border-radius: 0;
+}
+.ui-studio .st-step-command {
+  flex: 1;
+  min-width: 0;
+}
+.ui-studio .st-step-head .st-tag {
+  margin-top: 0;
+  flex: none;
+}
+.ui-studio .st-approval-title > span {
+  color: var(--warn);
+}
+.ui-studio .st-approval-fields {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0 0 12px;
+}
+.ui-studio .st-approval-fields dt {
+  color: var(--muted);
+}
+.ui-studio .st-approval-fields dd {
+  min-width: 0;
+  margin: 0;
+}
+@keyframes st-fade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-studio *,
+  .ui-studio *::before,
+  .ui-studio *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+@container (max-width: 480px) {
+  .ui-studio .st-header {
+    padding: 12px 16px;
+  }
+  .ui-studio .st-log,
+  .ui-studio .st-composer-wrap {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .ui-studio .st-step-head {
+    flex-wrap: wrap;
+  }
+}
