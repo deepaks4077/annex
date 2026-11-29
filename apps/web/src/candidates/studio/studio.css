@@ -1210,3 +1210,17 @@
     flex-wrap: wrap;
   }
 }
+
+/* The external-store thread owns the viewport and composer layout. */
+.ui-studio .st-thread {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.ui-studio .st-tool-message {
+  min-width: 0;
+}
+.ui-studio .st-thread > .st-scroll {
+  flex: 1;
+}

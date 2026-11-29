@@ -1,7 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type KeyboardEvent } from 'react';
 import { MAX_NOTE_LENGTH, type Approval } from '@alexagent/protocol';
 import { actions } from '../../state/hooks.ts';
 import { delayApprovalButtons } from './approval-delay.ts';
+
+/**
+ * Enter never approves (approveOnEnter: never). A browser turns Enter on a focused
+ * button into a click, so the card's buttons cancel the key; Space still presses them.
+ */
+export function blockApprovalEnter(event: Pick<KeyboardEvent, 'key' | 'preventDefault'>) {
+  if (event.key === 'Enter') event.preventDefault();
+}
 
 /**
  * A request for your OK (AS3): exactly what will run and where, with Approve once
@@ -9,6 +17,11 @@ import { delayApprovalButtons } from './approval-delay.ts';
  * so it survives a reload.
  */
 export function ApprovalCard({ approval, agentName }: { approval: Approval; agentName: string }) {
+  // The thread may reuse one card for another request: a new request starts over, with a new delay.
+  return <ApprovalRequest key={approval.id} approval={approval} agentName={agentName} />;
+}
+
+function ApprovalRequest({ approval, agentName }: { approval: Approval; agentName: string }) {
   const [ready, setReady] = useState(false);
   useEffect(() => delayApprovalButtons(() => setReady(true)), []);
   const [declining, setDeclining] = useState(false);
@@ -55,7 +68,7 @@ export function ApprovalCard({ approval, agentName }: { approval: Approval; agen
           autoFocus
         />
       )}
-      <div className="st-approval-actions">
+      <div className="st-approval-actions" onKeyDownCapture={blockApprovalEnter}>
         {declining ? (
           <>
             <button type="button" disabled={!ready || busy} onClick={() => void decide('decline')}>

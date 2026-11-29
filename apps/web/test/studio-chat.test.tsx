@@ -492,9 +492,8 @@ describe('the approval card (AP-2 to AP-5, chat-ui.md §12)', () => {
     expect(decisions(id)).toHaveLength(0);
   });
 
-  // Known safety gap (approveOnEnter: never): Enter on a focused "Approve once"
-  // approves today. The hardened approval card fixes it; the button order awaits the owner.
-  test.todo('Enter never approves, even when Approve once has focus', async () => {
+  // approveOnEnter: never. Enter on a focused "Approve once" used to approve.
+  test('Enter never approves, even when Approve once has focus', async () => {
     const id = crypto.randomUUID();
     const c = await openChat({ live: running() });
     await serverSays(c, { type: 'approval', approval: approval(id, c.id, 'rm -rf /work') });

@@ -1,7 +1,6 @@
 import { expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown } from '../src/shared/Markdown.tsx';
-import { Composer } from '../src/shared/Composer.tsx';
 
 test('Paper table cells identify numbers and money without inventing a bold total row', () => {
   const html = renderToStaticMarkup(
@@ -39,13 +38,7 @@ test('a formula alone on its line is centred; one inside a sentence is not', () 
   expect(inSentence).not.toContain('md-math-line');
 });
 
-test('Paper send is inside the composer and gives way to Stop while running', () => {
-  const render = (running: boolean) =>
-    renderToStaticMarkup(<Composer running={running} onSend={() => {}} onStop={() => {}} />);
-  expect(render(false)).toContain('aria-label="Send"');
-  expect(render(true)).toContain('Stop');
-  expect(render(true)).not.toContain('aria-label="Send"');
-});
+// Send giving way to Stop while running: studio-chat.test.tsx ("while an answer is being written").
 
 test('only the arriving answer fades in, so the saved answer that replaces it does not blink', async () => {
   const css = await Bun.file(

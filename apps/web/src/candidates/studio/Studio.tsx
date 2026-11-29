@@ -4,7 +4,7 @@
  */
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
 import { type ModelInfo, type AppSettings, type ConversationSummary } from '@alexagent/protocol';
-import { approvalFollowUp, failureText } from '../../state/conversation-state.ts';
+import { failureText } from '../../state/conversation-state.ts';
 import { conversationStore } from '../../state/stores.ts';
 import {
   actions,
@@ -15,12 +15,9 @@ import {
 } from '../../state/hooks.ts';
 import { money } from '../../shared/format.ts';
 import { useSelectedId } from '../../state/navigation.ts';
-import { Composer } from '../../shared/Composer.tsx';
 import { EditableTitle } from '../../shared/EditableTitle.tsx';
 import { relativeTime } from '../../shared/format.ts';
-import { Markdown } from '../../shared/Markdown.tsx';
 import { useConfirm } from '../../shared/useConfirm.ts';
-import { useStickToBottom } from '../../shared/useStickToBottom.ts';
 import { FolderChip, FolderPanel } from './FolderPanel.tsx';
 import { SandboxChip } from './SandboxChip.tsx';
 import { AccountMenu } from './AccountMenu.tsx';
@@ -35,14 +32,11 @@ import { listStore, settingsStore } from '../../state/stores.ts';
 import { dataRemovalState } from '../../state/data-removal.ts';
 import { SidebarLayout, SidebarToggle } from './SidebarLayout.tsx';
 import './studio.css';
-import { ApprovalCard } from './ApprovalCard.tsx';
-import { ActivityLine } from './ActivityLine.tsx';
-import { groupActivity, type ActivityEntry, type ActivityTimelineEntry } from './activity.ts';
+import { StudioThread } from './StudioThread.tsx';
 import { filterConversations, groupConversations } from './conversation-list.ts';
 import { usePaperTheme } from './paper-theme.ts';
-import { STARTER_IDEAS } from '../../setup/flow.ts';
 import { setupGate, useSetupGate } from '../../setup/gate.ts';
-import { needsProvider, NO_PROVIDER_TEXT, SetupBanners } from '../../setup/Banners.tsx';
+import { needsProvider, SetupBanners } from '../../setup/Banners.tsx';
 import type { SetupState } from '../../setup/contract.ts';
 import './account.css';
 
@@ -500,7 +494,6 @@ function Chat({
 }) {
   const noProvider = !setupStatus || needsProvider(setupStatus);
   const { state, entries, send, stop, retry, discard } = useConversation(c.id);
-  const scrollRef = useStickToBottom<HTMLDivElement>(entries);
   const del = useConfirm(() => {
     void actions.remove(c.id);
     onDeleted();
@@ -510,7 +503,6 @@ function Chat({
   const modelUnavailable = Boolean(settings && !settings.models.includes(c.model));
   const agentName = settings?.agentName ?? 'Alex';
   const modelName = models.find((model) => model.id === c.model)?.label ?? c.model;
-  const grouped = groupActivity(entries);
   const status = state.approvals.length
     ? `${agentName} is waiting for your approval`
     : state.live.steps.some((step) => step.status === 'running')
@@ -592,161 +584,21 @@ function Chat({
           Annex was updated. <button onClick={() => window.location.reload()}>Reload</button>
         </div>
       )}
-      <div className="st-scroll" ref={scrollRef}>
-        <div className="st-log" role="log" aria-live="polite">
-          {state.hasEarlier && (
-            <p className="st-note">Older messages aren't shown in this preview.</p>
-          )}
-          {state.connection !== 'connecting' && entries.length === 0 && (
-            <div className="st-suggest">
-              <p>Try one of these:</p>
-              {STARTER_IDEAS.map((s) => (
-                <button key={s} type="button" disabled={noProvider} onClick={() => send(s)}>
-                  {s}
-                </button>
-              ))}
-            </div>
-          )}
-          {grouped.map((e, index) =>
-            e.kind === 'activity' ? (
-              <ActivityLine
-                key={e.key}
-                steps={e.steps}
-                agentName={agentName}
-                answerRunning={
-                  running &&
-                  !grouped
-                    .slice(index + 1)
-                    .some((entry) => entry.kind === 'message' && entry.message.role === 'user')
-                }
-              />
-            ) : (
-              <Entry
-                key={e.key}
-                e={e}
-                agentName={agentName}
-                modelName={modelName}
-                onRetry={retry}
-                onDiscard={discard}
-              />
-            ),
-          )}
-          {failure && <div className="st-failure">{failure}</div>}
-          {state.live.retry && <div className="st-note">The model call failed; trying again…</div>}
-        </div>
-      </div>
-      <div className="st-composer-wrap">
-        <div className="st-status" aria-live="polite" aria-atomic="true">
-          {status && (
-            <>
-              <span className="st-dot st-dot-working" aria-hidden />
-              {status}
-            </>
-          )}
-        </div>
-        <Composer
-          running={running}
-          disabled={noProvider}
-          {...(noProvider ? { placeholder: NO_PROVIDER_TEXT } : {})}
-
-          onSend={(t) => send(t)}
-          onStop={() => void stop()}
-          autoFocus
-          className="st-composer"
-        />
-        <p className="st-hint">Enter to send · Shift+Enter for a new line · Esc to stop</p>
-      </div>
+      <StudioThread
+        state={state}
+        entries={entries}
+        send={send}
+        stop={stop}
+        retry={retry}
+        discard={discard}
+        failure={failure}
+        agentName={agentName}
+        modelName={modelName}
+        status={status}
+        noProvider={noProvider}
+      />
     </div>
   );
-}
-
-function Entry({
-  e,
-  onRetry,
-  onDiscard,
-  agentName,
-  modelName,
-}: {
-  /** Steps never reach here: groupActivity folds them all into activity lines. */
-  e: Exclude<ActivityTimelineEntry, ActivityEntry>;
-  agentName: string;
-  modelName: string;
-  onRetry: (id: string) => void;
-  onDiscard: (id: string) => void;
-}) {
-  switch (e.kind) {
-    case 'approval':
-      return <ApprovalCard approval={e.approval} agentName={agentName} />;
-    case 'message': {
-      // e.g. "Instructions updated: folder Receipts added".
-      if (e.message.role === 'note') return <p className="st-note">{e.message.text}</p>;
-      const followUp = e.message.role === 'user' ? approvalFollowUp(e.message.text) : null;
-      if (followUp)
-        return (
-          <div className="st-user">
-            <span className={`st-tag ${followUp.decision === 'declined' ? 'st-tag-error' : ''}`}>
-              {followUp.decision === 'approved'
-                ? 'You approved this step once'
-                : `You declined this step${followUp.note ? `: ${followUp.note}` : ''}`}
-            </span>
-          </div>
-        );
-      return e.message.role === 'user' ? (
-        <div className="st-user">
-          <div className="st-bubble">{e.message.text}</div>
-        </div>
-      ) : (
-        <div className="st-agent">
-          <div className="st-agent-body">
-            {e.message.text && <Markdown text={e.message.text} modelName={modelName} />}
-            {e.message.status === 'stopped' && <span className="st-tag">Stopped early</span>}
-            {e.message.status === 'error' && (
-              <span className="st-tag st-tag-error">{e.message.error ?? 'Failed'}</span>
-            )}
-          </div>
-        </div>
-      );
-    }
-    case 'live':
-      return (
-        <div className="st-agent is-live" aria-busy>
-          <div className="st-agent-body">
-            {e.text ? (
-              <Markdown text={e.text} live />
-            ) : (
-              <span className="st-thinking">Thinking…</span>
-            )}
-            <span className="st-caret" aria-hidden />
-          </div>
-        </div>
-      );
-    case 'queued':
-      return (
-        <div className="st-user is-waiting">
-          <div className="st-bubble">{e.text}</div>
-          <span className="st-meta">Waiting for the current answer</span>
-        </div>
-      );
-    case 'pending':
-      return (
-        <div className={`st-user ${e.pending.state === 'failed' ? 'is-failed' : 'is-sending'}`}>
-          <div className="st-bubble">{e.pending.content}</div>
-          {e.pending.state === 'sending' ? (
-            <span className="st-meta">Sending…</span>
-          ) : (
-            <span className="st-meta">
-              Not sent: {e.pending.error}{' '}
-              <button type="button" onClick={() => onRetry(e.pending.requestId)}>
-                Retry
-              </button>{' '}
-              <button type="button" onClick={() => onDiscard(e.pending.requestId)}>
-                Discard
-              </button>
-            </span>
-          )}
-        </div>
-      );
-  }
 }
 
 /** The header's ⋯ menu: closes on Esc (focus back on ⋯) and on a click anywhere outside it. */

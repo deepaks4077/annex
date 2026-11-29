@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@alexagent/protocol": "workspace:*",
+    "@assistant-ui/react": "0.15.36",
     "@streamdown/math": "1.0.3",
     "katex": "0.16.47",
     "react": "19.3.1",
