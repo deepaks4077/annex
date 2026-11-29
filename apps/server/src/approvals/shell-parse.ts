@@ -5,7 +5,7 @@
  * - Each command in a sequence (`;`, `&&`, `||`, `&`, line breaks), pipeline, subshell, `{ … }`
  *   group, `$(…)`, backticks and `<(…)` is found, and so is each command inside a literal
  *   `bash -c` / `sh -c` string or an `eval`.
- * - Quoted text is data, not a command (`echo "rm -rf /"`). So are here-documents and comments.
+ * - Quoted text is data, not a command (`echo "rm -rf /"`). So are non-shell input bodies and comments.
  * - Scripts (`python -c`, script files) aren't looked into: layer 1, the ordinary user, stops those.
  * - Anything it can't read (an unclosed quote or bracket) returns `undefined`, and the caller lets
  *   the command through: this list gives clear messages; it isn't the protection.
@@ -18,6 +18,10 @@ export interface ShellCommand {
   writes: string[];
   /** Set when the command ends with `&` (runs in the background). */
   background: boolean;
+  /** Redirection paths, including reads, for lexical Locked path matching. */
+  redirects?: string[];
+  /** Literal here-document and here-string input, separate from shell words. */
+  inputs?: string[];
 }
 
 export interface FunctionDef {
@@ -34,6 +38,7 @@ export interface ParsedShell {
 
 type Token =
   | { t: 'word'; v: string; quoted: boolean; subs: string[] }
+  | { t: 'input'; v: string }
   | { t: 'op'; v: string }
   | { t: 'redir'; v: string };
 
@@ -41,6 +46,12 @@ class ParseError extends Error {}
 
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'ash', 'busybox']);
 const MAX_DEPTH = 4;
+
+/** Programs that interpret literal input as shell source. */
+export function isShellConsumer(words: string[]): boolean {
+  const prog = programName(unwrap(words)[0] ?? '');
+  return SHELLS.has(prog) || prog === 'eval' || prog === 'source' || prog === '.';
+}
 
 /** Every command `text` would run, or `undefined` if it can't be read. */
 export function parseShell(text: string): ParsedShell | undefined {
@@ -64,7 +75,7 @@ function parseList(text: string, depth: number): ParsedShell {
 function splitCommands(tokens: Token[], depth: number, out: ParsedShell): void {
   let cur: ShellCommand = { words: [], writes: [], background: false };
   const flush = (background = false) => {
-    if (cur.words.length) {
+    if (cur.words.length || cur.redirects?.length) {
       cur.background = background;
       out.commands.push(cur);
       nested(cur, depth, out);
@@ -78,9 +89,19 @@ function splitCommands(tokens: Token[], depth: number, out: ParsedShell): void {
       flush(tok.v === '&');
       continue;
     }
+    if (tok.t === 'input') {
+      (cur.inputs ??= []).push(tok.v);
+      continue;
+    }
     if (tok.t === 'redir') {
       const target = tokens[i + 1];
       if (target?.t === 'word') {
+        if (tok.v.endsWith('<<<')) {
+          (cur.inputs ??= []).push(target.v);
+          i++;
+          continue;
+        }
+        (cur.redirects ??= []).push(target.v);
         if (/>/.test(tok.v) && !/^\d*>&\d*-?$/.test(`${tok.v}${target.v}`))
           cur.writes.push(target.v);
         i++;
@@ -160,6 +181,13 @@ function functionAt(
 
 /** `bash -c '…'`, `sh -lc '…'`, `eval …`: the string is parsed as commands too. */
 function nested(cmd: ShellCommand, depth: number, out: ParsedShell): void {
+  if (isShellConsumer(cmd.words)) {
+    for (const input of cmd.inputs ?? []) {
+      const sub = parseList(input, depth + 1);
+      out.commands.push(...sub.commands);
+      out.functions.push(...sub.functions);
+    }
+  }
   const words = unwrap(cmd.words);
   const prog = programName(words[0] ?? '');
   let inner: string | undefined;
@@ -252,7 +280,12 @@ export function unwrap(words: string[]): string[] {
  */
 function tokenize(text: string, depth: number, out: ParsedShell): Token[] {
   const tokens: Token[] = [];
-  const heredocs: { delim: string; strip: boolean }[] = [];
+  const heredocs: {
+    delim: string;
+    strip: boolean;
+    expand: boolean;
+    token: { t: 'input'; v: string };
+  }[] = [];
   let word = '';
   let inWord = false;
   let quoted = false;
@@ -287,7 +320,28 @@ function tokenize(text: string, depth: number, out: ParsedShell): Token[] {
           const end = text.indexOf('\n', i);
           const line = text.slice(i, end === -1 ? n : end);
           i = end === -1 ? n : end + 1;
-          if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) break;
+          const content = h.strip ? line.replace(/^\t+/, '') : line;
+          if (content === h.delim) break;
+          h.token.v += `${content}\n`;
+        }
+        // An unquoted delimiter permits shell substitutions even for non-shell consumers.
+        // Quotes in the body are literal data and do not suppress these substitutions.
+        if (h.expand) {
+          const body = h.token.v;
+          for (let j = 0; j < body.length; j++) {
+            if (body[j] === '\\') {
+              j++;
+            } else if (body[j] === '$' && body[j + 1] === '(' && body[j + 2] !== '(') {
+              const end = closing(body, j + 2);
+              runSub(body.slice(j + 2, end));
+              j = end;
+            } else if (body[j] === '`') {
+              const end = body.indexOf('`', j + 1);
+              if (end === -1) throw new ParseError('unclosed backtick');
+              runSub(body.slice(j + 1, end));
+              j = end;
+            }
+          }
         }
       }
       continue;
@@ -430,10 +484,18 @@ function tokenize(text: string, depth: number, out: ParsedShell): Token[] {
       if (r === '<<' || r === '<<-') {
         // Here-document delimiter (its quotes don't matter here).
         while (text[i] === ' ' || text[i] === '\t') i++;
-        const dm = /^(?:'([^']*)'|"([^"]*)"|([^\s;&|<>()]+))/.exec(text.slice(i));
+        const dm = /^(?:'[^']*'|"[^"]*"|\\.|[^\s;&|<>()'"])+/.exec(text.slice(i));
         if (!dm) throw new ParseError('bad here-document');
+        const token = { t: 'input' as const, v: '' };
+        tokens.push(token);
         heredocs.push({
-          delim: (dm[1] ?? dm[2] ?? dm[3] ?? '').replace(/\\/g, ''),
+          token,
+          expand: !/['"\\]/.test(dm[0]),
+          delim: dm[0].replace(
+            /'([^']*)'|"([^"]*)"|\\(.)/g,
+            (_, single: string | undefined, double: string | undefined, escaped: string) =>
+              single ?? double ?? escaped,
+          ),
           strip: r === '<<-',
         });
         i += dm[0].length;

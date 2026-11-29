@@ -1,0 +1,42 @@
+cd /work/forms && python3 - <<'EOF'
+import re, zlib
+data=open('2020-03-29 WXXA invoice 2436316-1 - FWD.US PAC.pdf','rb').read()
+
+# map font object -> ttf stream
+objs={}
+for m in re.finditer(rb'(\d+) 0 obj(.*?)endobj', data, re.S):
+    objs[int(m.group(1))]=m.group(2)
+
+fonts={}
+for num,body in objs.items():
+    if b'/Type /Font' in body or b'/BaseFont' in body:
+        fm=re.search(rb'/BaseFont\s*/([#\w+,\-]+)', body)
+        tu=re.search(rb'/ToUnicode\s+(\d+) 0 R', body)
+        desc=re.search(rb'/FontDescriptor\s+(\d+) 0 R', body)
+        fonts[num]=(fm.group(1).decode() if fm else '?', int(tu.group(1)) if tu else None)
+
+def stream_of(num):
+    body=objs[num]
+    m=re.search(rb'stream\r?\n', body)
+    s=m.end(); e=body.find(b'endstream', s)
+    raw=body[s:e]
+    if b'/FlateDecode' in body[:m.start()]:
+        return zlib.decompress(raw)
+    return raw
+
+cmaps={}
+for num,(name,tu) in fonts.items():
+    if tu:
+        d=stream_of(tu).decode('latin-1')
+        mapping={}
+        for bf in re.finditer(r'beginbfchar(.*?)endbfchar', d, re.S):
+            for a,b in re.findall(r'<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>', bf.group(1)):
+                mapping[int(a,16)]=''.join(chr(int(b[i:i+4],16)) for i in range(0,len(b),4))
+        for bf in re.finditer(r'beginbfrange(.*?)endbfrange', d, re.S):
+            for a,b,c in re.findall(r'<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>', bf.group(1)):
+                a=int(a,16); b=int(b,16); c=int(c,16)
+                for i in range(a,b+1):
+                    mapping[i]=chr(c+i-a)
+        cmaps[num]=mapping
+print({k:(v[0], len(cmaps.get(k,{}))) for k,v in fonts.items()})
+EOF

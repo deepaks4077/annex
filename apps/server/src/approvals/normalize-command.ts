@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { isShellConsumer, parseShell } from './shell-parse.ts';
 
 /** Read shell words without running a shell, expanding variables, or touching the filesystem. */
 export function shellWords(text: string): string[] {
@@ -67,7 +68,18 @@ const components = [
 ];
 
 export function normalizedTargets(text: string, shell: boolean): string[] {
-  const words = shell ? shellWords(text) : [text];
+  // Parse before lexical glob matching: interpreter input is data, not shell words.
+  // Keep the conservative old treatment when the small parser cannot read the command.
+  const parsed = shell ? parseShell(text) : undefined;
+  const words = shell
+    ? parsed
+      ? parsed.commands.flatMap((cmd) => [
+          ...cmd.words,
+          ...(cmd.redirects ?? []),
+          ...(isShellConsumer(cmd.words) ? (cmd.inputs ?? []).flatMap(shellWords) : []),
+        ])
+      : shellWords(text)
+    : [text];
   // Inspect nested command strings too (e.g. bash -c 'ls ...\ Support/...').
   if (shell) {
     let nested = words;
