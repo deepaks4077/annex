@@ -307,15 +307,8 @@ describe('banners in the app (FS-Q4, FS-Q5)', () => {
   });
 });
 
-describe('the welcome suggestions are starter ideas, not test commands (public-release.md S2)', () => {
-  test('Studio offers the three starter ideas', async () => {
-    const studio = await Bun.file(
-      new URL('../src/candidates/studio/Studio.tsx', import.meta.url),
-    ).text();
-    expect(studio).not.toMatch(/'run ls \/'|'fail'|'change touch notes\.txt'|SUGGESTIONS/);
-    expect(studio).toContain('STARTER_IDEAS.map');
-  });
-});
+// The welcome suggestions (S2) are checked on the rendered chat screen, in
+// studio-chat.test.tsx.
 
 describe('price hints (ai-providers.md §7)', () => {
   test('a cheap model and a dearer one', () => {

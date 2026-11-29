@@ -1,0 +1,606 @@
+/**
+ * Today's chat screen (Studio), clicked through in a DOM (happy-dom) as a person would: typing,
+ * Enter, Stop, Retry, approvals, steps and the "no AI service" state (the acceptance
+ * tests CH-*, AP-*, LM-*, SB-*, AM-6). The tests find things by what a person sees (roles, labels,
+ * placeholders and visible text), never by class names or file layout, so they should survive a
+ * swap of the chat components. The server is a stand-in (chat-fake-server.ts): no real app, no
+ * model, no network.
+ */
+/* eslint-disable @typescript-eslint/require-await -- async act() flushes React's work, even for a sync event */
+/* eslint-disable @typescript-eslint/unbound-method -- the native value setter is called with .call(box) */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { act } from 'react';
+import type { Root } from 'react-dom/client';
+import { Window } from 'happy-dom';
+import type { ConversationSummary } from '@alexagent/protocol';
+import {
+  FakeEventSource,
+  FakeServer,
+  approval,
+  conversation,
+  message,
+  running,
+  step,
+  stepMessage,
+} from './chat-fake-server.ts';
+
+// ---------- a browser window and a stand-in server ----------
+
+const win = new Window({ url: 'http://127.0.0.1:4414/' });
+let server = new FakeServer();
+const saved = new Map<string, PropertyDescriptor | undefined>();
+for (const [name, value] of Object.entries({
+  window: win,
+  document: win.document,
+  navigator: win.navigator,
+  location: win.location,
+  HTMLElement: win.HTMLElement,
+  HTMLInputElement: win.HTMLInputElement,
+  HTMLTextAreaElement: win.HTMLTextAreaElement,
+  Node: win.Node,
+  Event: win.Event,
+  KeyboardEvent: win.KeyboardEvent,
+  MouseEvent: win.MouseEvent,
+  getComputedStyle: win.getComputedStyle.bind(win),
+  requestAnimationFrame: win.requestAnimationFrame.bind(win),
+  cancelAnimationFrame: win.cancelAnimationFrame.bind(win),
+  ResizeObserver: win.ResizeObserver,
+  localStorage: win.localStorage,
+  sessionStorage: win.sessionStorage,
+  EventSource: FakeEventSource,
+  fetch: (input: string, init?: RequestInit) => server.fetch(input, init),
+  IS_REACT_ACT_ENVIRONMENT: true,
+})) {
+  saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+
+// react-dom decides whether it has a DOM when it loads, so load it (and the app) only now.
+let createRoot: typeof import('react-dom/client').createRoot;
+let Studio: typeof import('../src/candidates/studio/Studio.tsx').Studio;
+let STARTER_IDEAS: readonly string[];
+let stopList: () => void;
+beforeAll(async () => {
+  ({ createRoot } = await import('react-dom/client'));
+  ({ Studio } = await import('../src/candidates/studio/Studio.tsx'));
+  ({ STARTER_IDEAS } = await import('../src/setup/flow.ts'));
+  const { listStore } = await import('../src/state/stores.ts');
+  stopList = () => listStore.stop();
+});
+
+let root: Root | undefined;
+beforeEach(() => {
+  server = new FakeServer();
+});
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  root = undefined;
+  win.document.body.innerHTML = '';
+  win.location.hash = '';
+});
+afterAll(async () => {
+  stopList();
+  for (const [name, before] of saved) {
+    if (before) Object.defineProperty(globalThis, name, before);
+    else Reflect.deleteProperty(globalThis, name);
+  }
+  await win.happyDOM.close();
+});
+
+let nextId = 0;
+/** Opens the app on a new conversation, and the server sends its first snapshot. */
+async function openChat(state: Parameters<FakeServer['snapshot']>[1] = {}) {
+  const c = conversation(`c${++nextId}`);
+  win.location.hash = `#/c/${c.id}`;
+  const container = win.document.createElement('div');
+  win.document.body.appendChild(container);
+  await act(async () => {
+    root = createRoot(container as unknown as HTMLElement);
+    root.render(<Studio />);
+  });
+  await settle();
+  await act(async () => server.emitList({ type: 'snapshot', conversations: [c] }));
+  await settle();
+  await act(async () => server.snapshot(c, state));
+  await settle();
+  return c;
+}
+
+/** Lets the page's requests answer and React redraw. */
+async function settle() {
+  for (let i = 0; i < 5; i++)
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+}
+
+async function wait(ms: number) {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+/** The server pushes an event to the open conversation. */
+async function serverSays(c: ConversationSummary, event: Parameters<FakeServer['emit']>[1]) {
+  await act(async () => server.emit(c.id, event));
+  await settle();
+}
+
+// ---------- reading the page like a person ----------
+
+const isShown = (el: Element) => !el.closest('[hidden]');
+/** What a screen reader calls it: its label, or its text without the decorative (aria-hidden) parts. */
+function nameOf(el: Element): string {
+  const label = el.getAttribute('aria-label');
+  if (label) return label;
+  const copy = el.cloneNode(true) as Element;
+  for (const hidden of copy.querySelectorAll('[aria-hidden="true"]')) hidden.remove();
+  return copy.textContent.replace(/\s+/g, ' ').trim();
+}
+const page = () => win.document.body.textContent;
+/** The conversation itself (the live log), as text. */
+const log = () => win.document.querySelector('[role="log"]')?.textContent ?? '';
+
+function buttons(name: string | RegExp) {
+  const all = [...win.document.querySelectorAll('button')] as unknown as HTMLButtonElement[];
+  return all.filter((b) => {
+    const n = nameOf(b);
+    return isShown(b) && (typeof name === 'string' ? n === name : name.test(n));
+  });
+}
+
+function button(name: string | RegExp): HTMLButtonElement {
+  const found = buttons(name);
+  if (found.length !== 1) throw new Error(`expected one button "${String(name)}", ${found.length}`);
+  return found[0] as HTMLButtonElement;
+}
+
+/** The message box, found by its label. */
+function box(): HTMLTextAreaElement {
+  const found = win.document.querySelector('[aria-label="Message"]');
+  if (!found) throw new Error('no message box');
+  return found as unknown as HTMLTextAreaElement;
+}
+
+function byPlaceholder(text: string): HTMLInputElement {
+  const found = [...win.document.querySelectorAll('input, textarea')].find(
+    (el) => el.getAttribute('placeholder') === text,
+  );
+  if (!found) throw new Error(`no field "${text}"`);
+  return found as unknown as HTMLInputElement;
+}
+
+/** The approval cards on the page. */
+const approvalCards = () =>
+  [...win.document.querySelectorAll('[role="group"]')].filter((el) =>
+    /approval/i.test(el.getAttribute('aria-label') ?? ''),
+  );
+
+/** How often `text` appears on the page. */
+const count = (text: string) => page().split(text).length - 1;
+
+/** Each text appears in the conversation, in this order. */
+function expectInOrder(...texts: string[]) {
+  const all = log();
+  const at = texts.map((t) => all.indexOf(t));
+  expect(at.every((i) => i >= 0)).toBe(true);
+  expect([...at].sort((a, b) => a - b)).toEqual(at);
+}
+
+// ---------- doing things like a person ----------
+
+async function type(field: HTMLTextAreaElement | HTMLInputElement, text: string) {
+  const proto =
+    field.tagName === 'TEXTAREA'
+      ? win.HTMLTextAreaElement.prototype
+      : win.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  await act(async () => {
+    setter?.call(field, text);
+    field.dispatchEvent(new win.Event('input', { bubbles: true }) as unknown as Event);
+  });
+}
+
+/** One key press, as its own browser task (so React redraws between two quick presses). */
+async function press(target: Element, key: string, options: { shiftKey?: boolean } = {}) {
+  const event = new win.KeyboardEvent('keydown', {
+    key,
+    bubbles: true,
+    cancelable: true,
+    ...options,
+  });
+  await act(async () => {
+    target.dispatchEvent(event as unknown as Event);
+  });
+  await settle();
+  return event;
+}
+
+async function click(target: HTMLButtonElement) {
+  await act(async () => {
+    target.click();
+  });
+  await settle();
+}
+
+const sends = () =>
+  server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/messages'));
+const sendBody = (i: number) =>
+  sends()[i]?.body as { requestId: string; content: string; mode?: string };
+const aborts = () =>
+  server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/abort'));
+
+// ---------- the message box ----------
+
+describe('sending a message (CH-5, CH-7, CH-8)', () => {
+  test('Enter sends the message once; it shows as sending until the server saves it', async () => {
+    const c = await openChat();
+    await type(box(), 'Hello there');
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(1);
+    expect(sendBody(0).content).toBe('Hello there');
+    expect(box().value).toBe('');
+    expect(log()).toContain('Hello there');
+    expect(log()).toContain('Sending…');
+
+    await serverSays(c, {
+      type: 'item',
+      item: message('user', 'Hello there', { requestId: sendBody(0).requestId }),
+    });
+    expect(count('Hello there')).toBe(1);
+    expect(log()).not.toContain('Sending…');
+  });
+
+  test('pressing Enter twice quickly sends once', async () => {
+    await openChat();
+    await type(box(), 'Only once, please');
+    await press(box(), 'Enter');
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(1);
+    expect(count('Only once, please')).toBe(1);
+  });
+
+  test('clicking Send twice quickly sends once', async () => {
+    await openChat();
+    await type(box(), 'Clicked twice');
+    const send = button('Send');
+    await click(send);
+    await click(send);
+    expect(sends()).toHaveLength(1);
+  });
+
+  test('Shift+Enter is left to the box (a new line), and does not send', async () => {
+    await openChat();
+    await type(box(), 'First line');
+    const shiftEnter = await press(box(), 'Enter', { shiftKey: true });
+    // The browser adds the new line itself: the app must not cancel the key or send.
+    expect(shiftEnter.defaultPrevented).toBe(false);
+    expect(sends()).toHaveLength(0);
+    expect(box().value).toBe('First line');
+
+    await type(box(), 'First line\nSecond line');
+    const enter = await press(box(), 'Enter');
+    expect(enter.defaultPrevented).toBe(true);
+    expect(sendBody(0).content).toBe('First line\nSecond line');
+  });
+
+  test('Send is greyed out when the box is empty or only spaces, and Enter sends nothing', async () => {
+    await openChat();
+    expect(button('Send').disabled).toBe(true);
+    await type(box(), '   \n  ');
+    expect(button('Send').disabled).toBe(true);
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(0);
+    await type(box(), ' a ');
+    expect(button('Send').disabled).toBe(false);
+    await press(box(), 'Enter');
+    expect(sendBody(0).content).toBe('a');
+  });
+});
+
+// ---------- while an answer is running ----------
+
+describe('while an answer is being written (CH-3, CH-2)', () => {
+  test('a new message waits for the current answer, sent as a queued message, never a steer', async () => {
+    const c = await openChat({
+      items: [message('user', 'Write me a poem')],
+      live: running({ text: 'Roses are' }),
+    });
+    expect(box().getAttribute('placeholder')).toBe(
+      'Agent is working. Your message will wait its turn.',
+    );
+    expect(buttons('Send')).toHaveLength(0);
+    expect(buttons('Stop')).toHaveLength(1);
+
+    await type(box(), 'Make it rhyme');
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(1);
+    expect(sendBody(0).mode).not.toBe('steer');
+    expect(count('Make it rhyme')).toBe(1);
+    expect(count('Waiting for the current answer')).toBe(1);
+
+    // The server puts it in line: still shown once, still waiting.
+    await serverSays(c, {
+      type: 'live',
+      live: running({ text: 'Roses are red' }),
+      queued: [{ id: 'q1', text: 'Make it rhyme', requestId: sendBody(0).requestId }],
+    });
+    expect(count('Make it rhyme')).toBe(1);
+    expect(count('Waiting for the current answer')).toBe(1);
+
+    // The answer ends and the waiting message is saved: shown once, no longer waiting.
+    await serverSays(c, { type: 'item', item: message('assistant', 'Roses are red.') });
+    await serverSays(c, {
+      type: 'item',
+      item: message('user', 'Make it rhyme', { requestId: sendBody(0).requestId }),
+    });
+    await serverSays(c, { type: 'live', live: running(), queued: [] });
+    expect(count('Make it rhyme')).toBe(1);
+    expect(page()).not.toContain('Waiting for the current answer');
+  });
+
+  test('Esc in the message box stops the answer; the answer then shows Stopped early', async () => {
+    const c = await openChat({
+      items: [message('user', 'Count to a million')],
+      live: running({ text: 'One, two' }),
+    });
+    await press(box(), 'Escape');
+    expect(aborts()).toHaveLength(1);
+
+    await serverSays(c, {
+      type: 'item',
+      item: message('assistant', 'One, two', { status: 'stopped' }),
+    });
+    await serverSays(c, {
+      type: 'live',
+      live: { ...running(), running: false, failure: { reason: 'aborted' } },
+      queued: [],
+    });
+    expect(log()).toContain('Stopped early');
+    expect(buttons('Send')).toHaveLength(1);
+    // With nothing running, Esc stops nothing.
+    await press(box(), 'Escape');
+    expect(aborts()).toHaveLength(1);
+  });
+
+  test('the Stop button stops the answer too', async () => {
+    await openChat({ items: [message('user', 'Go')], live: running() });
+    expect(log()).toContain('Thinking…');
+    await click(button('Stop'));
+    expect(aborts()).toHaveLength(1);
+  });
+});
+
+// ---------- a message that wasn't sent ----------
+
+describe('a message that was not sent (LM-1, LM-2)', () => {
+  const refuse = () =>
+    server.sendReplies.push({
+      status: 429,
+      body: {
+        error: { code: 'budget_exceeded', message: 'This conversation reached its $2.00 limit.' },
+      },
+    });
+
+  test('shows Not sent with the reason; Retry sends the same message again', async () => {
+    const c = await openChat();
+    refuse();
+    await type(box(), 'Try this');
+    await press(box(), 'Enter');
+    expect(log()).toContain('Not sent: This conversation reached its $2.00 limit.');
+    expect(buttons('Retry')).toHaveLength(1);
+    expect(buttons('Discard')).toHaveLength(1);
+
+    await click(button('Retry'));
+    expect(sends()).toHaveLength(2);
+    // The same request again, so the server can tell it is not a second message.
+    expect(sendBody(1)).toEqual(sendBody(0));
+    expect(log()).not.toContain('Not sent');
+
+    await serverSays(c, {
+      type: 'item',
+      item: message('user', 'Try this', { requestId: sendBody(0).requestId }),
+    });
+    expect(count('Try this')).toBe(1);
+    expect(buttons('Retry')).toHaveLength(0);
+  });
+
+  test('Discard removes it without sending', async () => {
+    await openChat();
+    refuse();
+    await type(box(), 'Never mind');
+    await press(box(), 'Enter');
+    expect(log()).toContain('Not sent');
+    await click(button('Discard'));
+    expect(page()).not.toContain('Never mind');
+    expect(page()).not.toContain('Not sent');
+    expect(sends()).toHaveLength(1);
+  });
+});
+
+// ---------- approvals ----------
+
+describe('the approval card (AP-2 to AP-5, chat-ui.md §12)', () => {
+  const decisions = (id: string) => server.sent('POST', `/api/approvals/${id}`);
+
+  test('Approve once and Decline are greyed out for the first 500 ms, then work', async () => {
+    const id = crypto.randomUUID();
+    const c = await openChat({ items: [message('user', 'Clean up')], live: running() });
+    await serverSays(c, { type: 'approval', approval: approval(id, c.id, 'rm -rf /work/tmp') });
+    expect(approvalCards()).toHaveLength(1);
+    expect(page()).toContain('Alex wants to run a command');
+    expect(page()).toContain('rm -rf /work/tmp');
+    expect(page()).toContain('Alex is waiting for your approval');
+    expect(button('Approve once').disabled).toBe(true);
+    expect(button('Decline…').disabled).toBe(true);
+    // An accidental early click does nothing.
+    await click(button('Approve once'));
+    await wait(300);
+    expect(button('Approve once').disabled).toBe(true);
+    expect(decisions(id)).toHaveLength(0);
+
+    await wait(250);
+    expect(button('Approve once').disabled).toBe(false);
+    expect(button('Decline…').disabled).toBe(false);
+    await click(button('Approve once'));
+    await click(button('Approve once'));
+    expect(decisions(id)).toHaveLength(1);
+    expect(decisions(id)[0]?.body).toEqual({ decision: 'approve' });
+
+    // The card stays until the server says the request was decided.
+    expect(approvalCards()).toHaveLength(1);
+    await serverSays(c, {
+      type: 'approval',
+      approval: { ...approval(id, c.id, 'rm -rf /work/tmp'), status: 'consumed' },
+    });
+    expect(approvalCards()).toHaveLength(0);
+  });
+
+  test('Decline with a note sends the note; the card stays until the server decides', async () => {
+    const id = crypto.randomUUID();
+    const c = await openChat({ items: [message('user', 'Clean up')], live: running() });
+    await serverSays(c, { type: 'approval', approval: approval(id, c.id, 'rm notes.txt') });
+    await wait(550);
+    await click(button('Decline…'));
+    const note = byPlaceholder('Optional note for the agent (why not, or what to do instead)');
+    await type(note, '  Keep notes.txt  ');
+    await click(button('Decline'));
+    expect(decisions(id)).toHaveLength(1);
+    expect(decisions(id)[0]?.body).toEqual({ decision: 'decline', note: 'Keep notes.txt' });
+    expect(approvalCards()).toHaveLength(1);
+
+    await serverSays(c, {
+      type: 'approval',
+      approval: { ...approval(id, c.id, 'rm notes.txt'), status: 'denied', note: 'Keep notes.txt' },
+    });
+    await serverSays(c, {
+      type: 'item',
+      item: message('user', `Declined ${id}: Keep notes.txt`),
+    });
+    expect(approvalCards()).toHaveLength(0);
+    expect(log()).toContain('You declined this step: Keep notes.txt');
+  });
+
+  test('Back leaves the note without declining', async () => {
+    const id = crypto.randomUUID();
+    const c = await openChat({ live: running() });
+    await serverSays(c, { type: 'approval', approval: approval(id, c.id, 'ls') });
+    await wait(550);
+    await click(button('Decline…'));
+    await click(button('Back'));
+    expect(buttons('Approve once')).toHaveLength(1);
+    expect(decisions(id)).toHaveLength(0);
+  });
+
+  // Known safety gap (approveOnEnter: never): Enter on a focused "Approve once"
+  // approves today. The hardened approval card fixes it; the button order awaits the owner.
+  test.todo('Enter never approves, even when Approve once has focus', async () => {
+    const id = crypto.randomUUID();
+    const c = await openChat({ live: running() });
+    await serverSays(c, { type: 'approval', approval: approval(id, c.id, 'rm -rf /work') });
+    await wait(550);
+    const approve = button('Approve once');
+    approve.focus();
+    const enter = await press(approve, 'Enter');
+    // A browser turns Enter on a focused button into a click unless the page cancels the key.
+    if (!enter.defaultPrevented) await click(approve);
+    expect(decisions(id)).toHaveLength(0);
+  });
+});
+
+// ---------- steps ----------
+
+describe('steps on the page (SB-1, SB-2, SB-6)', () => {
+  test('steps next to each other fold into one line; an answer between them starts a new one', async () => {
+    await openChat({
+      items: [
+        message('user', 'Tidy my receipts'),
+        stepMessage(step('t1', 'ls /work', { output: 'a.pdf\nb.pdf' })),
+        stepMessage(step('t2', 'mkdir /work/2026')),
+        message('assistant', 'Found two receipts.'),
+        stepMessage(step('t3', 'mv /work/b.pdf /work/2026', { status: 'failed', exitCode: 1 })),
+        message('assistant', 'One move failed.'),
+      ],
+    });
+    expectInOrder(
+      'Tidy my receipts',
+      'Alex used its computer 2 times',
+      'Found two receipts.',
+      'Alex used its computer 1 time',
+      'One move failed.',
+    );
+    expect(buttons(/^Alex used its computer/)).toHaveLength(2);
+
+    // A finished group without failures starts closed; open it to see each step.
+    const first = button(/used its computer 2 times/);
+    expect(first.getAttribute('aria-expanded')).toBe('false');
+    expect(buttons(/ls \/work/)).toHaveLength(0);
+    await click(first);
+    expect(first.getAttribute('aria-expanded')).toBe('true');
+    expect(buttons(/^Ran ls \/work/)).toHaveLength(1);
+    expect(buttons(/Ran mkdir \/work\/2026/)).toHaveLength(1);
+
+    // A group with a failed step says so and starts open, with the failure shown.
+    const second = button(/used its computer 1 time/);
+    expect(nameOf(second)).toContain('1 failed');
+    expect(second.getAttribute('aria-expanded')).toBe('true');
+    expect(nameOf(button(/mv \/work\/b\.pdf/))).toContain('Failed');
+  });
+
+  test('a running step shows live and open; it stays one line when it finishes', async () => {
+    const c = await openChat({
+      items: [message('user', 'List my files')],
+      live: running({ steps: [step('t1', 'ls /work', { status: 'running', exitCode: null })] }),
+    });
+    expect(page()).toContain('Alex is working in its computer…');
+    const line = button(/^Alex used its computer 1 time/);
+    expect(line.getAttribute('aria-expanded')).toBe('true');
+    expect(nameOf(button(/ls \/work/))).toContain('Running…');
+
+    await serverSays(c, { type: 'item', item: stepMessage(step('t1', 'ls /work')) });
+    await serverSays(c, { type: 'live', live: running({ text: 'You have' }), queued: [] });
+    expect(buttons(/^Alex used its computer/)).toHaveLength(1);
+    expect(nameOf(button(/ls \/work/))).not.toContain('Running…');
+    expectInOrder('List my files', 'Alex used its computer 1 time', 'You have');
+  });
+
+  test('an approval card stays apart from the steps before it', async () => {
+    const id = crypto.randomUUID();
+    await openChat({
+      items: [message('user', 'Clean up'), stepMessage(step('t1', 'ls /work'))],
+      live: running({ steps: [step('t2', 'rm /work/a', { status: 'blocked', exitCode: null })] }),
+      approvals: [approval(id, 'c', 'rm /work/a')],
+    });
+    expect(buttons(/^Alex used its computer 2 times/)).toHaveLength(1);
+    expect(nameOf(button(/rm \/work\/a/))).toContain('Not run');
+    expectInOrder('Alex used its computer 2 times', 'Alex wants to run a command');
+  });
+});
+
+// ---------- setup state ----------
+
+describe('the empty conversation and setup', () => {
+  test('offers the starter ideas, not test commands (public-release.md S2); one click sends it', async () => {
+    await openChat();
+    expect(log()).toContain('Try one of these:');
+    for (const idea of STARTER_IDEAS) expect(button(idea).disabled).toBe(false);
+    for (const testCommand of ['run ls /', 'fail', 'change touch notes.txt'])
+      expect(buttons(testCommand)).toHaveLength(0);
+    await click(button('Plan a weekend trip'));
+    expect(sendBody(0).content).toBe('Plan a weekend trip');
+  });
+
+  test('with no AI service set up, nothing can be sent (AM-6)', async () => {
+    server.needs = ['provider'];
+    await openChat();
+    expect(page()).toContain('Connect an AI service to start chatting.');
+    expect(buttons('Connect OpenRouter')).toHaveLength(1);
+    expect(box().disabled).toBe(true);
+    expect(box().getAttribute('placeholder')).toBe('Connect an AI service to start chatting');
+    expect(button('Send').disabled).toBe(true);
+    for (const idea of STARTER_IDEAS) expect(button(idea).disabled).toBe(true);
+    await press(box(), 'Enter');
+    await click(button('Plan a weekend trip'));
+    expect(sends()).toHaveLength(0);
+  });
+});

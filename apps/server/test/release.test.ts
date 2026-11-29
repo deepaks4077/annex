@@ -41,6 +41,13 @@ import type { SandboxManager } from '../src/tools/sandbox/contract.ts';
 import { startAgent, tempDir, type TestAgent } from './helpers.ts';
 import { assistantText } from './tool-helpers.ts';
 
+/** The root package.json's version, so a version bump doesn't break the settings test. */
+const ROOT_VERSION = (
+  JSON.parse(readFileSync(join(import.meta.dir, '../../../package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
+
 const OR_KEY = 'sk-or-v1-TESTKEY-aaaa1111bbbb2222cccc3333dddd';
 const OR_KEY_2 = 'sk-or-v1-TESTKEY-eeee4444ffff5555gggg6666z9y8';
 const TF_KEY = 'tf-TESTKEY-77776666555544443333';
@@ -278,7 +285,7 @@ test('settings: defaults, then PUT stores each field in app.sqlite and they surv
     webSearchReady: false,
     budget: { conversationCapUsd: 2, dailyCapUsd: 5, todayUsd: 0 },
     setByEnvironment: [],
-    version: '0.1.0',
+    version: ROOT_VERSION,
   });
   const res = await a.request('PUT', '/api/settings', {
     agentName: ' Robin ',
