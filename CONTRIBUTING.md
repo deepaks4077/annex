@@ -40,7 +40,10 @@ models.
 | `bun run build`   | Build the web app into `apps/web/dist`                                                                                                                                            |
 
 The git hooks check formatting and lint before each commit, and run the typecheck and tests before
-each push.
+each push. They also refuse a commit whose files or message hold something shaped like a real key
+(an API key, a token, a private key). With [gitleaks](https://github.com/gitleaks/gitleaks)
+installed (`brew install gitleaks`), that check knows many more kinds of key. Made-up keys in tests
+should say so, for example `TESTKEY` or `FAKE` in the value.
 
 Without an AI key, scripted test replies are available only in `bun run dev` and tests.
 `bun run start` and Preview require an OpenRouter key to chat and never offer those test models.

@@ -6,12 +6,16 @@ import { join } from 'node:path';
 import {
   checkReleaseIdentity,
   isPrivatePath,
+  parseMessageOverrides,
   personalTerms,
   PUBLIC_REPOSITORY_URL,
+  publicMessage,
   scanPersonal,
   scanSecrets,
   stripDocRefs,
 } from '../../scripts/release-check.ts';
+import { messageText } from '../../scripts/commit-guard.ts';
+import { gitleaksInstalled } from '../../scripts/gitleaks.ts';
 import { install, uninstall, MARKER } from '../../scripts/install-push-guard.ts';
 
 const scripts = join(import.meta.dir, '..', '..', 'scripts');
@@ -477,4 +481,311 @@ test('guard install: keeps the earlier hook and puts it back on remove', () => {
   uninstall(hooks);
   expect(readFileSync(join(hooks, 'pre-push'), 'utf8')).toContain('earlier');
   expect(existsSync(join(hooks, 'pre-push-release-guard'))).toBe(false);
+});
+
+// ---------- Shared history: one public commit per step on mvp's main line ----------
+
+test('public messages: merge summaries, no co-author lines or design-doc references', () => {
+  const docs = ['design.md', 'harness.md'];
+  expect(
+    publicMessage(
+      "Merge branch 'sandbox-s1': real SandboxManager (design.md §11.1)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n",
+      docs,
+    ),
+  ).toBe('Real SandboxManager');
+  expect(publicMessage('Merge image-published + release-scan-public: Preview image', docs)).toBe(
+    'Preview image',
+  );
+  expect(publicMessage("Merge branch 'ui-sidebar'", docs)).toBe('Merge ui-sidebar');
+  expect(
+    publicMessage(
+      'feat(server): tool bridge\n\nSee harness.md §7.1 for why.\n\n\n\nMore detail.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\nSigned-off-by: Someone <a@b.c>',
+      docs,
+    ),
+  ).toBe('feat(server): tool bridge\n\nSee for why.\n\nMore detail.');
+  expect(publicMessage('Co-Authored-By: Claude <noreply@anthropic.com>', docs)).toBe('Update');
+});
+
+test('message rewordings: commit id, then the new message; notes and bad lines', () => {
+  expect(parseMessageOverrides('# notes\nABCDEF1 Better words here\n\n')).toEqual([
+    { prefix: 'abcdef1', message: 'Better words here' },
+  ]);
+  expect(() => parseMessageOverrides('abc Too short an id')).toThrow('release-messages');
+});
+
+/** A side branch merged into mvp with --no-ff, like the build coordinator's merges. */
+function mergeBranch(
+  git: (...args: string[]) => string,
+  dir: string,
+  branch: string,
+  file: string,
+  text: string,
+  message: string,
+) {
+  git('checkout', '-q', '-b', branch);
+  writeFileSync(join(dir, file), text);
+  git('add', '.');
+  git('commit', '-q', '-m', `wip on ${branch}`);
+  git('commit', '-q', '--allow-empty', '-m', `fixup on ${branch}`);
+  git('checkout', '-q', 'mvp');
+  git('merge', '-q', '--no-ff', branch, '-m', message);
+}
+
+test('release history: one commit per mvp step, private-only steps skipped, dates kept, messages cleaned', () => {
+  const { dir, git } = repo();
+  expect(release(dir).status).toBe(0);
+  const first = git('rev-parse', 'release');
+  expect(git('rev-parse', 'refs/alexagent/release-sources/release')).toBe(git('rev-parse', 'mvp'));
+
+  // A step that changes only docs, a merged branch, and a commit made on mvp itself.
+  writeFileSync(join(dir, 'docs', 'design.md'), '# private design, rev 2\n');
+  git('commit', '-qam', 'docs: design rev 2');
+  mergeBranch(
+    git,
+    dir,
+    'feat-b',
+    'src/b.ts',
+    '// Adds b (design.md §4).\nexport const b = 2;\n',
+    'Merge feat-b: adds b (design.md §4)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>',
+  );
+  const merge = git('rev-parse', 'mvp');
+  writeFileSync(join(dir, 'package.json'), '{ "version": "0.2.0" }\n');
+  git('commit', '-qam', 'Raise the version to 0.2.0');
+
+  const dry = release(dir, '--dry-run');
+  expect(dry.status).toBe(0);
+  expect(dry.stdout).toContain('New commits on release (2)');
+  expect(dry.stdout).toContain('Skipped 1 step(s) that change only private files.');
+  expect(git('rev-parse', 'release')).toBe(first);
+
+  const r = release(dir);
+  expect(r.status).toBe(0);
+  expect(r.stdout).toContain('2 more commits');
+  expect(git('log', '--format=%s', 'release')).toBe(
+    'Raise the version to 0.2.0\nAdds b\nAnnex 0.1.0',
+  );
+  expect(git('show', '-s', '--format=%B', 'release~1')).toBe('Adds b');
+  expect(git('show', '-s', '--format=%aI|%cI', 'release~1')).toBe(
+    git('show', '-s', '--format=%aI|%cI', merge),
+  );
+  expect(git('show', '-s', '--format=%ae %ce', 'release~1')).toBe(
+    `${publicIdentity.ALEXAGENT_RELEASE_AUTHOR_EMAIL} ${publicIdentity.ALEXAGENT_RELEASE_AUTHOR_EMAIL}`,
+  );
+  expect(git('show', 'release~1:src/b.ts')).toBe('// Adds b.\nexport const b = 2;');
+  expect(git('rev-parse', 'v0.2.0')).toBe(git('rev-parse', 'release'));
+  expect(git('rev-list', '--count', 'release')).toBe('3');
+  expect(spawnSync('git', ['merge-base', 'mvp', 'release'], { cwd: dir }).status).not.toBe(0);
+  expect(git('rev-parse', 'refs/alexagent/release-sources/release')).toBe(git('rev-parse', 'mvp'));
+  // Nothing new: no commit, no tag.
+  expect(release(dir).stdout).toContain('no new commit');
+
+  // A reworded message from <git folder>/info/release-messages.
+  writeFileSync(join(dir, 'src', 'c.ts'), 'export const c = 3;\n');
+  writeFileSync(join(dir, 'package.json'), '{ "version": "0.3.0" }\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'adds c, badly worded');
+  writeFileSync(
+    join(dir, '.git', 'info', 'release-messages'),
+    `${git('rev-parse', '--short=9', 'mvp')} Add c\n`,
+  );
+  expect(release(dir).status).toBe(0);
+  expect(git('show', '-s', '--format=%s', 'release')).toBe('Add c');
+});
+
+test('release history: a secret or personal detail in any step, or in a message, stops it all', () => {
+  const { dir, git } = repo();
+  expect(release(dir).status).toBe(0);
+  // Added and removed again: it would still be in the shared history.
+  writeFileSync(join(dir, 'src', 'k.ts'), `export const k = '${realShaped}';\n`);
+  git('add', '.');
+  git('commit', '-q', '-m', 'oops');
+  git('rm', '-q', 'src/k.ts');
+  git('commit', '-q', '-m', 'remove it');
+  git('commit', '-q', '--allow-empty', '-m', 'Thanks to Test Builder for the idea');
+  writeFileSync(join(dir, 'package.json'), '{ "version": "0.2.0" }\n');
+  git('commit', '-qam', 'version');
+  const before = git('show-ref');
+  const r = release(dir);
+  expect(r.status).toBe(1);
+  expect(r.stderr).toContain('NOT RELEASED');
+  expect(r.stderr).toMatch(/possible OpenRouter key: src\/k\.ts:1 \(in [0-9a-f]{7}\)/);
+  expect(r.stderr).not.toContain(realShaped);
+  expect(git('show-ref')).toBe(before);
+});
+
+test('release history: finds where the release branch came from, or takes --since', () => {
+  const { dir, git } = repo();
+  expect(release(dir).status).toBe(0);
+  git('update-ref', '-d', 'refs/alexagent/release-sources/release');
+  writeFileSync(join(dir, 'docs', 'design.md'), '# private design, rev 2\n');
+  git('commit', '-qam', 'docs only');
+  writeFileSync(join(dir, 'src', 'b.ts'), 'export const b = 2;\n');
+  writeFileSync(join(dir, 'package.json'), '{ "version": "0.2.0" }\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'adds b');
+  const dry = release(dir, '--dry-run');
+  expect(dry.status).toBe(0);
+  // The newest mvp commit with the same public files: the docs-only step.
+  expect(dry.stdout).toContain(`release matches mvp at ${git('rev-parse', '--short', 'mvp~1')}`);
+  expect(dry.stdout).toContain('New commits on release (1)');
+
+  // A release branch that matches no mvp commit needs --since.
+  const trial = repo();
+  trial.git('checkout', '-q', '--orphan', 'other');
+  trial.git('commit', '-q', '-m', 'unrelated');
+  trial.git('branch', '-q', 'release');
+  trial.git('checkout', '-q', 'mvp');
+  const stuck = release(trial.dir, '--dry-run');
+  expect(stuck.status).toBe(1);
+  expect(stuck.stderr).toContain('--since');
+  const withSince = release(trial.dir, '--dry-run', '--since', 'mvp');
+  expect(withSince.status).toBe(0);
+  expect(withSince.stdout).not.toContain('New commits');
+});
+
+// ---------- Commit hooks ----------
+
+const noreply = '12345+example-release@users.noreply.github.com';
+const noreplyIdentity = {
+  GIT_AUTHOR_NAME: 'Example Release',
+  GIT_AUTHOR_EMAIL: noreply,
+  GIT_COMMITTER_NAME: 'Example Release',
+  GIT_COMMITTER_EMAIL: noreply,
+};
+const guard = (cwd: string, env: Record<string, string>, ...args: string[]) =>
+  spawnSync(process.execPath, [join(scripts, 'commit-guard.ts'), ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
+
+test('commit guard: secrets are stopped everywhere, for everyone', () => {
+  const { dir, git } = repo();
+  writeFileSync(join(dir, 'docs', 'notes.md'), `key: ${realShaped}\n`);
+  git('add', '.');
+  const r = guard(dir, fakeGitIdentity, 'staged');
+  expect(r.status).toBe(1);
+  expect(r.stderr).toContain('COMMIT STOPPED');
+  expect(r.stderr).toContain('possible OpenRouter key: docs/notes.md:1');
+  expect(r.stderr).not.toContain(realShaped);
+  // Without alexagent.commitGuard, personal words and identities aren't checked.
+  git('reset', '-q');
+  writeFileSync(join(dir, 'src', 'p.ts'), '// written by Test Builder\n');
+  git('add', 'src/p.ts');
+  expect(guard(dir, fakeGitIdentity, 'staged').status).toBe(0);
+  const msg = join(dir, 'msg.txt');
+  writeFileSync(msg, `Add the key ${realShaped}\n`);
+  expect(guard(dir, fakeGitIdentity, 'message', msg).status).toBe(1);
+});
+
+// The maintainer's repository requires gitleaks; CI has none, so these run only where it's installed.
+const withGitleaks = gitleaksInstalled();
+
+test.skipIf(!withGitleaks)(
+  'commit guard (maintainer repo): noreply identity, no personal details in shared files or messages',
+  () => {
+    const { dir, git } = repo();
+    git('config', 'alexagent.commitGuard', 'true');
+    writeFileSync(join(dir, 'src', 'ok.ts'), `// ${PUBLIC_REPOSITORY_URL}\nexport const ok = 1;\n`);
+    git('add', '.');
+    const identity = guard(dir, fakeGitIdentity, 'staged');
+    expect(identity.status).toBe(1);
+    expect(identity.stderr).toContain('GitHub noreply email');
+    expect(guard(dir, noreplyIdentity, 'staged').status).toBe(0);
+
+    writeFileSync(join(dir, 'src', 'p.ts'), '// written by Test Builder\n');
+    writeFileSync(join(dir, '.git', 'info', 'release-private-terms'), 'private-example-person\n');
+    writeFileSync(join(dir, 'src', 'q.ts'), '// thanks, private-example-person\n');
+    git('add', '.');
+    const personal = guard(dir, noreplyIdentity, 'staged');
+    expect(personal.status).toBe(1);
+    expect(personal.stderr).toMatch(/personal details: src\/p\.ts \(\d+ matches\)/);
+    expect(personal.stderr).toMatch(/personal details: src\/q\.ts \(\d+ matches\)/);
+    expect(personal.stderr).not.toContain('Test Builder');
+    expect(personal.stderr).not.toContain('private-example-person');
+
+    // Private notes may hold them: docs/ never leaves.
+    git('reset', '-q');
+    writeFileSync(join(dir, 'docs', 'notes.md'), 'Ask Test Builder\n');
+    git('add', 'docs/notes.md');
+    expect(guard(dir, noreplyIdentity, 'staged').status).toBe(0);
+
+    const msg = join(dir, 'msg.txt');
+    writeFileSync(msg, 'Idea from Test Builder\n');
+    expect(guard(dir, noreplyIdentity, 'message', msg).stderr).toContain(
+      'personal details in the commit message',
+    );
+    writeFileSync(msg, 'A plain message\n# Test Builder is only in a comment line\n');
+    expect(guard(dir, noreplyIdentity, 'message', msg).status).toBe(0);
+  },
+);
+
+test('commit message text: comment lines and the scissors part are left out', () => {
+  expect(messageText('Subject\n\nBody\n# a comment\n# ------ >8 ------\ndiff text', '#')).toBe(
+    'Subject\n\nBody',
+  );
+  expect(messageText('Subject\n; note', ';')).toBe('Subject');
+});
+
+test('guard after bun install: put back only where it was installed, never elsewhere', () => {
+  const run = (cwd: string) =>
+    spawnSync(process.execPath, [join(scripts, 'install-push-guard.ts'), '--if-installed'], {
+      cwd,
+      encoding: 'utf8',
+    });
+  // Not a git repository (a downloaded copy): nothing happens, no error.
+  expect(run(temp()).status).toBe(0);
+  const { dir } = repo();
+  const hooks = join(dir, '.git', 'hooks');
+  expect(run(dir).status).toBe(0);
+  expect(existsSync(join(hooks, 'pre-push-release-guard'))).toBe(false);
+  // Installed, then lefthook replaces pre-push: it comes back, and lefthook's hook runs after it.
+  install(hooks, join(scripts, 'pre-push-guard.sh'));
+  writeFileSync(join(hooks, 'pre-push'), '#!/bin/sh\necho lefthook\n');
+  expect(run(dir).status).toBe(0);
+  expect(readFileSync(join(hooks, 'pre-push'), 'utf8')).toContain(MARKER);
+  expect(readFileSync(join(hooks, 'pre-push.before-guard'), 'utf8')).toContain('lefthook');
+});
+
+// A live-payment-key shape that gitleaks knows and the built-in patterns don't. Built at run time.
+const stripeShaped = ['sk', 'live', 'Zq81Lm2Xc7Vb0Np4Rt6Yw9Kd'].join('_');
+
+test.skipIf(!withGitleaks)(
+  'gitleaks: finds keys the built-in patterns miss, in commits and releases',
+  () => {
+    const { dir, git } = repo();
+    expect(release(dir).status).toBe(0);
+    writeFileSync(join(dir, 'src', 'pay.ts'), `export const stripe = '${stripeShaped}';\n`);
+    git('add', '.');
+    const staged = guard(dir, fakeGitIdentity, 'staged');
+    expect(staged.status).toBe(1);
+    expect(staged.stderr).toMatch(/possible secret \([\w-]+\): src\/pay\.ts:1/);
+    expect(staged.stderr).not.toContain(stripeShaped);
+    const msg = join(dir, 'msg.txt');
+    writeFileSync(msg, `Use ${stripeShaped}\n`);
+    expect(guard(dir, fakeGitIdentity, 'message', msg).stderr).toContain(
+      'in the commit message (line 1)',
+    );
+
+    git('commit', '-q', '--no-verify', '-m', 'pay');
+    writeFileSync(join(dir, 'package.json'), '{ "version": "0.2.0" }\n');
+    git('commit', '-qam', 'version');
+    const r = release(dir, '--dry-run');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/possible secret \([\w-]+\): src\/pay\.ts:1/);
+    expect(r.stderr).not.toContain(stripeShaped);
+  },
+);
+
+test('gitleaks missing: required in the maintainer repo, skipped elsewhere', () => {
+  const { dir, git } = repo();
+  // A PATH with git but without gitleaks.
+  const env = { ...fakeGitIdentity, ...noreplyIdentity, PATH: '/usr/bin:/bin' };
+  writeFileSync(join(dir, 'src', 'b.ts'), 'export const b = 2;\n');
+  git('add', '.');
+  expect(guard(dir, env, 'staged').status).toBe(0);
+  git('config', 'alexagent.commitGuard', 'true');
+  const r = guard(dir, env, 'staged');
+  expect(r.status).toBe(1);
+  expect(r.stderr).toContain("gitleaks isn't installed: brew install gitleaks");
 });

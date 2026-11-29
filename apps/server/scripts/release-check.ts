@@ -236,3 +236,66 @@ export function stripDocRefs(path: string, text: string, docNames: string[]): Do
   });
   return { text: lines.join('\n'), changedLines, leftLines };
 }
+
+// ---------- P9: commit messages in the shared history ----------
+
+/** Lines that stay private: co-author and sign-off trailers, and tool footers (owner, 2026-11-29). */
+const DROPPED_MESSAGE_LINE = /^\s*(?:co-authored-by|signed-off-by)\s*:|generated with \[?claude/i;
+
+/** "Merge branch 'x': summary", "Merge x: summary", "Merge x + y: summary": keep the summary. */
+const MERGE_SUMMARY =
+  /^Merge (?:branch )?(?:'[^']*'|[^\s:'+]+(?:\s*\+\s*[^\s:'+]+)*)(?: into \S+)?:\s+(\S.*)$/;
+/** "Merge branch 'x'" with no summary: "Merge x". */
+const MERGE_BARE = /^Merge (?:branch )?'([^']+)'(?: into \S+)?$/;
+
+/** Removes design-doc references from ordinary text, such as a commit message line. */
+export function stripDocRefsFromText(text: string, docNames: string[]): string {
+  if (!docNames.length) return text;
+  const re = refPattern(docNames);
+  return text
+    .split('\n')
+    .map((line) => {
+      re.lastIndex = 0;
+      if (!re.test(line)) return line;
+      re.lastIndex = 0;
+      return tidy(line.replace(re, '')).trim();
+    })
+    .join('\n');
+}
+
+/**
+ * The message a commit gets in the shared history: merge summaries without the branch name, no
+ * trailers or tool footers, no design-doc references, and tidy blank lines.
+ */
+export function publicMessage(raw: string, docNames: string[]): string {
+  const lines = raw
+    .replace(/\r/g, '')
+    .split('\n')
+    .filter((l) => !DROPPED_MESSAGE_LINE.test(l));
+  let subject = (lines.shift() ?? '').trim();
+  const summary = MERGE_SUMMARY.exec(subject);
+  const bare = MERGE_BARE.exec(subject);
+  if (summary?.[1]) subject = summary[1].charAt(0).toUpperCase() + summary[1].slice(1);
+  else if (bare?.[1]) subject = `Merge ${bare[1]}`;
+  subject = stripDocRefsFromText(subject, docNames).trim();
+  const body = stripDocRefsFromText(lines.join('\n'), docNames)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return body ? `${subject || 'Update'}\n\n${body}` : subject || 'Update';
+}
+
+/**
+ * Optional rewordings, one per line: `<mvp commit id, 7+ characters> <new message>`. Lines starting
+ * with # are notes. Kept outside the repository's files (`<git folder>/info/release-messages`).
+ */
+export function parseMessageOverrides(text: string): { prefix: string; message: string }[] {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+    .map((l) => {
+      const m = /^([0-9a-f]{7,40})\s+(\S.*)$/i.exec(l);
+      if (!m?.[1] || !m[2]) throw new Error(`release-messages: can't read the line "${l}"`);
+      return { prefix: m[1].toLowerCase(), message: m[2] };
+    });
+}

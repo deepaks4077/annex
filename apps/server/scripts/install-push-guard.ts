@@ -4,7 +4,9 @@
  * hook (shared by every worktree). A hook that is already there (for example lefthook's) is kept
  * as `pre-push.before-guard` and still runs after the guard passes.
  *
- * Note: `lefthook install` rewrites the pre-push hook; run this again after it.
+ * `lefthook install` rewrites the pre-push hook, so `bun install` (the root `prepare` script) runs
+ * this again with `--if-installed`: it puts the guard back only where it was installed before, and
+ * does nothing in other clones or outside a git repository.
  *
  *   bun run release:install-guard              # install
  *   bun run release:install-guard -- --remove  # put the earlier hook back
@@ -56,10 +58,17 @@ export function uninstall(hooksDir: string): void {
 }
 
 if (import.meta.main) {
+  const ifInstalled = process.argv.includes('--if-installed');
   const r = spawnSync('git', ['rev-parse', '--git-path', 'hooks'], { encoding: 'utf8' });
-  if (r.status !== 0) throw new Error('Run this inside the repository.');
+  if (r.status !== 0 && !ifInstalled) throw new Error('Run this inside the repository.');
   const hooksDir = resolve(r.stdout.trim());
-  if (process.argv.includes('--remove')) {
+  if (ifInstalled) {
+    // After `lefthook install`: refresh the guard only where it was installed before.
+    if (r.status === 0 && existsSync(join(hooksDir, 'pre-push-release-guard'))) {
+      install(hooksDir, join(import.meta.dir, 'pre-push-guard.sh'));
+      console.log('Release guard kept installed.');
+    }
+  } else if (process.argv.includes('--remove')) {
     uninstall(hooksDir);
     console.log(`Release guard removed from ${hooksDir}.`);
   } else {

@@ -28,7 +28,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check": "bun run typecheck && bun run lint && bun run format:check && bun test",
-    "prepare": "lefthook install"
+    "prepare": "lefthook install --force && bun apps/server/scripts/install-push-guard.ts --if-installed"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

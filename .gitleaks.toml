@@ -1,0 +1,9 @@
+# Secret scanning for commits and releases (gitleaks), on top of gitleaks' own rules.
+[extend]
+useDefault = true
+
+# Made-up test keys say so (TESTKEY, FAKE, made-up) or are plainly not random, as in release-check.ts.
+[[allowlists]]
+description = "made-up test keys"
+regexTarget = "line"
+regexes = ['''(?i)TESTKEY|FAKE|made-up|test-launch-secret|abcdef|0123456''']

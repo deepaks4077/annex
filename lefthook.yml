@@ -8,6 +8,13 @@ pre-commit:
     lint:
       glob: '*.{ts,tsx}'
       run: bunx eslint --max-warnings=0 {staged_files}
+    # Secrets anywhere; personal details and the commit identity where alexagent.commitGuard is set.
+    private-details:
+      run: bun apps/server/scripts/commit-guard.ts staged
+commit-msg:
+  commands:
+    private-details:
+      run: bun apps/server/scripts/commit-guard.ts message {1}
 pre-push:
   commands:
     check:
