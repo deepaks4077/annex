@@ -7,18 +7,23 @@
  * `exec` understands a few fixed commands (`echo`, `sleep`, `cat`, `head -c`, `ls`, `true`,
  * `false`), and tests can add more with `commands`. `bash -c "<command>"` runs one of
  * them, split into words (quotes group words); there are no pipes or other shell features. Files under a mount go to the
- * mount's host folder; every other path lives in memory and is lost on stop.
+ * mount's host folder; every other path lives in memory. Stopping drops /tmp
+ * (live state in the guest) and keeps disk files.
  */
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, normalize, relative, resolve } from 'node:path';
 import {
   DEFAULT_SANDBOX_CONFIG,
+  MAX_DOWNLOAD_BYTES,
   SandboxError,
   type AgentActivity,
   type AgentId,
   type CreateSandboxManager,
   type ExecEvent,
+  type ExecBytesRequest,
+  type ExecBytesResult,
+  type ExecExit,
   type ExecRequest,
   type MountSpec,
   type NetworkPolicy,
@@ -32,7 +37,8 @@ import {
   type SandboxState,
   type SandboxStatus,
 } from './contract.ts';
-import { resetNotice, unresponsiveNotice } from './notices.ts';
+import { AGENT_HOME } from './guest-guards.ts';
+import { clearedNotice, resetNotice, unresponsiveNotice } from './notices.ts';
 
 export interface FakeCommandContext {
   readFile(path: string): Promise<Uint8Array>;
@@ -57,6 +63,9 @@ export interface FakeSandboxOptions extends Partial<SandboxManagerDeps> {
   config?: SandboxManagerDeps['config'];
   /** Extra or replacement commands, keyed by `argv[0]`. */
   commands?: Record<string, FakeCommand>;
+  /** Restore the disks and records from a previous fake instance. */
+  savedState?: FakeSandboxSnapshot[];
+  now?: () => number;
 }
 
 export interface FakeSandboxManager extends SandboxManager {
@@ -66,32 +75,42 @@ export interface FakeSandboxManager extends SandboxManager {
   simulateColdStart(agentId: AgentId): Promise<void>;
   /** Test hook: the health check failed twice, so Reset is offered. */
   simulateUnresponsive(agentId: AgentId): void;
+  /** Copies the records and disks, excluding live commands and timers. Call after close. */
+  saveState(): FakeSandboxSnapshot[];
 }
 
-type KillReason = 'timeout' | 'aborted' | 'killed';
+type KillReason = NonNullable<ExecExit['signal']>;
 
-interface FakeSandbox {
+interface FakeSandboxSnapshot {
   agentId: AgentId;
   state: SandboxState;
   activity: AgentActivity;
   lastActiveAt: number;
+  lastUsedAt: number | null;
+  pausedAt: number | null;
   mounts: MountSpec[];
   network: NetworkPolicy;
   pendingRestart: { mounts: boolean; network: boolean };
   files: Map<string, Uint8Array>;
   /** Folders made with `mkdir` outside the mounts. */
   dirs: Set<string>;
-  running: Map<number, { argv: string[]; kill: (reason: KillReason) => void }>;
-  drained: (() => void)[];
-  timer: ReturnType<typeof setTimeout> | undefined;
-  generation: number;
-  coldStartNext: boolean;
   notice: SandboxNotice | undefined;
   noticeUndelivered: boolean;
   unresponsive: boolean;
 }
 
+interface FakeSandbox extends FakeSandboxSnapshot {
+  running: Map<number, (reason: KillReason) => void>;
+  drained: (() => void)[];
+  timer: ReturnType<typeof setTimeout> | undefined;
+  generation: number;
+  coldStartNext: boolean;
+}
+
 const dec = new TextDecoder();
+const GIB = 1024 ** 3;
+const SHARED = `${AGENT_HOME}/shared`;
+const TIMER_RETRY_MS = 100;
 
 const DEFAULT_FORBIDDEN = [
   join(homedir(), '.ssh'),
@@ -197,7 +216,7 @@ const BUILTINS: Record<string, FakeCommand> = {
     return out;
   },
   ls: async (args, ctx) => {
-    const names = await ctx.list(args[0] ?? '/work');
+    const names = await ctx.list(args[0] ?? ctx.cwd);
     return names.length ? [{ type: 'stdout', data: `${names.join('\n')}\n` }] : [];
   },
 };
@@ -254,6 +273,7 @@ const isMissing = (err: unknown) =>
 
 export function createFakeSandboxManager(options: FakeSandboxOptions = {}): FakeSandboxManager {
   const config = options.config ?? DEFAULT_SANDBOX_CONFIG;
+  const now = options.now ?? Date.now;
   const commands: Record<string, FakeCommand> = { ...BUILTINS, ...options.commands };
   if (!('bash' in commands)) commands.bash = fakeBash(commands);
   if (!('sh' in commands)) commands.sh = fakeBash(commands, 'sh');
@@ -263,29 +283,63 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     ...(options.runtimeDir ? [options.runtimeDir] : []),
   ].map((p) => resolve(p));
   const boxes = new Map<AgentId, FakeSandbox>();
+  const pendingUse = new Map<AgentId, number>();
   const listeners = new Set<(s: SandboxStatus) => void>();
   const calls = { create: 0, resume: 0, pause: 0, stop: 0, destroy: 0 };
   let nextExecId = 0;
+  let closed = false;
 
-  const statusOf = (box: FakeSandbox): SandboxStatus => {
+  const loadBox = (saved: FakeSandboxSnapshot): FakeSandbox => ({
+    ...saved,
+    running: new Map(),
+    drained: [],
+    timer: undefined,
+    generation: 0,
+    coldStartNext: false,
+  });
+  for (const saved of structuredClone(options.savedState ?? []))
+    boxes.set(saved.agentId, loadBox(saved));
+
+  const diskBytesOf = (box: FakeSandbox) => {
     let diskBytes = 0;
     for (const v of box.files.values()) diskBytes += v.byteLength;
-    return {
-      agentId: box.agentId,
-      state: box.state,
-      lastActiveAt: box.lastActiveAt,
-      activity: box.activity,
-      diskBytes,
-      pendingRestart: { ...box.pendingRestart },
-      ...(box.notice ? { notice: box.notice } : {}),
-      ...(box.unresponsive ? { unresponsive: true } : {}),
-    };
+    return diskBytes;
+  };
+
+  const clearsAt = (box: FakeSandbox) =>
+    box.state === 'deleted' || box.lastUsedAt === null
+      ? null
+      : box.lastUsedAt + config.unusedClearAfterMs;
+
+  const statusOf = (box: FakeSandbox): SandboxStatus => ({
+    agentId: box.agentId,
+    state: box.state,
+    lastActiveAt: box.lastActiveAt,
+    lastUsedAt: box.lastUsedAt,
+    clearsAt: clearsAt(box),
+    activity: box.activity,
+    diskBytes: diskBytesOf(box),
+    pendingRestart: { ...box.pendingRestart },
+    ...(box.notice ? { notice: box.notice } : {}),
+    ...(box.unresponsive ? { unresponsive: true } : {}),
+  });
+
+  const emit = (box: FakeSandbox) => {
+    const s = statusOf(box);
+    for (const l of listeners) {
+      try {
+        l(s);
+      } catch {
+        // A listener's failure isn't ours.
+      }
+    }
   };
 
   const setState = (box: FakeSandbox, state: SandboxState) => {
+    if (state === 'paused') box.pausedAt = now();
+    else if (box.state === 'paused') box.pausedAt = null;
     box.state = state;
-    const s = statusOf(box);
-    for (const l of listeners) l(s);
+    emit(box);
   };
 
   const checkMounts = (mounts: MountSpec[]) => {
@@ -299,7 +353,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
   };
 
   /** Maps a guest path to a host file under a mount, or to an in-memory key. */
-  const locate = (box: FakeSandbox, path: string, cwd = '/work') => {
+  const locate = (box: FakeSandbox, path: string, cwd = AGENT_HOME) => {
     const guest = absolute(cwd, path);
     for (const m of box.mounts) {
       const rel = relative(m.guestPath, guest);
@@ -310,7 +364,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     return { mount: undefined, key: guest };
   };
 
-  const fileOps = (box: FakeSandbox, cwd = '/work') => ({
+  const fileOps = (box: FakeSandbox, cwd = AGENT_HOME) => ({
     readFile: async (path: string): Promise<Uint8Array> => {
       const loc = locate(box, path, cwd);
       if (loc.mount) {
@@ -339,13 +393,13 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       const loc = locate(box, path, cwd);
       if (loc.mount) return (await readdir(loc.host)).sort();
       const prefix = loc.key.endsWith('/') ? loc.key : `${loc.key}/`;
-      const fromFiles = [...box.files.keys()]
+      const fromDisk = [...box.files.keys(), ...box.dirs]
         .filter((k) => k.startsWith(prefix))
         .map((k) => k.slice(prefix.length).split('/')[0] ?? '');
       const fromMounts = box.mounts
         .filter((m) => dirname(m.guestPath) === loc.key)
         .map((m) => m.guestPath.slice(prefix.length));
-      return [...new Set([...fromFiles, ...fromMounts])].filter(Boolean).sort();
+      return [...new Set([...fromDisk, ...fromMounts])].filter(Boolean).sort();
     },
     info: async (
       path: string,
@@ -395,40 +449,53 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     box.timer = undefined;
   };
 
+  const idleAt = (box: FakeSandbox) => {
+    if (box.state !== 'running' || box.activity === 'active') return Infinity;
+    return (
+      box.lastActiveAt +
+      (box.activity === 'awaiting-user' ? config.awaitingUserKeepAliveMs : config.idlePauseAfterMs)
+    );
+  };
+
+  const stopAt = (box: FakeSandbox) =>
+    box.pausedAt === null ? Infinity : box.pausedAt + config.pausedToStoppedAfterMs;
+
   const schedule = (box: FakeSandbox) => {
     clearTimer(box);
-    if (box.activity === 'finished') {
-      box.timer = setTimeout(() => void manager.stop(box.agentId, 'finished'), 0);
-      return;
-    }
-    const after =
-      box.activity === 'idle'
-        ? config.idlePauseAfterMs
-        : box.activity === 'awaiting-user'
-          ? config.awaitingUserKeepAliveMs
-          : undefined;
-    if (after !== undefined)
-      box.timer = setTimeout(() => void manager.pause(box.agentId, 'idle'), after);
+    if (closed) return;
+    const deadline = Math.min(clearsAt(box) ?? Infinity, idleAt(box), stopAt(box));
+    if (!Number.isFinite(deadline)) return;
+    const delay = deadline - now();
+    box.timer = setTimeout(
+      () => {
+        box.timer = undefined;
+        void serial(box.agentId, () => runTimers(box)).catch(() => undefined);
+      },
+      Math.min(
+        2 ** 31 - 1,
+        delay <= 0 && box.running.size > 0 ? TIMER_RETRY_MS : Math.max(0, delay),
+      ),
+    );
+    box.timer.unref();
   };
 
   const waitForDrain = (box: FakeSandbox) =>
     box.running.size === 0 ? Promise.resolve() : new Promise<void>((r) => box.drained.push(r));
 
   const killAll = (box: FakeSandbox, reason: KillReason) => {
-    for (const r of box.running.values()) r.kill(reason);
+    for (const kill of box.running.values()) kill(reason);
   };
 
-  async function* run(box: FakeSandbox, req: ExecRequest): AsyncGenerator<ExecEvent> {
+  const trackExec = (box: FakeSandbox, req: ExecRequest | ExecBytesRequest) => {
     const id = nextExecId++;
     const local = new AbortController();
     let reason: KillReason | undefined;
-    let finished = false;
     const kill = (why: KillReason) => {
       reason ??= why;
       local.abort();
     };
-    box.running.set(id, { argv: req.argv, kill });
-    box.lastActiveAt = Date.now();
+    box.running.set(id, kill);
+    box.lastActiveAt = now();
     const timer = setTimeout(() => {
       kill('timeout');
     }, req.timeoutMs);
@@ -437,7 +504,31 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     };
     if (req.signal?.aborted) onAbort();
     req.signal?.addEventListener('abort', onAbort);
+    return {
+      signal: local.signal,
+      reason: () => reason,
+      kill,
+      done() {
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', onAbort);
+        box.running.delete(id);
+        box.lastActiveAt = now();
+        if (box.running.size === 0) for (const r of box.drained.splice(0)) r();
+        if (box.state === 'running') schedule(box);
+      },
+    };
+  };
+
+  async function* run(box: FakeSandbox, req: ExecRequest): AsyncGenerator<ExecEvent> {
+    const step = trackExec(box, req);
+    let finished = false;
     try {
+      const aborted = step.reason();
+      if (aborted) {
+        finished = true;
+        yield { type: 'exit', code: null, signal: aborted };
+        return;
+      }
       const [name, ...args] = req.argv;
       const cmd = name === undefined ? undefined : commands[name];
       if (!cmd) {
@@ -448,11 +539,11 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       }
       let exitCode = 0;
       try {
-        const out = cmd(args, { ...fileOps(box, req.cwd ?? '/work'), signal: local.signal });
+        const out = cmd(args, { ...fileOps(box, req.cwd), signal: step.signal });
         const events: AsyncIterable<ExecEvent> | Iterable<ExecEvent> =
           Symbol.asyncIterator in out ? out : await out;
         for await (const ev of events) {
-          if (reason) break;
+          if (step.signal.aborted) break;
           if (ev.type === 'exit') {
             exitCode = ev.code ?? 1;
             break;
@@ -460,24 +551,104 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
           yield ev;
         }
       } catch (err) {
-        if (!reason) {
+        if (!step.signal.aborted) {
           yield { type: 'stderr', data: `${err instanceof Error ? err.message : String(err)}\n` };
           exitCode = 1;
         }
       }
       finished = true;
+      const reason = step.reason();
       if (reason) yield { type: 'exit', code: null, signal: reason };
       else yield { type: 'exit', code: exitCode };
     } finally {
       // The consumer stopped iterating early: kill the command as if aborted.
-      if (!finished) kill('aborted');
-      clearTimeout(timer);
-      req.signal?.removeEventListener('abort', onAbort);
-      box.running.delete(id);
-      box.lastActiveAt = Date.now();
-      if (box.running.size === 0) for (const r of box.drained.splice(0)) r();
+      if (!finished) step.kill('aborted');
+      step.done();
     }
   }
+
+  const runBytes = (box: FakeSandbox, req: ExecBytesRequest): ExecBytesResult => {
+    // Get the reader before tracking the command, in case the caller's stream is locked.
+    const input = req.stdin?.getReader();
+    const step = trackExec(box, req);
+    let output!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled = false;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) {
+        output = controller;
+      },
+      cancel() {
+        cancelled = true;
+        step.kill('aborted');
+      },
+    });
+    const cancelInput = () => {
+      void input?.cancel().catch(() => undefined);
+    };
+    step.signal.addEventListener('abort', cancelInput, { once: true });
+
+    const complete = async (): Promise<{ exit: ExecExit; stderr: string }> => {
+      let code = 0;
+      let stderr = '';
+      let written = 0;
+      const outputState = { failed: false };
+      const limit = (size: number) => {
+        if (written + size <= MAX_DOWNLOAD_BYTES) return;
+        outputState.failed = true;
+        throw new SandboxError('runtime', 'This item is too big to download for now (1 GB limit)');
+      };
+      const send = (bytes: Uint8Array) => {
+        if (step.signal.aborted) return;
+        limit(bytes.byteLength);
+        written += bytes.byteLength;
+        // Copy chunks so the reader cannot change the fake disk through stdout.
+        for (let offset = 0; offset < bytes.length; offset += 64 * 1024)
+          output.enqueue(new Uint8Array(bytes.subarray(offset, offset + 64 * 1024)));
+      };
+      try {
+        if (!step.reason()) {
+          const [name, ...args] = req.argv;
+          if (name !== 'cat') {
+            code = 127;
+            stderr = `${name ?? ''}: the fake only supports cat for binary execs\n`;
+          } else {
+            const paths = args[0] === '--' ? args.slice(1) : args;
+            const files = fileOps(box);
+            for (const path of paths.length === 0 ? ['-'] : paths) {
+              if (step.reason()) break;
+              if (path === '-' && input) {
+                while (!step.reason()) {
+                  const chunk = await input.read();
+                  if (chunk.done) break;
+                  send(chunk.value);
+                }
+              } else if (path !== '-') {
+                const info = await files.info(path);
+                if (info?.kind === 'file') limit(info.size);
+                send(await files.readFile(path));
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (!step.signal.aborted) {
+          code = 1;
+          stderr = `${err instanceof Error ? err.message : String(err)}\n`;
+          if (outputState.failed) output.error(err);
+        }
+      } finally {
+        step.signal.removeEventListener('abort', cancelInput);
+        cancelInput();
+        input?.releaseLock();
+        if (!cancelled && !outputState.failed) output.close();
+        step.done();
+      }
+      const reason = step.reason();
+      return { exit: reason ? { code: null, signal: reason } : { code }, stderr };
+    };
+    const done = complete();
+    return { stdout, exited: done.then((r) => r.exit), stderr: done.then((r) => r.stderr) };
+  };
 
   const makeHandle = (box: FakeSandbox, generation: number): SandboxHandle => {
     const check = () => {
@@ -494,6 +665,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       exec: async function* (req: ExecRequest) {
         yield* run(check(), req);
       },
+      execBytes: (req) => runBytes(check(), req),
       readFile: async (p) => fileOps(check()).readFile(p),
       writeFile: async (p, d) => fileOps(check()).writeFile(p, d),
     };
@@ -515,6 +687,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
 
   /** Frees a slot by pausing the longest-idle running sandbox with nothing running. */
   const makeRoom = async (except: AgentId) => {
+    // The injected clock is for saved timestamps, not for a live capacity wait.
     const deadline = Date.now() + config.capacityWaitTimeoutMs;
     while (runningCount() >= config.maxRunning) {
       const victim = [...boxes.values()]
@@ -534,42 +707,106 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     }
   };
 
-  const freshBox = (agentId: AgentId, needs: SandboxNeeds): FakeSandbox => ({
-    agentId,
-    state: 'none',
-    activity: 'active',
-    lastActiveAt: Date.now(),
-    mounts: needs.mounts,
-    network: needs.network,
-    pendingRestart: { mounts: false, network: false },
-    files: new Map(),
-    dirs: new Set(),
-    running: new Map(),
-    drained: [],
-    timer: undefined,
-    generation: 0,
-    coldStartNext: false,
-    notice: undefined,
-    noticeUndelivered: false,
-    unresponsive: false,
-  });
+  const freshBox = (agentId: AgentId, needs: SandboxNeeds, previous?: FakeSandbox): FakeSandbox => {
+    const usedAt = pendingUse.get(agentId);
+    pendingUse.delete(agentId);
+    return loadBox({
+      agentId,
+      state: 'none',
+      activity: 'active',
+      lastActiveAt: now(),
+      lastUsedAt: usedAt === undefined ? null : Math.max(usedAt, now()),
+      pausedAt: null,
+      mounts: needs.mounts,
+      network: needs.network,
+      pendingRestart: { mounts: false, network: false },
+      files: new Map(),
+      dirs: new Set([AGENT_HOME, SHARED]),
+      notice: previous?.notice,
+      noticeUndelivered: previous?.noticeUndelivered ?? false,
+      unresponsive: false,
+    });
+  };
+
+  const doPause = async (box: FakeSandbox) => {
+    clearTimer(box);
+    setState(box, 'pausing');
+    await waitForDrain(box);
+    setState(box, 'paused');
+    calls.pause++;
+    schedule(box);
+  };
+
+  const doStop = async (box: FakeSandbox) => {
+    clearTimer(box);
+    setState(box, 'stopping');
+    await waitForDrain(box);
+    await fileOps(box).remove('/tmp');
+    setState(box, 'stopped');
+    calls.stop++;
+    schedule(box);
+  };
+
+  const doDestroy = async (box: FakeSandbox, notice?: SandboxNotice) => {
+    clearTimer(box);
+    setState(box, 'deleting');
+    killAll(box, 'killed');
+    await waitForDrain(box);
+    box.files.clear();
+    box.dirs.clear();
+    box.generation++;
+    box.lastUsedAt = null;
+    box.notice = notice;
+    box.noticeUndelivered = notice !== undefined;
+    box.unresponsive = false;
+    if (!notice) boxes.delete(box.agentId);
+    setState(box, 'deleted');
+    calls.destroy++;
+  };
+
+  const runTimers = async (box: FakeSandbox) => {
+    if (closed || boxes.get(box.agentId) !== box) return;
+    const at = now();
+    if (box.running.size === 0) {
+      if ((clearsAt(box) ?? Infinity) <= at) {
+        await doDestroy(box, clearedNotice());
+        return;
+      }
+      if (stopAt(box) <= at) {
+        await doStop(box);
+        return;
+      }
+      if (idleAt(box) <= at) {
+        await doPause(box);
+        return;
+      }
+    }
+    schedule(box);
+  };
+
+  const checkOpen = () => {
+    if (closed) throw new SandboxError('runtime', 'The sandbox manager is shutting down');
+  };
 
   const manager: FakeSandboxManager = {
     calls,
 
     ensureRunning: (agentId, needs) =>
       serial(agentId, async () => {
+        checkOpen();
         checkMounts(needs.mounts);
         let box = boxes.get(agentId);
         if (box?.state === 'broken')
           throw new SandboxError('broken', `Sandbox for ${agentId} is broken`);
         if (box?.state !== 'running') await makeRoom(agentId);
-        if (!box) {
-          box = freshBox(agentId, needs);
+        checkOpen();
+        if (!box || box.state === 'deleted') {
+          box = freshBox(agentId, needs, box);
           boxes.set(agentId, box);
           calls.create++;
           setState(box, 'running');
         } else if (box.state === 'stopped') {
+          box.dirs.add(SHARED);
           box.mounts = needs.mounts; // a fresh start picks up the new lists
           box.network = needs.network;
           box.pendingRestart = { mounts: false, network: false };
@@ -580,8 +817,10 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
           box.generation++;
           calls.resume++;
           if (box.coldStartNext) {
+            await fileOps(box).remove('/tmp');
+            checkOpen();
             box.coldStartNext = false;
-            box.files.clear();
+            box.dirs.add(SHARED);
             box.mounts = needs.mounts;
             box.network = needs.network;
             box.pendingRestart = { mounts: false, network: false };
@@ -589,7 +828,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
               kind: 'cold-start',
               message:
                 "Your sandbox couldn't be resumed where it left off, so it was started fresh. " +
-                'Files in shared folders are safe; programs that were running have stopped.',
+                'Files in ~/shared are safe. Programs that were running have stopped.',
             };
             box.noticeUndelivered = true;
           }
@@ -597,16 +836,37 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         }
         if (sortedJson(box.mounts) !== sortedJson(needs.mounts)) box.pendingRestart.mounts = true;
         if (!sameNetwork(box.network, needs.network)) box.pendingRestart.network = true;
-        box.lastActiveAt = Date.now();
+        box.lastActiveAt = now();
+        schedule(box);
         return makeHandle(box, box.generation);
       }),
 
     noteActivity(agentId, activity) {
       const box = boxes.get(agentId);
-      if (!box || box.state === 'deleted') return;
+      if (closed || !box || box.state === 'deleted') return;
       box.activity = activity;
-      box.lastActiveAt = Date.now();
+      box.lastActiveAt = now();
       schedule(box);
+    },
+
+    noteUse(agentId, at) {
+      if (closed || !Number.isFinite(at)) return;
+      const box = boxes.get(agentId);
+      if (!box || box.state === 'deleted' || box.state === 'deleting') {
+        pendingUse.set(agentId, Math.max(at, pendingUse.get(agentId) ?? at));
+        return;
+      }
+      box.lastUsedAt = Math.max(at, box.lastUsedAt ?? at);
+      schedule(box);
+      emit(box);
+    },
+
+    diskHeadroom(agentId) {
+      if (boxes.get(agentId)?.state !== 'running')
+        return Promise.reject(new SandboxError('busy', 'The sandbox is not running'));
+      // The fake has no separate guest disk limit.
+      const used = [...boxes.values()].reduce((total, box) => total + diskBytesOf(box), 0);
+      return Promise.resolve(Math.max(0, config.totalDiskLimitGb * GIB - used));
     },
 
     pause: (agentId, reason: PauseReason) =>
@@ -617,53 +877,42 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
           if (reason === 'idle') schedule(box); // try again later
           return;
         }
-        setState(box, 'pausing');
-        await waitForDrain(box);
-        setState(box, 'paused');
-        calls.pause++;
+        await doPause(box);
       }),
 
     stop: (agentId) =>
       serial(agentId, async () => {
         const box = boxes.get(agentId);
         if (!box || box.state === 'stopped' || box.state === 'deleted') return;
-        setState(box, 'stopping');
-        await waitForDrain(box);
-        clearTimer(box);
-        box.files.clear(); // live state and in-memory files are gone; mounts keep theirs
-        setState(box, 'stopped');
-        calls.stop++;
+        await doStop(box);
       }),
 
     destroy: (agentId) =>
       serial(agentId, async () => {
         const box = boxes.get(agentId);
-        if (!box || box.state === 'deleted') return;
-        clearTimer(box);
-        setState(box, 'deleting');
-        killAll(box, 'killed');
-        await waitForDrain(box);
-        box.files.clear();
-        box.generation++;
-        setState(box, 'deleted');
-        boxes.delete(agentId);
-        calls.destroy++;
+        pendingUse.delete(agentId);
+        if (!box) return;
+        if (box.state === 'deleted') boxes.delete(agentId);
+        else await doDestroy(box);
       }),
 
     reset: (agentId) => {
       // Refused at once while a command runs: the button is disabled then.
-      const now = boxes.get(agentId);
-      if (!now || now.state === 'deleted')
+      const current = boxes.get(agentId);
+      if (!current || current.state === 'deleted')
         return Promise.reject(new SandboxError('not_found', 'No sandbox for this agent'));
-      if (now.running.size > 0)
+      if (current.running.size > 0)
         return Promise.reject(new SandboxError('busy', 'Stop the running step first'));
       return serial(agentId, () => {
+        checkOpen();
         const box = boxes.get(agentId);
-        if (!box) throw new SandboxError('not_found', 'No sandbox for this agent');
+        if (!box || box.state === 'deleted')
+          throw new SandboxError('not_found', 'No sandbox for this agent');
         if (box.running.size > 0) throw new SandboxError('busy', 'Stop the running step first');
         clearTimer(box);
         box.files.clear(); // everything outside the mounts
         box.dirs.clear();
+        box.dirs.add(AGENT_HOME).add(SHARED);
         box.generation++;
         box.coldStartNext = false;
         box.unresponsive = false;
@@ -671,6 +920,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         box.noticeUndelivered = true;
         calls.create++;
         setState(box, 'running');
+        schedule(box);
         return Promise.resolve();
       });
     },
@@ -681,8 +931,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       box.unresponsive = true;
       box.notice = unresponsiveNotice();
       box.noticeUndelivered = true;
-      const status = statusOf(box);
-      for (const l of listeners) l(status);
+      emit(box);
     },
 
     status: (agentId) => {
@@ -696,13 +945,20 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         listeners.delete(listener);
       };
     },
-    reconcileOnBoot: (): Promise<ReconcileReport> =>
-      Promise.resolve({ adopted: [...boxes.keys()], removedOrphans: [], broken: [] }),
+    reconcileOnBoot: async (): Promise<ReconcileReport> => {
+      await Promise.all(
+        [...boxes.values()].map((box) => serial(box.agentId, () => runTimers(box))),
+      );
+      const adopted = [...boxes.values()].filter((box) => box.state !== 'deleted');
+      return { adopted: adopted.map((box) => box.agentId), removedOrphans: [], broken: [] };
+    },
 
     close: async (opts) => {
+      if (closed) return;
+      closed = true;
       const drainMs = opts?.drainMs ?? 10_000;
-      const live = [...boxes.values()].filter((b) => b.state === 'running');
-      for (const b of live) clearTimer(b);
+      const live = [...boxes.values()].filter((b) => b.state === 'running' || b.running.size > 0);
+      for (const b of boxes.values()) clearTimer(b);
       await Promise.all(
         live.map(async (b) => {
           const drained = waitForDrain(b);
@@ -711,7 +967,15 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
           await manager.pause(b.agentId, 'shutdown');
         }),
       );
+      await Promise.all([...transitions.values()]);
     },
+
+    saveState: () =>
+      structuredClone(
+        [...boxes.values()].map(
+          ({ running, drained, timer, generation, coldStartNext, ...saved }) => saved,
+        ),
+      ),
 
     simulateColdStart: (agentId) => {
       const box = boxes.get(agentId);

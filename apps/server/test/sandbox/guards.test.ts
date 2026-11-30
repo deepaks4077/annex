@@ -114,9 +114,9 @@ function fakeRuntime(opts: { exitCode?: (argv: string[]) => number | null } = {}
   return { runtime, execs, health, resets, probes: () => probes };
 }
 
-async function make(fake: ReturnType<typeof fakeRuntime>) {
-  const dataDir = await mkdtemp(join(tmpdir(), 'aa-guards-'));
-  dirs.push(dataDir);
+async function make(fake: ReturnType<typeof fakeRuntime>, existingDataDir?: string) {
+  const dataDir = existingDataDir ?? (await mkdtemp(join(tmpdir(), 'aa-guards-')));
+  if (existingDataDir === undefined) dirs.push(dataDir);
   const m = await createRealSandboxManager(
     {
       config: DEFAULT_SANDBOX_CONFIG,
@@ -136,6 +136,25 @@ const drain = async (it: AsyncIterable<ExecEvent>) => {
   for await (const ev of it) exit = ev;
   return exit;
 };
+
+test('noteUse survives reopening the real manager records', async () => {
+  const fake = fakeRuntime();
+  const dataDir = await mkdtemp(join(tmpdir(), 'aa-use-'));
+  dirs.push(dataDir);
+  const agent = asAgentId('use');
+  const first = await make(fake, dataDir);
+  await first.ensureRunning(agent, NO_NET);
+  const at = Date.now();
+  first.noteUse(agent, at);
+  await first.close({ drainMs: 0 });
+
+  const restarted = await make(fake, dataDir);
+  await restarted.reconcileOnBoot();
+  expect(restarted.status(agent)).toMatchObject({
+    lastUsedAt: at,
+    clearsAt: at + DEFAULT_SANDBOX_CONFIG.unusedClearAfterMs,
+  });
+});
 
 test('the agent’s commands, reads and writes run as the ordinary user, with its home', async () => {
   const fake = fakeRuntime();
@@ -204,7 +223,7 @@ test('reset clears the offer and hands over a reset notice; refused while a step
   expect(m.status(agent)).toMatchObject({ state: 'running', notice: { kind: 'reset' } });
   expect(m.status(agent)?.unresponsive).toBeFalsy();
   expect((await m.ensureRunning(agent, NO_NET)).notice?.message).toBe(
-    'The person reset your computer to a fresh start. Files in /work are kept; anything else you installed or made (your home folder, /tmp) is gone.',
+    'The person reset your computer to a fresh start. Your files, including ~/shared, are gone.',
   );
 });
 

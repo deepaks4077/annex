@@ -31,8 +31,8 @@ export interface SandboxRecord {
   network: NetworkPolicy;
   activity: AgentActivity;
   lastActiveAt: number;
+  lastUsedAt: number | null;
   awaitingUserUntil: number | null;
-  finishedAt: number | null;
   lastToolCallId: string | null;
   notice: SandboxNotice | null;
   diskBytes: number;
@@ -66,6 +66,7 @@ const MIGRATIONS: string[] = [
      paused_processes_json TEXT NOT NULL DEFAULT '[]'
    )`,
   `ALTER TABLE sandboxes ADD COLUMN running_tool_calls_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE sandboxes ADD COLUMN last_used_at INTEGER`,
 ];
 
 interface Row {
@@ -81,8 +82,8 @@ interface Row {
   network_json: string;
   activity: AgentActivity;
   last_active_at: number;
+  last_used_at: number | null;
   awaiting_user_until: number | null;
-  finished_at: number | null;
   last_tool_call_id: string | null;
   notice_json: string | null;
   disk_bytes: number;
@@ -104,8 +105,8 @@ const fromRow = (r: Row): SandboxRecord => ({
   network: JSON.parse(r.network_json) as NetworkPolicy,
   activity: r.activity,
   lastActiveAt: r.last_active_at,
+  lastUsedAt: r.last_used_at,
   awaitingUserUntil: r.awaiting_user_until,
-  finishedAt: r.finished_at,
   lastToolCallId: r.last_tool_call_id,
   notice: r.notice_json ? (JSON.parse(r.notice_json) as SandboxNotice) : null,
   diskBytes: r.disk_bytes,
@@ -127,8 +128,8 @@ const toRow = (s: SandboxRecord): Row => ({
   network_json: JSON.stringify(s.network),
   activity: s.activity,
   last_active_at: s.lastActiveAt,
+  last_used_at: s.lastUsedAt,
   awaiting_user_until: s.awaitingUserUntil,
-  finished_at: s.finishedAt,
   last_tool_call_id: s.lastToolCallId,
   notice_json: s.notice ? JSON.stringify(s.notice) : null,
   disk_bytes: s.diskBytes,

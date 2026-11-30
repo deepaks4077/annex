@@ -1,7 +1,7 @@
 /**
  * The SandboxManager contract shared by the app and the sandboxing work.
  *
- * Sources: (rev 2), invariants 6 and 14, D19, D21 and
+ * Sources: (rev 3), invariants 6 and 14, D19, D21 and
  * This file is jointly owned: change it only with both sides agreeing, and keep
  * `test/contracts/sandbox-manager.contract.ts` in step with it.
  *
@@ -37,9 +37,13 @@ export type SandboxState =
  * - `active`: never paused.
  * - `awaiting-user`: kept awake for `awaitingUserKeepAliveMs`, then may pause.
  * - `idle`: paused after `idlePauseAfterMs`.
- * - `finished`: stopped, then deleted after `finishedGracePeriodMs`.
  */
-export type AgentActivity = 'active' | 'awaiting-user' | 'idle' | 'finished';
+export type AgentActivity =
+  | 'active'
+  | 'awaiting-user'
+  | 'idle'
+  /** @deprecated Treated like idle. Removed in step 2 of folder sharing. */
+  | 'finished';
 
 /** One folder to attach. Built by the ConversationService from its folder grants. */
 export interface MountSpec {
@@ -77,7 +81,7 @@ export interface SandboxNeeds {
 
 export interface ExecRequest {
   argv: string[];
-  /** Inside the sandbox. Default `/work`. */
+  /** Inside the sandbox. Default `/home/alex`. */
   cwd?: string;
   /** Exactly the variables the command gets; nothing is inherited from the host. */
   env?: Record<string, string>;
@@ -89,6 +93,11 @@ export interface ExecRequest {
   toolCallId?: string;
 }
 
+export interface ExecExit {
+  code: number | null;
+  signal?: 'timeout' | 'aborted' | 'killed';
+}
+
 export type ExecEvent =
   | { type: 'stdout'; data: string }
   | { type: 'stderr'; data: string }
@@ -97,15 +106,33 @@ export type ExecEvent =
    * `timeout` (timeoutMs), `aborted` (signal, or the consumer stopped iterating),
    * `killed` (destroy, or `close` after its drain deadline).
    */
-  | { type: 'exit'; code: number | null; signal?: 'timeout' | 'aborted' | 'killed' };
+  | ({ type: 'exit' } & ExecExit);
+
+export interface ExecBytesRequest {
+  argv: string[];
+  timeoutMs: number;
+  signal?: AbortSignal;
+  stdin?: ReadableStream<Uint8Array>;
+}
+
+export interface ExecBytesResult {
+  stdout: ReadableStream<Uint8Array>;
+  exited: Promise<ExecExit>;
+  stderr: Promise<string>;
+}
+
+/** 1 GB per download [assumption], until stdout backpressure is built. */
+export const MAX_DOWNLOAD_BYTES = 1_000_000_000;
 
 /** Something the user and the model should be told, in plain language (SR7). */
 export interface SandboxNotice {
   /**
-   * `reset`: you reset the computer. `unresponsive`: the health check
-   * after a step failed twice in a row, and Reset is offered.
+   * `reset`: you reset the computer.
+   * `cleared`: automatic clear-away emptied the computer. The notice survives app restart
+   * on the deleted status entry (tombstone) and is handed once to the next handle.
+   * `unresponsive`: two health checks failed and Reset is offered.
    */
-  kind: 'cold-start' | 'stopped-low-disk' | 'capacity-wait' | 'reset' | 'unresponsive';
+  kind: 'cold-start' | 'stopped-low-disk' | 'capacity-wait' | 'reset' | 'cleared' | 'unresponsive';
   message: string;
   /** Best effort: commands seen running at the last pause, which are now gone. */
   lostProcesses?: string[];
@@ -129,6 +156,12 @@ export interface SandboxHandle {
    * (`break`/`return`), the command is killed as if aborted.
    */
   exec(req: ExecRequest): AsyncIterable<ExecEvent>;
+  /**
+   * Runs as alex through the step wrapper in `/home/alex`. Counts as in flight, so
+   * a user or shutdown pause waits for it. Has its own time limit and no toolCallId.
+   * Downloads beyond MAX_DOWNLOAD_BYTES error on stdout.
+   */
+  execBytes(req: ExecBytesRequest): ExecBytesResult;
   /** Fails with `no_such_file` if the path doesn't exist. */
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
@@ -139,6 +172,10 @@ export interface SandboxStatus {
   state: SandboxState;
   /** Epoch ms. */
   lastActiveAt: number;
+  /** Epoch ms from noteUse, or null until there is a reported use. */
+  lastUsedAt: number | null;
+  /** Epoch ms when the sandbox is due to be cleared, or null if no clear is scheduled. */
+  clearsAt: number | null;
   activity: AgentActivity;
   diskBytes: number;
   /** What differs from the last fresh start and will apply at the next one. */
@@ -184,7 +221,7 @@ export class SandboxError extends Error {
 export interface SandboxManagerConfig {
   idlePauseAfterMs: number;
   awaitingUserKeepAliveMs: number;
-  finishedGracePeriodMs: number;
+  unusedClearAfterMs: number;
   pausedToStoppedAfterMs: number;
   maxRunning: number;
   /** How long `ensureRunning` waits for a free slot before failing with `capacity`. */
@@ -199,8 +236,8 @@ const DAY = 24 * 60 * MINUTE;
 export const DEFAULT_SANDBOX_CONFIG: SandboxManagerConfig = {
   idlePauseAfterMs: 15 * MINUTE, // Q2
   awaitingUserKeepAliveMs: 15 * MINUTE, // SR14 [assumption]: same as the idle pause, never shorter
-  finishedGracePeriodMs: 3 * DAY, // Q3
-  pausedToStoppedAfterMs: 7 * DAY, // Q3
+  unusedClearAfterMs: 3 * DAY,
+  pausedToStoppedAfterMs: 3 * 60 * MINUTE,
   maxRunning: 3, // the sandboxing slice [assumption]
   capacityWaitTimeoutMs: 60_000,
   totalDiskLimitGb: 10, // Q4, owner decision 2026-11-11
@@ -233,26 +270,49 @@ export interface SandboxManager {
    * then fails with `capacity`.
    */
   ensureRunning(agentId: AgentId, needs: SandboxNeeds): Promise<SandboxHandle>;
-  /** Drives the idle, keep-alive and cleanup timers. Never throws; unknown agents are ignored. */
+  /** Drives the idle and keep-alive timers. Never throws. Unknown agents are ignored. */
   noteActivity(agentId: AgentId, activity: AgentActivity): void;
+  /**
+   * The only input to lastUsedAt (epoch ms). Reports a message, step, share or download.
+   * Manager maintenance execs never count. Never throws. With no sandbox yet, the
+   * latest timestamp is held in memory until creation, which uses the later of that
+   * timestamp and creation time. Once a sandbox exists, the timestamp is saved.
+   */
+  noteUse(agentId: AgentId, at: number): void;
+  /**
+   * Bytes left under the total sandbox disk limit, capped by free space inside the guest.
+   * Call after ensureRunning. Fails with busy if the sandbox is not running.
+   */
+  diskHeadroom(agentId: AgentId): Promise<number>;
   /**
    * `user` and `shutdown` wait for running commands to finish (invariant 12).
    * `idle` and `capacity` give up if a command is running (and `idle` re-arms its
    * timer). No-op if not running.
    */
   pause(agentId: AgentId, reason: PauseReason): Promise<void>;
-  /** Waits for running commands, then keeps mounted files and drops live state. No-op if stopped. */
+  /** Waits for running commands, then keeps disk files (including ~/shared) and drops live state. No-op if stopped. */
   stop(agentId: AgentId, reason: string): Promise<void>;
-  /** Kills running commands (`killed`), removes the sandbox and its snapshot. Idempotent. */
+  /**
+   * Kills running commands (`killed`) and removes the sandbox and its snapshot. An explicit
+   * destroy removes the status entry, including any clear-away tombstone. Idempotent.
+   */
   destroy(agentId: AgentId): Promise<void>;
   /**
    * Reset computer (G5): only ever on your click. Fails with `busy` while a
    * command runs and `not_found` for an unknown agent. Drops the computer's disk, live state and
-   * snapshot and starts a fresh one from the image with the same folders: files in the mounts
-   * (`/work/*`) are kept; the home folder, `/tmp` and anything installed are lost. The next handle
-   * carries a `reset` notice. Leaves it running.
+   * snapshot and starts a fresh one from the image. The home folder (including `~/shared`),
+   * `/tmp` and anything installed are lost. The next handle carries a `reset` notice.
+   * Leaves it running.
    */
   reset(agentId: AgentId): Promise<void>;
+  /**
+   * Returns the current status or undefined if the agent has no sandbox entry.
+   * After automatic clear-away, status returns a tombstone with state `deleted`,
+   * a `cleared` notice and null `lastUsedAt` and `clearsAt`. The tombstone remains until
+   * ensureRunning creates a fresh sandbox or an explicit destroy removes the entry.
+   * The real manager must save the tombstone and its notice in its records so they
+   * survive an app restart (step 2).
+   */
   status(agentId: AgentId): SandboxStatus | undefined;
   list(): SandboxStatus[];
   /** Called after every state change, including ones no caller asked for (idle, capacity). */

@@ -247,6 +247,7 @@ export async function createRealSandboxManager(
     boxes.set(agentId, newBox(agentId, rec));
   }
   const listeners = new Set<(s: SandboxStatus) => void>();
+  const pendingUse = new Map<AgentId, number>();
   let nextExecId = 0;
   const interrupted: { agentId: AgentId; toolCallId: string }[] = [];
   let closed = false;
@@ -270,6 +271,8 @@ export async function createRealSandboxManager(
     agentId: box.agentId,
     state: box.rec.state,
     lastActiveAt: box.rec.lastActiveAt,
+    lastUsedAt: box.rec.lastUsedAt,
+    clearsAt: box.rec.lastUsedAt === null ? null : box.rec.lastUsedAt + config.unusedClearAfterMs,
     activity: box.rec.activity,
     diskBytes: box.rec.diskBytes,
     pendingRestart: {
@@ -451,19 +454,8 @@ export async function createRealSandboxManager(
       arm(box, config.pausedToStoppedAfterMs, () => manager.stop(box.agentId, 'paused too long'));
       return;
     }
-    if (activity === 'finished') {
-      if (state === 'stopped') {
-        const since = box.rec.finishedAt ?? Date.now();
-        arm(box, Math.max(0, since + config.finishedGracePeriodMs - Date.now()), () =>
-          manager.destroy(box.agentId),
-        );
-      } else {
-        arm(box, 0, () => manager.stop(box.agentId, 'finished'));
-      }
-      return;
-    }
     if (state !== 'running') return;
-    if (activity === 'idle')
+    if (activity === 'idle' || activity === 'finished')
       arm(box, config.idlePauseAfterMs, () => manager.pause(box.agentId, 'idle'));
     if (activity === 'awaiting-user')
       arm(box, config.awaitingUserKeepAliveMs, () => manager.pause(box.agentId, 'idle'));
@@ -499,7 +491,7 @@ export async function createRealSandboxManager(
     const startedAt = Date.now();
     const proc: RuntimeProcess = runtime.exec(box.rec.runtimeName, {
       argv: req.argv,
-      cwd: req.cwd ?? '/work',
+      cwd: req.cwd ?? AGENT_HOME,
       env: guestEnv(req.env),
       user: 'agent',
       ...(req.stdin !== undefined ? { stdin: new TextEncoder().encode(req.stdin) } : {}),
@@ -636,7 +628,8 @@ export async function createRealSandboxManager(
     }
   };
 
-  const guestPath = (p: string) => posix.normalize(p.startsWith('/') ? p : posix.join('/work', p));
+  const guestPath = (p: string) =>
+    posix.normalize(p.startsWith('/') ? p : posix.join(AGENT_HOME, p));
 
   const READ = '[ -e "$1" ] || exit 44; [ -d "$1" ] && exit 45; exec cat -- "$1"';
   const WRITE = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"';
@@ -657,6 +650,10 @@ export async function createRealSandboxManager(
       ...(notice ? { notice } : {}),
       exec: async function* (req: ExecRequest) {
         yield* run(check(), req);
+      },
+      execBytes: () => {
+        check();
+        throw new SandboxError('runtime', 'not built yet');
       },
       readFile: async (p) => {
         const r = await rawExec(check(), ['sh', '-c', READ, 'sh', guestPath(p)]);
@@ -769,8 +766,8 @@ export async function createRealSandboxManager(
         network: needs.network,
         activity: 'active',
         lastActiveAt: now,
+        lastUsedAt: null,
         awaitingUserUntil: null,
-        finishedAt: null,
         lastToolCallId: null,
         notice: null,
         diskBytes: 0,
@@ -779,8 +776,11 @@ export async function createRealSandboxManager(
         runningToolCalls: [],
       });
       await withSlot(agentId, () => {
+        const usedAt = pendingUse.get(agentId);
+        if (usedAt !== undefined) created.rec.lastUsedAt = Math.max(usedAt, Date.now());
         boxes.set(agentId, created);
         setState(created, 'starting');
+        pendingUse.delete(agentId);
       });
       box = created;
       try {
@@ -844,10 +844,6 @@ export async function createRealSandboxManager(
     box.desired = { mounts: needs.mounts, network: needs.network };
     if (!sameNetwork(box.rec.network, box.desired.network)) await tryLiveNetwork(box);
     box.rec.lastActiveAt = Date.now();
-    if (box.rec.activity === 'finished') {
-      box.rec.activity = 'active';
-      box.rec.finishedAt = null;
-    }
     save(box);
     emit(statusOf(box));
     schedule(box);
@@ -900,13 +896,35 @@ export async function createRealSandboxManager(
         box.rec.lastActiveAt = now;
         box.rec.awaitingUserUntil =
           activity === 'awaiting-user' ? now + config.awaitingUserKeepAliveMs : null;
-        if (activity === 'finished') box.rec.finishedAt ??= now;
-        else box.rec.finishedAt = null;
         save(box);
         schedule(box);
       } catch {
         // never throws
       }
+    },
+
+    noteUse(agentId, at) {
+      if (closed || !Number.isFinite(at)) return;
+      try {
+        const box = boxes.get(agentId);
+        if (!box || box.rec.state === 'deleting') {
+          pendingUse.set(agentId, Math.max(at, pendingUse.get(agentId) ?? at));
+          return;
+        }
+        box.rec.lastUsedAt = Math.max(at, box.rec.lastUsedAt ?? at);
+        save(box);
+        emit(statusOf(box));
+      } catch {
+        // never throws
+      }
+    },
+
+    diskHeadroom(agentId) {
+      if (boxes.get(agentId)?.rec.state !== 'running')
+        return Promise.reject(new SandboxError('busy', 'The sandbox is not running'));
+      const used = [...boxes.values()].reduce((total, box) => total + box.rec.diskBytes, 0);
+      // Step 2 also caps this by free space inside the guest.
+      return Promise.resolve(Math.max(0, config.totalDiskLimitGb * GIB - used));
     },
 
     pause: (agentId, reason: PauseReason) =>
@@ -955,6 +973,7 @@ export async function createRealSandboxManager(
     destroy: (agentId) =>
       serial(agentId, async () => {
         const box = boxes.get(agentId);
+        pendingUse.delete(agentId);
         if (!box) return;
         clearTimer(box);
         setState(box, 'deleting');

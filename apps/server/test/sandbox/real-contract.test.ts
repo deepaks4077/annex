@@ -59,6 +59,7 @@ if (!realVmEnabled()) {
         },
       };
     },
-    { timeoutMs: 90_000 },
+    // step 2: binary exec and automatic clear-away tests.
+    { timeoutMs: 90_000, skipStep2: true },
   );
 }

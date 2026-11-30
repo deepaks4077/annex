@@ -13,7 +13,7 @@
  * 6. Pause/resume: native (`machine pause` frees the VM's memory).
  * 7–8. State after a crash comes from `machine ls`; leftovers are swept.
  * Also: /tmp is a tmpfs mounted at every fresh boot, so it's live state (kept across a
- * pause, gone after a stop), and /work exists for the default cwd.
+ * pause, gone after a stop), and /work holds mounts.
  * Guards (G1 and G6): the agent's commands run as the ordinary user `alex` in
  * a per-step cgroup that is emptied when the step ends (guest-guards.ts). Root runs only the
  * runtime's own maintenance (boot setup, clean-up, the health probe, the cold-start `ps`).

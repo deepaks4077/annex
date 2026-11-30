@@ -71,7 +71,7 @@ async function expectCode(p: Promise<unknown>, codes: SandboxErrorCode[]) {
 export function sandboxManagerContract(
   name: string,
   make: MakeManager,
-  opts = { timeoutMs: 30_000 },
+  opts: { timeoutMs: number; skipStep2?: boolean } = { timeoutMs: 30_000 },
 ) {
   describe(`SandboxManager contract: ${name}`, () => {
     const cleanups: (() => Promise<void>)[] = [];
@@ -91,6 +91,10 @@ export function sandboxManagerContract(
     const t = (title: string, fn: () => Promise<void>) => {
       test(title, fn, opts.timeoutMs);
     };
+    const step2 = (title: string, fn: () => Promise<void>) => {
+      if (opts.skipStep2) test.skip(title, fn);
+      else t(title, fn);
+    };
 
     t('starts a sandbox for a new agent and runs a command', async () => {
       const { manager: m } = await setup();
@@ -104,6 +108,145 @@ export function sandboxManagerContract(
       );
       expect(r.stdout.trim()).toBe('hello');
       expect(r.exit).toEqual({ type: 'exit', code: 0 });
+
+      await h.writeFile('relative.txt', enc.encode('from home'));
+      expect(dec.decode(await h.readFile('/home/alex/relative.txt'))).toBe('from home');
+      const home = await collect(h.exec({ argv: ['cat', 'relative.txt'], timeoutMs: 10_000 }));
+      expect(home.stdout).toBe('from home');
+    });
+
+    step2('execBytes streams binary stdout and a user pause waits for it', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const file = Uint8Array.of(0, 255, 128, 10);
+      const inputBytes = Uint8Array.of(254, 0, 1);
+      await h.writeFile('binary', file);
+      const input = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = input.writable.getWriter();
+      const { stdout, exited, stderr } = h.execBytes({
+        argv: ['cat', '--', 'binary', '-'],
+        timeoutMs: 10_000,
+        stdin: input.readable,
+      });
+      const reader = stdout.getReader();
+      try {
+        // The file must arrive before stdin closes, while cat is still running.
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        const output = [...(first.value ?? [])];
+        const paused = m.pause(agent, 'user');
+        await Bun.sleep(100);
+        expect(m.status(agent)?.state).not.toBe('paused');
+        await writer.write(inputBytes);
+        await writer.close();
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          output.push(...chunk.value);
+        }
+        expect(output).toEqual([...file, ...inputBytes]);
+        expect(await exited).toEqual({ code: 0 });
+        expect(await stderr).toBe('');
+        await paused;
+        expect(m.status(agent)?.state).toBe('paused');
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    });
+
+    t('noteUse alone drives lastUsedAt and clearsAt', async () => {
+      const unusedClearAfterMs = 60_000;
+      const { manager: m } = await setup({ unusedClearAfterMs });
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      expect(m.status(agent)).toMatchObject({ lastUsedAt: null, clearsAt: null });
+
+      const at = Date.now();
+      m.noteUse(agent, at);
+      m.noteActivity(agent, 'active');
+      await collect(h.exec({ argv: ['true'], timeoutMs: 10_000 }));
+      await m.ensureRunning(agent, NO_NET);
+      m.noteUse(agent, at - 1);
+      expect(m.status(agent)).toMatchObject({
+        lastUsedAt: at,
+        clearsAt: at + unusedClearAfterMs,
+      });
+
+      m.noteUse(agent, at + 1);
+      expect(m.status(agent)).toMatchObject({
+        lastUsedAt: at + 1,
+        clearsAt: at + 1 + unusedClearAfterMs,
+      });
+    });
+
+    t('noteUse before the first start is saved when the sandbox is created', async () => {
+      const unusedClearAfterMs = 30_000;
+      const { manager: m } = await setup({ unusedClearAfterMs });
+      const agent = newAgent();
+      const at = Date.now();
+      expect(() => m.noteUse(agent, at - 10_000)).not.toThrow();
+      await m.ensureRunning(agent, NO_NET);
+      const status = m.status(agent);
+      expect(status?.lastUsedAt ?? 0).toBeGreaterThanOrEqual(at);
+      expect(status?.clearsAt).toBe((status?.lastUsedAt ?? 0) + unusedClearAfterMs);
+    });
+
+    t('diskHeadroom requires a running sandbox', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      await expectCode(m.diskHeadroom(agent), ['busy']);
+      await m.ensureRunning(agent, NO_NET);
+      expect(await m.diskHeadroom(agent)).toBeGreaterThanOrEqual(0);
+      await m.pause(agent, 'user');
+      await expectCode(m.diskHeadroom(agent), ['busy']);
+      await m.stop(agent, 'test');
+      await expectCode(m.diskHeadroom(agent), ['busy']);
+    });
+
+    step2(
+      'clear-away empties ~/shared and reports cleared in status and on the next handle',
+      async () => {
+        const { manager: m } = await setup({ unusedClearAfterMs: 100 });
+        const agent = newAgent();
+        const h = await m.ensureRunning(agent, NO_NET);
+        await h.writeFile('shared/lost', enc.encode('shared'));
+        await h.writeFile('private', enc.encode('home'));
+        m.noteUse(agent, Date.now());
+        await eventually(() => m.status(agent)?.notice?.kind === 'cleared', opts.timeoutMs / 2);
+        const notice = m.status(agent)?.notice;
+        expect(notice?.message).toBe(
+          "Alex's computer was cleared after 3 days unused; ~/shared is empty.",
+        );
+        expect(m.status(agent)).toMatchObject({
+          state: 'deleted',
+          lastUsedAt: null,
+          clearsAt: null,
+        });
+        const next = await m.ensureRunning(agent, NO_NET);
+        expect(next.notice).toEqual(notice);
+        expect(m.status(agent)?.notice).toEqual(notice);
+        await expectCode(next.readFile('shared/lost'), ['no_such_file']);
+        await expectCode(next.readFile('private'), ['no_such_file']);
+        expect((await m.ensureRunning(agent, NO_NET)).notice).toBeUndefined();
+
+        m.noteUse(agent, Date.now());
+        await eventually(() => m.status(agent)?.state === 'deleted', opts.timeoutMs / 2);
+        await m.destroy(agent);
+        expect(m.status(agent)).toBeUndefined();
+      },
+    );
+
+    step2('clear-away waits for a command in flight and then runs', async () => {
+      const { manager: m } = await setup({ unusedClearAfterMs: 100 });
+      const agent = newAgent();
+      const h = await m.ensureRunning(agent, NO_NET);
+      const cmd = collect(h.exec({ argv: ['sleep', '1'], timeoutMs: 10_000 }));
+      m.noteUse(agent, Date.now());
+      await Bun.sleep(250);
+      expect(m.status(agent)?.state).toBe('running');
+      expect((await cmd).exit).toEqual({ type: 'exit', code: 0 });
+      await eventually(() => m.status(agent)?.notice?.kind === 'cleared', opts.timeoutMs / 2);
     });
 
     t('concurrent ensureRunning calls share one sandbox', async () => {
@@ -301,7 +444,7 @@ export function sandboxManagerContract(
       expect(m.status(agent)?.pendingRestart).toEqual({ mounts: false, network: false });
     });
 
-    t('stop keeps mounted files, drops live state, and the next start is clean', async () => {
+    t('pause and stop keep ~/shared, and stop drops live state', async () => {
       const { manager: m } = await setup();
       const dir = await tempDir();
       const agent = newAgent();
@@ -311,11 +454,16 @@ export function sandboxManagerContract(
       };
       const h = await m.ensureRunning(agent, needs);
       await h.writeFile('/work/keep/a.txt', enc.encode('kept'));
+      await h.writeFile('/home/alex/shared/keep.txt', enc.encode('shared'));
       await h.writeFile('/tmp/b.txt', enc.encode('gone'));
+      await m.pause(agent, 'user');
+      const resumed = await m.ensureRunning(agent, needs);
+      expect(dec.decode(await resumed.readFile('/home/alex/shared/keep.txt'))).toBe('shared');
       await m.stop(agent, 'test');
       expect(m.status(agent)?.state).toBe('stopped');
       const again = await m.ensureRunning(agent, needs);
       expect(dec.decode(await again.readFile('/work/keep/a.txt'))).toBe('kept');
+      expect(dec.decode(await again.readFile('/home/alex/shared/keep.txt'))).toBe('shared');
       await expectCode(again.readFile('/tmp/b.txt'), ['no_such_file']);
     });
 
@@ -351,33 +499,34 @@ export function sandboxManagerContract(
       await expectCode(fresh.readFile('/tmp/x'), ['no_such_file']);
     });
 
-    t(
-      'reset gives a fresh computer: mounts kept, everything else gone, a reset notice once',
-      async () => {
-        const { manager: m } = await setup();
-        const agent = newAgent();
-        const host = await tempDir();
-        await writeFile(join(host, 'kept.txt'), 'safe');
-        const needs: SandboxNeeds = {
-          network: { allow: [] },
-          mounts: [{ hostPath: host, guestPath: '/work/Docs', readOnly: false }],
-        };
-        const h = await m.ensureRunning(agent, needs);
-        await h.writeFile('/tmp/lost.txt', enc.encode('gone after reset'));
-        await h.writeFile('/work/Docs/made.txt', enc.encode('made before reset'));
-        await m.reset(agent);
-        expect(m.status(agent)?.state).toBe('running');
-        expect(m.status(agent)?.notice?.kind).toBe('reset');
-        expect(m.status(agent)?.unresponsive).toBeFalsy();
-        await expectCode(h.readFile('/tmp/x'), ['not_found']); // the old handle is no longer valid
-        const next = await m.ensureRunning(agent, needs);
-        expect(next.notice?.kind).toBe('reset');
-        await expectCode(next.readFile('/tmp/lost.txt'), ['no_such_file']);
-        expect(dec.decode(await next.readFile('/work/Docs/kept.txt'))).toBe('safe');
-        expect(dec.decode(await next.readFile('/work/Docs/made.txt'))).toBe('made before reset');
-        expect((await m.ensureRunning(agent, needs)).notice).toBeUndefined();
-      },
-    );
+    t('reset empties ~/shared and the rest of home, with a reset notice once', async () => {
+      const { manager: m } = await setup();
+      const agent = newAgent();
+      const host = await tempDir();
+      await writeFile(join(host, 'kept.txt'), 'safe');
+      const needs: SandboxNeeds = {
+        network: { allow: [] },
+        mounts: [{ hostPath: host, guestPath: '/work/Docs', readOnly: false }],
+      };
+      const h = await m.ensureRunning(agent, needs);
+      await h.writeFile('shared/lost.txt', enc.encode('shared'));
+      await h.writeFile('private.txt', enc.encode('home'));
+      await h.writeFile('/tmp/lost.txt', enc.encode('gone after reset'));
+      await h.writeFile('/work/Docs/made.txt', enc.encode('made before reset'));
+      await m.reset(agent);
+      expect(m.status(agent)?.state).toBe('running');
+      expect(m.status(agent)?.notice?.kind).toBe('reset');
+      expect(m.status(agent)?.unresponsive).toBeFalsy();
+      await expectCode(h.readFile('/tmp/x'), ['not_found']); // the old handle is no longer valid
+      const next = await m.ensureRunning(agent, needs);
+      expect(next.notice?.kind).toBe('reset');
+      await expectCode(next.readFile('shared/lost.txt'), ['no_such_file']);
+      await expectCode(next.readFile('private.txt'), ['no_such_file']);
+      await expectCode(next.readFile('/tmp/lost.txt'), ['no_such_file']);
+      expect(dec.decode(await next.readFile('/work/Docs/kept.txt'))).toBe('safe');
+      expect(dec.decode(await next.readFile('/work/Docs/made.txt'))).toBe('made before reset');
+      expect((await m.ensureRunning(agent, needs)).notice).toBeUndefined();
+    });
 
     t('reset refuses while a command runs, and for an unknown agent', async () => {
       const { manager: m } = await setup();
