@@ -11,6 +11,7 @@ import {
   SandboxError,
   type AgentId,
   type ExecEvent,
+  type ExecRequest,
   type SandboxHandle,
   type SandboxManager,
   type SandboxNeeds,
@@ -368,7 +369,7 @@ export class ToolRunner {
       },
       exec: async function* (argv, opts) {
         const h = await box.handle();
-        yield* h.exec({
+        const req: ExecRequest = {
           argv,
           env: { ...GUEST_ENV },
           timeoutMs: Math.min(
@@ -379,7 +380,10 @@ export class ToolRunner {
           toolCallId: call.toolCallId,
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
-        });
+          // passed down as asked; the exit event's new fields come back unchanged.
+          ...(opts.keepFullOutput ? { keepFullOutput: opts.keepFullOutput } : {}),
+        };
+        yield* h.exec(req);
       },
       readFile: async (path) => (await box.handle()).readFile(path),
       writeFile: async (path, data) => (await box.handle()).writeFile(path, data),
@@ -484,9 +488,18 @@ export class StepStopped extends Error {
 
 /** What a sandbox step may use (ToolRunner.step). */
 export interface SandboxStep {
+  /**
+   * `keepFullOutput` asks the sandbox to keep the full output when it passes either limit
+   * the exit event then carries `fullOutputPath` or `fullOutputError`.
+   */
   exec(
     argv: string[],
-    opts: { cwd?: string; timeoutMs?: number; stdin?: string },
+    opts: {
+      cwd?: string;
+      timeoutMs?: number;
+      stdin?: string;
+      keepFullOutput?: ExecRequest['keepFullOutput'];
+    },
   ): AsyncIterable<ExecEvent>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array): Promise<void>;

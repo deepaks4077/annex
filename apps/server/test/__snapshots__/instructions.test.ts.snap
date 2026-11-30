@@ -30,6 +30,9 @@ You work as an ordinary user, not an administrator. System folders are read-only
 your home folder or /tmp. To install a Python package, use \`pip install --user\` (only
 when the person has turned on downloads). Programs you start end when the step ends; nothing
 keeps running in the background.
+When a command's output is too long to show you, its full output is saved in
+/var/lib/tool-output/ (the result tells you the file). You can read or search those files, but
+not change them.
 Your computer is offline: commands in it can't download anything or open
 websites. If a task needs that, say so; only the person can turn on sites for it.
 
@@ -105,6 +108,9 @@ You work as an ordinary user, not an administrator. System folders are read-only
 your home folder or /tmp. To install a Python package, use \`pip install --user\` (only
 when the person has turned on downloads). Programs you start end when the step ends; nothing
 keeps running in the background.
+When a command's output is too long to show you, its full output is saved in
+/var/lib/tool-output/ (the result tells you the file). You can read or search those files, but
+not change them.
 Your computer can reach only these sites: package-downloads (files.pythonhosted.org, pypi.org, registry.npmjs.org).
 Everything else is blocked; only the person can add sites.
 
@@ -180,6 +186,9 @@ You work as an ordinary user, not an administrator. System folders are read-only
 your home folder or /tmp. To install a Python package, use \`pip install --user\` (only
 when the person has turned on downloads). Programs you start end when the step ends; nothing
 keeps running in the background.
+When a command's output is too long to show you, its full output is saved in
+/var/lib/tool-output/ (the result tells you the file). You can read or search those files, but
+not change them.
 Your computer is offline: commands in it can't download anything or open
 websites. If a task needs that, say so; only the person can turn on sites for it.
 

@@ -71,7 +71,7 @@ export function ActivityLine({
       </button>
       <div id={id} className="st-activity-steps" hidden={!current.open}>
         {steps.map((step) => (
-          <StepCard key={step.toolCallId} step={step} />
+          <StepCard key={step.toolCallId} step={step} agentName={agentName} />
         ))}
       </div>
     </div>
@@ -96,7 +96,7 @@ const STEP_STATUS: Record<Step['status'], string> = {
 };
 
 /** Commands, notices and output are React text children, never interpreted as HTML or Markdown. */
-export function StepCard({ step }: { step: ActivityStep }) {
+export function StepCard({ step, agentName = 'Alex' }: { step: ActivityStep; agentName?: string }) {
   const running = step.status === 'running';
   const bad = stepFailed(step);
   const [expanded, setExpanded] = useState(running || bad);
@@ -154,6 +154,13 @@ export function StepCard({ step }: { step: ActivityStep }) {
           )}
           {step.truncated && <span className="st-step-exit">output cut to 32 KB</span>}
         </div>
+        {/* the path from the step's details; opening it isn't offered (TO-Q7). */}
+        {step.fullOutputPath && (
+          <p className="st-step-saved">
+            Full output saved in {agentName}'s computer:{' '}
+            <code className="st-step-saved-path">{step.fullOutputPath}</code>
+          </p>
+        )}
       </div>
     </div>
   );

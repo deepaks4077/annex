@@ -236,6 +236,8 @@ export const Step = z.object({
   truncated: z.boolean(),
   /** Something you should know about the sandbox, e.g. it started fresh and lost running programs. */
   notice: z.string().optional(),
+  /** Where the full output of a long command is kept in Alex's computer. */
+  fullOutputPath: z.string().optional(),
 });
 export type Step = z.infer<typeof Step>;
 

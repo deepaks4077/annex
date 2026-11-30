@@ -59,7 +59,7 @@ type StoredResult = {
   exitCode?: number | null;
   output?: string;
   truncated?: boolean;
-  details?: { command?: string; sandboxNotice?: string };
+  details?: { command?: string; sandboxNotice?: string; fullOutputPath?: string };
 };
 
 const commandOf = (args: unknown, tool = '') => stepSummary(tool, args);
@@ -90,6 +90,8 @@ function stepFromResult(entry: EntryRecord, message: PiMessage, calls: CallArgs)
   const call = calls.get(callId);
   const stored = (message.details ?? undefined) as StoredResult | undefined;
   const notice = stored?.details?.sandboxNotice;
+  // from the bash wrapper's details, which a time-out has too.
+  const fullOutputPath = stored?.details?.fullOutputPath;
   if (stored?.status) {
     return {
       toolCallId: callId,
@@ -101,6 +103,7 @@ function stepFromResult(entry: EntryRecord, message: PiMessage, calls: CallArgs)
       exitCode: stored.exitCode ?? null,
       truncated: stored.truncated ?? false,
       ...(notice ? { notice } : {}),
+      ...(fullOutputPath ? { fullOutputPath } : {}),
     };
   }
   return {

@@ -9,6 +9,10 @@
  *
  * `exists`, `fileInfo` and `canonicalPath` run small commands inside the guest (`test`, `stat`,
  * `realpath`), so links are resolved inside the VM, never on the Mac (invariant 13).
+ *
+ * Full output: when Pi passes both `spill` and `window` (today only `bash`), the
+ * env asks the sandbox to keep the full output past what Alex is shown (`window`), and turns the exit
+ * event's `fullOutputPath` into Pi's `spillPath`. Where and how it's kept is the sandbox's business.
  */
 import type { Context } from '@earendil-works/chord/context';
 import {
@@ -24,7 +28,9 @@ import {
 } from '@earendil-works/pi-durable/env';
 import { posix } from 'node:path';
 import type { SandboxStep } from '../tools/runner.ts';
-import { SandboxError } from '../tools/sandbox/contract.ts';
+import { SandboxError, type ExecEvent } from '../tools/sandbox/contract.ts';
+
+type ExecExitEvent = Extract<ExecEvent, { type: 'exit' }>;
 
 /** The largest file `read` and `edit` load (handle.readFile reads whole files) [assumption]. */
 export const MAX_READ_BYTES = 20 * 1024 * 1024;
@@ -40,6 +46,11 @@ export class SandboxExecutionEnv implements ExecutionEnv {
   readonly id: string;
   cwd: string;
   private readonly box: SandboxStep;
+  /**
+   * What the sandbox reported about the full output of the last command that asked for it, for the
+   * `bash` wrapper to read after the call (Pi's result types have no room for a failure).
+   */
+  fullOutput: { path?: string; error?: ExecExitEvent['fullOutputError'] } | undefined;
 
   constructor(box: SandboxStep, opts: { agentId: string; cwd: string }) {
     this.box = box;
@@ -180,18 +191,34 @@ export class SandboxExecutionEnv implements ExecutionEnv {
     const argv = typeof command === 'string' ? ['sh', '-c', command] : [...command];
     const timeoutMs =
       options?.timeout === undefined ? this.box.defaultTimeoutMs : options.timeout * 1000;
-    let exit: { code: number | null; signal?: 'timeout' | 'aborted' | 'killed' } = { code: null };
+    // Keep the full output past what the caller shows (its window), only when it asks for a spill.
+    const window = options?.spill ? options.window : undefined;
+    const keepFullOutput = window
+      ? { afterBytes: window.maxBytes, afterLines: window.maxLines }
+      : undefined;
+    let exit: Omit<ExecExitEvent, 'type'> = { code: null };
     for await (const ev of this.box.exec(argv, {
       cwd: options?.cwd ?? this.cwd,
       timeoutMs,
+      ...(keepFullOutput ? { keepFullOutput } : {}),
     })) {
       if (ev.type === 'exit') exit = ev;
       else options?.onOutput?.(ev.data, context, { stream: ev.type });
     }
-    if (exit.signal === 'timeout')
-      return err(new ExecutionError('timeout', 'The command hit its time limit'));
-    if (exit.signal) return err(new ExecutionError('aborted', 'The command was stopped'));
-    return ok({ exitCode: exit.code ?? 1 });
+    const spillPath = exit.fullOutputPath;
+    if (keepFullOutput)
+      this.fullOutput = {
+        ...(spillPath ? { path: spillPath } : {}),
+        ...(exit.fullOutputError ? { error: exit.fullOutputError } : {}),
+      };
+    const failed = (code: 'timeout' | 'aborted', message: string) => {
+      const error = new ExecutionError(code, message);
+      if (spillPath) error.spillPath = spillPath;
+      return err(error);
+    };
+    if (exit.signal === 'timeout') return failed('timeout', 'The command hit its time limit');
+    if (exit.signal) return failed('aborted', 'The command was stopped');
+    return ok({ exitCode: exit.code ?? 1, ...(spillPath ? { spillPath } : {}) });
   }
 
   // ----- not used by the built-in tools -----

@@ -1092,6 +1092,73 @@ describe('steps on the page (SB-1, SB-2, SB-6)', () => {
     }
   });
 
+  test('a long command says where its full output was saved, after a normal end and a time-out (SB-9, TO-4)', async () => {
+    const saved = '/var/lib/tool-output/call-3f2a9c1e-7b4d-4e0a-9c55-1a2b3c4d5e6f.txt';
+    const timedOut = '/var/lib/tool-output/call-0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d.txt';
+    await openChat({
+      items: [
+        message('user', 'Print a lot'),
+        stepMessage(
+          step('t1', 'seq 1 2000000', {
+            output: '1999999\n2000000',
+            truncated: true,
+            fullOutputPath: saved,
+          }),
+        ),
+        message('assistant', 'Done; the output was long.'),
+        stepMessage(
+          step('t2', 'slow-print', {
+            status: 'timed-out',
+            exitCode: null,
+            output: 'line 99999',
+            truncated: true,
+            fullOutputPath: timedOut,
+          }),
+        ),
+        message('assistant', 'That one took too long.'),
+        stepMessage(step('t3', 'echo short', { output: 'short' })),
+      ],
+    });
+    const savedLine = "Full output saved in Alex's computer:";
+    const groups = () => buttons(/^Alex used its computer 1 time/);
+    expect(groups()).toHaveLength(3);
+    const shown = () => {
+      const conversationLog = win.document.querySelector('[role="log"]');
+      if (!conversationLog) return '';
+      const copy = conversationLog.cloneNode(true);
+      for (const hidden of copy.querySelectorAll('[hidden]')) hidden.remove();
+      return copy.textContent;
+    };
+
+    // A normal end: the step starts closed; open its group, then the step, to see the line and path.
+    expect(shown()).not.toContain(saved);
+    await click(groups()[0] as HTMLButtonElement);
+    const row = button(/seq 1 2000000/);
+    expect(nameOf(row)).toContain('Done');
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(shown()).not.toContain(saved);
+    await click(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(shown()).toContain(`${savedLine} ${saved}`);
+    expect(shown()).toContain('output cut to 32 KB');
+
+    // A time-out starts open (it failed), with its own path; closing it hides the line.
+    const late = button(/slow-print/);
+    expect(nameOf(late)).toContain('Stopped: took too long');
+    expect(late.getAttribute('aria-expanded')).toBe('true');
+    expect(shown()).toContain(`${savedLine} ${timedOut}`);
+    await click(late);
+    expect(shown()).not.toContain(timedOut);
+    await click(late);
+    expect(shown()).toContain(`${savedLine} ${timedOut}`);
+
+    // A short command has no saved output, so the line never appears for it.
+    await click(groups()[2] as HTMLButtonElement);
+    await click(button(/echo short/));
+    expect(shown()).toContain('short');
+    expect(count(savedLine)).toBe(2);
+  });
+
   test('an approval card stays apart from the steps before it', async () => {
     const id = crypto.randomUUID();
     await openChat({

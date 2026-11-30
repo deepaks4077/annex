@@ -332,6 +332,7 @@ export async function createAlexAgent(
       workdirOf,
       agentOf: (id) => service.agentOf(id),
       hostTools,
+      log,
     },
     log,
   });

@@ -42,7 +42,7 @@ import { z } from 'zod';
 import type { AllowedCall, PermissionGate } from '../approvals/gate.ts';
 import { resultText } from '../tools/result-text.ts';
 import { sandboxErrorResult, StepStopped, type ToolRunner } from '../tools/runner.ts';
-import { SandboxError } from '../tools/sandbox/contract.ts';
+import { SandboxError, type ExecEvent } from '../tools/sandbox/contract.ts';
 import { stepSummary } from '../tools/summary.ts';
 import type { HostToolDefinition, RunsIn, ToolResult } from '../tools/types.ts';
 import {
@@ -67,6 +67,8 @@ export type ToolBridgeDeps = {
   images?: () => Promise<ImageProcessor>;
   /** PDF reading limits and paths (pdf-read.ts PDF_READ_DEFAULTS). */
   pdf?: Partial<PdfReadOptions>;
+  /** The server log (never shown to Alex). */
+  log?: (msg: string, extra?: Record<string, unknown>) => void;
 };
 
 let photon: Promise<ImageProcessor> | undefined;
@@ -123,6 +125,8 @@ export type StepDetails = {
     durationMs: number;
     timeoutMs?: number;
     sandboxNotice?: string;
+    /** Where the sandbox kept `bash`'s full output, for the step card. */
+    fullOutputPath?: string;
   };
   /** `edit`'s own details (the diff). */
   pi?: JsonValue;
@@ -139,6 +143,29 @@ export type StoredHostResult = {
     unknown
   >;
 };
+
+/**
+ * what Alex reads when the full output couldn't be kept, by the sandbox's code.
+ * `cancelled` only follows a Stop, whose result Alex never sees, but it's worded all the same.
+ */
+type FullOutputError = NonNullable<Extract<ExecEvent, { type: 'exit' }>['fullOutputError']>;
+const FULL_OUTPUT_ERRORS: Record<FullOutputError, string> = {
+  disk_low: 'your computer is nearly out of disk space',
+  timeout: 'saving took too long',
+  cancelled: 'the step was stopped',
+  failed: 'saving failed',
+};
+
+type ToolDiagnostic = NonNullable<ToolExecutionResult['diagnostics']>[number];
+
+/** The diagnostic for a full output the sandbox couldn't keep (added like `sandbox_notice`). */
+export function fullOutputErrorDiagnostic(code: FullOutputError): ToolDiagnostic {
+  return {
+    severity: 'warn',
+    code: 'full_output_error',
+    message: `The full output couldn't be saved: ${FULL_OUTPUT_ERRORS[code]}.`,
+  };
+}
 
 /** "Limits": 32 KB, the end of the output. */
 export const BASH_OUTPUT_BYTES = 32 * 1024;
@@ -289,12 +316,34 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
         const signal = context.abortSignal ?? new AbortController().signal;
         const command = stepSummary(tool.name, rawArgs);
         let timeoutMs: number | undefined;
+        let env: SandboxExecutionEnv | undefined;
         await api.details({ tool: tool.name, command } satisfies RunningDetails, context);
+        /**
+         * step 6: after `bash`, read what the sandbox said about the full output.
+         * Pi has already added its "Full output" line for a path; a failure gets the harness's line, and
+         * a cut output with neither is logged (Pi's counting has drifted from the sandbox's).
+         */
+        const fullOutput = (): { path?: string; diagnostics: ToolDiagnostic[] } => {
+          if (!isBash) return { diagnostics: [] };
+          const kept = env?.fullOutput;
+          if (!kept?.path && !kept?.error && api.retainedOutput().truncated)
+            deps.log?.('bash: warning', {
+              problem:
+                'the output was cut, but the sandbox kept no full output and reported no error',
+              conversationId,
+              toolCallId: api.callId,
+            });
+          return {
+            ...(kept?.path ? { path: kept.path } : {}),
+            diagnostics: kept?.error ? [fullOutputErrorDiagnostic(kept.error)] : [],
+          };
+        };
         const details = (
           status: ToolResult['status'],
           exitCode: number | null,
           notice: string | undefined,
           pi?: JsonValue,
+          fullOutputPath?: string,
         ): StepDetails => ({
           status,
           exitCode,
@@ -306,6 +355,7 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
             durationMs: Math.round(performance.now() - started),
             ...(timeoutMs ? { timeoutMs } : {}),
             ...(notice ? { sandboxNotice: notice } : {}),
+            ...(fullOutputPath ? { fullOutputPath } : {}),
           },
           ...(pi === undefined ? {} : { pi }),
         });
@@ -321,15 +371,15 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
             );
             if (isBash) timeoutMs = seconds * 1000;
             const args = isBash ? { ...(rawArgs as object), timeout: seconds } : rawArgs;
-            const env = new SandboxExecutionEnv(box, {
+            const stepEnv = (env = new SandboxExecutionEnv(box, {
               agentId: deps.agentOf?.(conversationId) ?? conversationId,
               cwd: deps.workdirOf?.(conversationId) ?? SANDBOX_HOME,
-            });
+            }));
             try {
               // a PDF (by its content) is read here; anything else by Pi.
               const path = (rawArgs as { path?: unknown } | null)?.path;
               const pdfPath =
-                isRead && typeof path === 'string' ? posix.resolve(env.cwd, path) : undefined;
+                isRead && typeof path === 'string' ? posix.resolve(stepEnv.cwd, path) : undefined;
               const result =
                 pdfPath !== undefined && (await isPdf(box, pdfPath))
                   ? await (async () => {
@@ -342,7 +392,7 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
                         ...(deps.pdf ? { options: deps.pdf } : {}),
                       });
                     })()
-                  : await tool.execute(args, withEnv(api, env), context);
+                  : await tool.execute(args, withEnv(api, stepEnv), context);
               notice = box.notice;
               if (signal.aborted) throw new Error('The step was cancelled');
               const exitCode = isBash
@@ -355,17 +405,23 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
                 : result.isError
                   ? 'error'
                   : 'ok';
+              const kept = fullOutput();
+              const extra = [
+                ...kept.diagnostics,
+                ...(notice
+                  ? [{ severity: 'info' as const, code: 'sandbox_notice', message: notice }]
+                  : []),
+              ];
               return {
                 ...result,
-                ...(notice
-                  ? {
-                      diagnostics: [
-                        ...(result.diagnostics ?? []),
-                        { severity: 'info' as const, code: 'sandbox_notice', message: notice },
-                      ],
-                    }
-                  : {}),
-                details: details(status, exitCode, notice, result.details) as unknown as JsonValue,
+                ...(extra.length ? { diagnostics: [...(result.diagnostics ?? []), ...extra] } : {}),
+                details: details(
+                  status,
+                  exitCode,
+                  notice,
+                  result.details,
+                  kept.path,
+                ) as unknown as JsonValue,
               };
             } finally {
               notice ??= box.notice;
@@ -390,7 +446,9 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
             };
           }
           const message = error instanceof Error ? error.message : String(error);
-          if (isBash && /timed out/i.test(message))
+          if (isBash && /timed out/i.test(message)) {
+            // A time-out still keeps the output so far; Pi has its "Full output" line already.
+            const kept = fullOutput();
             return {
               isError: true,
               diagnostics: [
@@ -399,9 +457,17 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
                   code: 'timeout',
                   message: `The command took too long, so it was stopped at its time limit (${String((timeoutMs ?? 0) / 1000)} s).`,
                 },
+                ...kept.diagnostics,
               ],
-              details: details('timed-out', null, notice) as unknown as JsonValue,
+              details: details(
+                'timed-out',
+                null,
+                notice,
+                undefined,
+                kept.path,
+              ) as unknown as JsonValue,
             };
+          }
           return {
             isError: true,
             output: [{ type: 'text', text: message }],

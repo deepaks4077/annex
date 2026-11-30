@@ -92,6 +92,10 @@ export function renderInstructions(input: InstructionsInput): string {
     'your home folder or /tmp. To install a Python package, use `pip install --user` (only',
     'when the person has turned on downloads). Programs you start end when the step ends; nothing',
     'keeps running in the background.',
+    // (owner, 2026-11-29): long output is kept in full for Alex to read later.
+    "When a command's output is too long to show you, its full output is saved in",
+    '/var/lib/tool-output/ (the result tells you the file). You can read or search those files, but',
+    'not change them.',
   );
   if (presets.length === 0)
     add(
