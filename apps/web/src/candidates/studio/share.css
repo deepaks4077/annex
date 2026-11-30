@@ -1,0 +1,340 @@
+.ui-studio .st-compose-line {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.ui-studio .st-composer .st-compose-line textarea {
+  min-width: 0;
+  padding-right: 0;
+}
+.ui-studio .st-composer .st-compose-line .composer-actions {
+  position: static;
+  flex: none;
+  align-items: center;
+}
+.ui-studio .st-compose-line .btn-send,
+.ui-studio .st-share-trigger {
+  width: 36px;
+  height: 36px;
+}
+.ui-studio .st-share-trigger {
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 0;
+  background: var(--surface);
+}
+.ui-studio .st-share-trigger:disabled {
+  opacity: 0.55;
+}
+.ui-studio .st-share-trigger:hover:not(:disabled) {
+  background: var(--panel);
+}
+.ui-studio .st-share-icon {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+.ui-studio .st-share-icon-folder {
+  color: #5b82c9;
+}
+.ui-studio .st-share-icon-file {
+  color: var(--muted);
+}
+.ui-studio .st-share-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0 0 0 4px;
+}
+.ui-studio .st-share-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  padding: 5px 6px 5px 9px;
+  font-size: 13px;
+}
+.ui-studio .st-share-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-studio .st-share-chip small {
+  color: var(--muted);
+}
+.ui-studio .st-share-chip button,
+.ui-studio .st-share-close {
+  flex: none;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.ui-studio .st-share-dialog {
+  width: min(500px, calc(100% - 24px));
+  max-height: calc(100% - 40px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 18px 50px rgb(0 0 0 / 0.16);
+}
+.ui-studio .st-share-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.ui-studio .st-share-dialog :focus-visible {
+  outline-color: var(--accent);
+}
+.ui-studio .st-share-dialog::backdrop {
+  background: rgb(30 26 20 / 0.12);
+}
+.ui-studio[data-theme='dark'] .st-share-dialog::backdrop {
+  background: rgb(0 0 0 / 0.35);
+}
+@media (prefers-color-scheme: dark) {
+  .ui-studio[data-theme='system'] .st-share-dialog::backdrop {
+    background: rgb(0 0 0 / 0.35);
+  }
+}
+.ui-studio .st-share-heading {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px 20px 6px;
+}
+.ui-studio .st-share-heading-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--panel);
+}
+.ui-studio .st-share-heading h2 {
+  margin: 0;
+  font: 600 17px var(--sans);
+}
+.ui-studio .st-share-heading p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+.ui-studio .st-share-close {
+  margin-left: auto;
+  font-size: 18px;
+  line-height: 1.25;
+}
+.ui-studio .st-share-search {
+  position: relative;
+  flex: none;
+  margin: 10px 20px 4px;
+}
+.ui-studio .st-share-search input {
+  width: 100%;
+  padding: 8px 10px 8px 34px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+}
+.ui-studio .st-share-search .st-share-icon {
+  position: absolute;
+  top: 11px;
+  left: 11px;
+  color: var(--faint);
+  pointer-events: none;
+}
+.ui-studio .st-share-breadcrumbs {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 8px 22px 2px;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ui-studio .st-share-breadcrumbs button {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.ui-studio .st-share-breadcrumbs button:hover {
+  text-decoration: underline;
+}
+.ui-studio .st-share-breadcrumbs .st-ghost {
+  margin-right: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+}
+.ui-studio .st-share-list {
+  min-height: min(120px, 24vh);
+  overflow: auto;
+  padding: 4px 12px 8px;
+}
+.ui-studio .st-share-list h3 {
+  margin: 0;
+  padding: 10px 10px 4px;
+  color: var(--faint);
+  font: 600 11px var(--sans);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+.ui-studio .st-share-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ui-studio .st-share-row {
+  display: flex;
+  align-items: stretch;
+  border-radius: 10px;
+}
+.ui-studio .st-share-row:hover {
+  background: var(--panel);
+}
+.ui-studio .st-share-row[data-selected='true'] {
+  background: var(--accent-soft);
+}
+.ui-studio .st-share-select {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  text-align: left;
+}
+.ui-studio .st-share-row-text {
+  flex: 1;
+  min-width: 0;
+}
+.ui-studio .st-share-row-text > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-studio .st-share-row-text small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ui-studio .st-share-row[data-refused='true'] .st-share-select {
+  color: var(--faint);
+}
+.ui-studio .st-share-row[data-refused='true'] small {
+  color: var(--danger);
+  white-space: normal;
+}
+.ui-studio .st-share-open {
+  flex: none;
+  width: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: var(--faint);
+  font-size: 20px;
+}
+.ui-studio .st-share-open:hover {
+  background: var(--line);
+  color: var(--text);
+}
+.ui-studio .st-share-tick {
+  color: var(--accent);
+  font-weight: 700;
+}
+.ui-studio .st-share-status {
+  margin: 12px 10px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ui-studio .st-share-status p:first-child {
+  color: var(--text);
+  font-size: 14px;
+}
+.ui-studio .st-share-notice,
+.ui-studio .st-share-home-note {
+  margin: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ui-studio .st-share-notice p {
+  margin: 0;
+}
+.ui-studio .st-share-home-note {
+  margin: 4px 20px 8px;
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  color: var(--danger);
+}
+.ui-studio .st-share-retry {
+  margin: 0 8px 4px;
+}
+.ui-studio .st-share-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: st-share-spin 0.9s linear infinite;
+}
+@keyframes st-share-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-studio .st-share-spinner {
+    animation: none;
+  }
+}
+.ui-studio .st-share-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--line-soft);
+}
+.ui-studio .st-share-footer span {
+  flex: 1;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ui-studio .st-share-footer button {
+  flex: none;
+}
+.ui-studio .st-share-footer .st-primary {
+  padding: 7px 12px;
+  font-size: 13px;
+}
+.ui-studio .st-share-footer .st-primary:disabled {
+  opacity: 0.4;
+}

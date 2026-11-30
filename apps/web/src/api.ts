@@ -12,10 +12,12 @@ import type {
 export class ApiFailure extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  readonly details: ApiError['error'] | undefined;
+  constructor(status: number, code: string, message: string, details?: ApiError['error']) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -37,11 +39,17 @@ export function noteUnauthorized() {
   for (const fn of unauthorizedListeners) fn();
 }
 
-export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(path, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal ? { signal } : {}),
   });
   if (res.status === 401) noteUnauthorized();
   if (!res.ok) {
@@ -50,6 +58,7 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
       res.status,
       err?.error.code ?? 'internal',
       err?.error.message ?? res.statusText,
+      err?.error,
     );
   }
   return (res.status === 204 || res.status === 202 ? undefined : await res.json()) as T;

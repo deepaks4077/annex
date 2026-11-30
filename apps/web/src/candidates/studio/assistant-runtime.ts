@@ -1,4 +1,5 @@
-import type { AppendMessage, ThreadMessageLike } from '@assistant-ui/react';
+import type { AppendMessage, CreateAttachment, ThreadMessageLike } from '@assistant-ui/react';
+import type { MacEntry } from '@alexagent/protocol';
 import type { TimelineEntry } from '../../state/conversation-state.ts';
 import type { ActivityEntry } from './activity.ts';
 
@@ -92,4 +93,17 @@ export function messageText(message: AppendMessage): string {
     .map((part) => part.text)
     .join('\n')
     .trim();
+}
+
+export function shareAttachment(
+  id: string,
+  entry: Pick<MacEntry, 'kind' | 'name'>,
+): CreateAttachment {
+  return {
+    id,
+    type: entry.kind,
+    name: entry.name,
+    contentType: entry.kind === 'folder' ? 'inode/directory' : 'application/octet-stream',
+    content: [],
+  };
 }

@@ -1,6 +1,7 @@
-import { createContext, useContext, useMemo, useRef } from 'react';
+import { createContext, useContext, useMemo, useRef, useState } from 'react';
 import {
   AssistantRuntimeProvider,
+  AttachmentPrimitive,
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
@@ -11,7 +12,7 @@ import {
   type TextMessagePartProps,
   type ToolCallMessagePartProps,
 } from '@assistant-ui/react';
-import { MAX_MESSAGE_LENGTH } from '@alexagent/protocol';
+import { MAX_MESSAGE_LENGTH, type MacEntry } from '@alexagent/protocol';
 import {
   approvalFollowUp,
   type ConversationState,
@@ -22,8 +23,18 @@ import { STARTER_IDEAS } from '../../setup/flow.ts';
 import { NO_PROVIDER_TEXT } from '../../setup/Banners.tsx';
 import { ApprovalCard } from './ApprovalCard.tsx';
 import { ActivityLine } from './ActivityLine.tsx';
+import { SHARE_LABEL, ShareDialog } from './ShareDialog.tsx';
+import { ShareIcon } from './ShareIcon.tsx';
 import { groupActivity } from './activity.ts';
-import { convertEntry, messageText, type RuntimeEntry } from './assistant-runtime.ts';
+import {
+  convertEntry,
+  messageText,
+  shareAttachment,
+  type RuntimeEntry,
+} from './assistant-runtime.ts';
+import './share.css';
+
+const MAX_SHARES = 10;
 
 type Props = {
   state: ConversationState;
@@ -55,6 +66,7 @@ export function StudioThread({
   status,
   noProvider,
 }: Props) {
+  const [sharePaths] = useState(() => new Map<string, string>());
   const grouped = useMemo(() => {
     const groups = groupActivity(entries);
     return groups.map((entry, index) =>
@@ -73,6 +85,7 @@ export function StudioThread({
   const queue = useMemo(() => {
     // Sent as the old message box sent it: no mode, which the server takes as "queue" (CH-3).
     const append = (message: AppendMessage, mode?: 'steer') => {
+      if (message.attachments?.length) return;
       const text = messageText(message);
       if (text) send(text, mode);
     };
@@ -99,7 +112,7 @@ export function StudioThread({
     isDisabled: noProvider,
     onNew: (message) => {
       const text = messageText(message);
-      if (text && !noProvider) send(text);
+      if (text && !noProvider && !message.attachments?.length) send(text);
       return Promise.resolve();
     },
     onCancel: stop,
@@ -116,14 +129,7 @@ export function StudioThread({
                   <p className="st-note">Older messages aren't shown in this preview.</p>
                 )}
                 {state.connection !== 'connecting' && entries.length === 0 && (
-                  <div className="st-suggest">
-                    <p>Try one of these:</p>
-                    {STARTER_IDEAS.map((s) => (
-                      <button key={s} type="button" disabled={noProvider} onClick={() => send(s)}>
-                        {s}
-                      </button>
-                    ))}
-                  </div>
+                  <StarterIdeas disabled={noProvider} send={send} />
                 )}
                 <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
                 {failure && <div className="st-failure">{failure}</div>}
@@ -132,11 +138,30 @@ export function StudioThread({
                 )}
               </div>
             </ThreadPrimitive.Viewport>
-            <StudioComposer status={status} noProvider={noProvider} />
+            <StudioComposer status={status} noProvider={noProvider} sharePaths={sharePaths} />
           </ThreadPrimitive.Root>
         </SendActions.Provider>
       </Presentation.Provider>
     </AssistantRuntimeProvider>
+  );
+}
+
+function StarterIdeas({ disabled, send }: { disabled: boolean; send: Props['send'] }) {
+  const hasShares = useAuiState((s) => s.composer.attachments.length > 0);
+  return (
+    <div className="st-suggest">
+      <p>Try one of these:</p>
+      {STARTER_IDEAS.map((idea) => (
+        <button
+          key={idea}
+          type="button"
+          disabled={disabled || hasShares}
+          onClick={() => send(idea)}
+        >
+          {idea}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -264,15 +289,38 @@ function StudioTool({ artifact }: ToolCallMessagePartProps) {
   return step ? <ActivityLine steps={[step]} agentName={agentName} /> : null;
 }
 
-function StudioComposer({ status, noProvider }: { status: string; noProvider: boolean }) {
+function StudioComposer({
+  status,
+  noProvider,
+  sharePaths,
+}: {
+  status: string;
+  noProvider: boolean;
+  sharePaths: Map<string, string>;
+}) {
   const aui = useAui();
   const running = useAuiState((s) => s.thread.isRunning);
+  const shareCount = useAuiState((s) => s.composer.attachments.length);
+  const [sharing, setSharing] = useState(false);
+  const [shareError, setShareError] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const submit = () => {
-    if (noProvider || !aui.composer.getState().text.trim()) return;
+    const draft = aui.composer.getState();
+    // Sending shares will be enabled once the server can copy them with the message.
+    if (noProvider || draft.attachments.length || !draft.text.trim()) return;
     // A queued message, never a steer (CH-3): the server keeps the queue.
     aui.composer.send({ steer: false });
     box.current?.focus();
+  };
+  const addShare = (entry: MacEntry) => {
+    if (aui.composer.getState().attachments.length >= MAX_SHARES) return;
+    const id = crypto.randomUUID();
+    sharePaths.set(id, entry.path);
+    setSharing(false);
+    void aui.composer.addAttachment(shareAttachment(id, entry)).catch(() => {
+      sharePaths.delete(id);
+      setShareError(true);
+    });
   };
   return (
     <div className="st-composer-wrap">
@@ -291,60 +339,107 @@ function StudioComposer({ status, noProvider }: { status: string; noProvider: bo
           submit();
         }}
       >
-        <ComposerPrimitive.Input
-          asChild
-          submitMode="none"
-          cancelOnEscape={false}
-          addAttachmentOnPaste={false}
-          autoFocus
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              submit();
-            }
-            if (e.key === 'Escape' && running) {
-              e.preventDefault();
-              aui.thread.cancelRun();
-            }
-          }}
-        >
-          <textarea
-            ref={box}
-            aria-label="Message"
-            rows={1}
-            maxLength={MAX_MESSAGE_LENGTH}
-            placeholder={
-              noProvider
-                ? NO_PROVIDER_TEXT
-                : running
-                  ? 'Agent is working. Your message will wait its turn.'
-                  : 'Message the agent'
-            }
-          />
-        </ComposerPrimitive.Input>
-        <div className="composer-actions">
-          {running && (
-            <>
-              <ComposerPrimitive.Cancel className="btn-stop" title="Stop (Esc)">
-                Stop
-              </ComposerPrimitive.Cancel>
-            </>
-          )}
-          {!running && (
-            <ComposerPrimitive.Send
-              className="btn-send"
-              aria-label="Send"
-              onClick={(e) => {
+        {shareCount > 0 && (
+          <ul className="st-share-chips" aria-label="Draft shares">
+            <ComposerPrimitive.Attachments>
+              {({ attachment }) => (
+                <li className="st-share-chip">
+                  <ShareIcon kind={attachment.type === 'folder' ? 'folder' : 'file'} />
+                  <span>{attachment.name}</span>
+                  {attachment.type === 'folder' && <small>folder</small>}
+                  <AttachmentPrimitive.Remove
+                    aria-label={`Remove ${attachment.name}`}
+                    onClick={() => sharePaths.delete(attachment.id)}
+                  >
+                    ✕
+                  </AttachmentPrimitive.Remove>
+                </li>
+              )}
+            </ComposerPrimitive.Attachments>
+          </ul>
+        )}
+        <div className="st-compose-line">
+          <ComposerPrimitive.Input
+            asChild
+            submitMode="none"
+            cancelOnEscape={false}
+            addAttachmentOnPaste={false}
+            autoFocus
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 submit();
+              }
+              if (e.key === 'Escape' && running) {
+                e.preventDefault();
+                aui.thread.cancelRun();
+              }
+            }}
+          >
+            <textarea
+              ref={box}
+              aria-label="Message"
+              rows={1}
+              maxLength={MAX_MESSAGE_LENGTH}
+              placeholder={
+                noProvider
+                  ? NO_PROVIDER_TEXT
+                  : running
+                    ? 'Agent is working. Your message will wait its turn.'
+                    : 'Message the agent'
+              }
+            />
+          </ComposerPrimitive.Input>
+          <div className="composer-actions">
+            <button
+              type="button"
+              className="st-share-trigger"
+              aria-label={SHARE_LABEL}
+              aria-haspopup="dialog"
+              disabled={shareCount >= MAX_SHARES}
+              title={SHARE_LABEL}
+              onClick={(event) => {
+                event.currentTarget.focus();
+                setShareError(false);
+                setSharing(true);
               }}
             >
-              <span aria-hidden>↑</span>
-            </ComposerPrimitive.Send>
-          )}
+              <ShareIcon kind="share" />
+            </button>
+            {running && (
+              <>
+                <ComposerPrimitive.Cancel className="btn-stop" title="Stop (Esc)">
+                  Stop
+                </ComposerPrimitive.Cancel>
+              </>
+            )}
+            {!running && (
+              <ComposerPrimitive.Send
+                className="btn-send"
+                aria-label="Send"
+                disabled={shareCount > 0}
+                onClick={(e) => {
+                  e.preventDefault();
+                  submit();
+                }}
+              >
+                <span aria-hidden>↑</span>
+              </ComposerPrimitive.Send>
+            )}
+          </div>
         </div>
       </ComposerPrimitive.Root>
-      <p className="st-hint">Enter to send · Shift+Enter for a new line · Esc to stop</p>
+      {sharing && <ShareDialog onShare={addShare} onClose={() => setSharing(false)} />}
+      {shareError && (
+        <p className="st-hint" role="alert">
+          Couldn’t add that item. Try again.
+        </p>
+      )}
+      <p className="st-hint" aria-live="polite">
+        {shareCount > 0
+          ? 'Sharing comes in the next step. Remove the shares to send your message.'
+          : 'Enter to send · Shift+Enter for a new line · Esc to stop'}
+      </p>
     </div>
   );
 }

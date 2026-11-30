@@ -3,7 +3,6 @@
  * page's requests and lets a test push the server's live events, so the page runs with no real app,
  * no model, no network and no keys. Every request the page makes is recorded for the test to check.
  */
-/* eslint-disable @typescript-eslint/require-await -- the fake answers like the real, async server */
 import {
   IDLE_LIVE,
   PROTOCOL_VERSION,
@@ -43,7 +42,7 @@ export class FakeEventSource {
 }
 
 export type RecordedRequest = { method: string; path: string; body: unknown };
-type Reply = { status: number; body?: unknown };
+export type Reply = { status: number; body?: unknown };
 
 const NOW = '2026-11-29T10:00:00.000Z';
 
@@ -118,6 +117,7 @@ export const running = (patch: Partial<LiveState> = {}): LiveState => ({
 
 export class FakeServer {
   readonly requests: RecordedRequest[] = [];
+  files?: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>;
   /** What setup still needs: `provider` is the "no AI service set up" state. */
   needs: SetupNeed[] = [];
   /** The reply to the next message sends, in order; afterwards every send succeeds. */
@@ -246,7 +246,10 @@ export class FakeServer {
     const method = init?.method ?? 'GET';
     const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     this.requests.push({ method, path, body });
-    const reply = this.route(method, path);
+    const reply =
+      this.files && method === 'GET' && path.startsWith('/api/files/')
+        ? await this.files(new URL(path, 'http://localhost'), init?.signal)
+        : this.route(method, path);
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,
       headers: { 'content-type': 'application/json' },

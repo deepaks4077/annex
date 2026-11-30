@@ -21,7 +21,7 @@ import {
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
-import type { ConversationSummary } from '@alexagent/protocol';
+import type { ConversationSummary, MacEntry, MacListing, MacSearch } from '@alexagent/protocol';
 import {
   FakeEventSource,
   FakeServer,
@@ -31,6 +31,7 @@ import {
   running,
   step,
   stepMessage,
+  type Reply,
 } from './chat-fake-server.ts';
 
 // ---------- a browser window and a stand-in server ----------
@@ -238,6 +239,304 @@ const sendBody = (i: number) =>
   sends()[i]?.body as { requestId: string; content: string; mode?: string };
 const aborts = () =>
   server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/abort'));
+
+// ---------- the Share window ----------
+
+const shareLabel = 'Share a folder or file';
+const openShareDialog = () => click(button(shareLabel));
+const shareDialog = () => win.document.querySelector('dialog[open]');
+const shareSearch = () => byPlaceholder('Search, or paste a path…');
+const fixtureHome = '/tmp/annex-shares-fixture';
+
+function macEntry(
+  name: string,
+  display: string,
+  kind: MacEntry['kind'] = 'folder',
+  patch: Partial<MacEntry> = {},
+): MacEntry {
+  return {
+    path: `${fixtureHome}${display.slice(1)}`,
+    display,
+    name,
+    kind,
+    canBrowse: kind === 'folder',
+    canShare: true,
+    ...patch,
+  };
+}
+
+const home = macEntry('Home', '~', 'folder', {
+  canShare: false,
+  refused: 'your whole home folder',
+});
+const documents = macEntry('Documents', '~/Documents', 'folder', { privacy: 'Documents' });
+const desktop = macEntry('Desktop', '~/Desktop', 'folder', { privacy: 'Desktop' });
+const downloads = macEntry('Downloads', '~/Downloads', 'folder', { privacy: 'Downloads' });
+const library = macEntry('Library', '~/Library', 'folder', {
+  canBrowse: false,
+  canShare: false,
+  refused: 'your Mac’s private settings',
+});
+const receipts = macEntry('Receipts', '~/Documents/Receipts', 'folder', {
+  sharedAt: '2026-11-26T10:00:00.000Z',
+});
+const taxes = macEntry('Taxes', '~/Documents/Taxes');
+const taxLetter = macEntry('tax-letter.pdf', '~/Documents/tax-letter.pdf', 'file', {
+  size: 240000,
+});
+
+const ok = (body: unknown): Reply => ({ status: 200, body });
+function searchResults(entries: MacEntry[], patch: Partial<MacSearch> = {}): Reply {
+  return ok({ entries, partial: false, denied: [], ...patch } satisfies MacSearch);
+}
+function listing(place: MacEntry | null, parent: string | null, entries: MacEntry[]): Reply {
+  return ok({
+    path: place?.path ?? null,
+    display: place?.display ?? 'On your Mac',
+    parent,
+    entries,
+  } satisfies MacListing);
+}
+
+function fakeMacFiles(url: URL): Reply {
+  if (url.pathname.endsWith('/recent')) return ok({ entries: [receipts] });
+  if (url.pathname.endsWith('/search')) {
+    const query = url.searchParams.get('q');
+    if (query === taxes.display) return searchResults([taxes]);
+    if (query === taxLetter.path) return searchResults([taxLetter]);
+    if (query === 'tax') return searchResults([taxes, taxLetter]);
+    return searchResults([]);
+  }
+  const path = url.searchParams.get('path');
+  if (path === home.path || path === '~') return listing(home, null, [desktop, documents, library]);
+  if (path === documents.path || path === documents.display)
+    return listing(documents, home.path, [receipts, taxes, taxLetter]);
+  if (path === taxes.path) return listing(taxes, documents.path, []);
+  return listing(null, null, [home, documents, desktop, downloads]);
+}
+
+describe('drafting shares in Studio', () => {
+  beforeEach(() => {
+    server.files = fakeMacFiles;
+  });
+
+  test('opens a folder with ›, selects a file, and keeps Send disabled until the chip is removed', async () => {
+    await openChat();
+    await type(box(), 'Summarize this');
+    const sendButton = button('Send');
+    expect(sendButton.previousElementSibling?.getAttribute('aria-label')).toBe(shareLabel);
+    await openShareDialog();
+    const start = shareDialog()?.textContent ?? '';
+    expect(start.indexOf('Shared before')).toBeLessThan(start.indexOf('On your Mac'));
+    expect(start).toContain('Downloads');
+    expect(button('Share folder').disabled).toBe(true);
+
+    await click(button('Open Documents'));
+    expect(button('Home')).toBeDefined();
+    expect(shareDialog()?.querySelector('[aria-current="location"]')?.textContent).toBe(
+      'Documents',
+    );
+    const contents = shareDialog()?.textContent ?? '';
+    expect(contents.indexOf('Taxes')).toBeLessThan(contents.indexOf('tax-letter.pdf'));
+    const row = button(/tax-letter.pdf/);
+    expect(row.textContent).toContain('240 KB');
+    await click(row);
+    expect(row.getAttribute('aria-pressed')).toBe('true');
+    await click(button('Share file'));
+    expect(shareDialog()).toBeNull();
+    expect(box().value).toBe('Summarize this');
+    expect(win.document.querySelector('[aria-label="Draft shares"]')?.textContent).toContain(
+      'tax-letter.pdf',
+    );
+    expect(page()).toContain('Sharing comes in the next step');
+    expect(button('Send').disabled).toBe(true);
+    for (const idea of STARTER_IDEAS) expect(button(idea).disabled).toBe(true);
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(0);
+    expect(box().value).toBe('Summarize this');
+
+    await click(button('Remove tax-letter.pdf'));
+    expect(win.document.querySelector('[aria-label="Draft shares"]')).toBeNull();
+    expect(button('Send').disabled).toBe(false);
+    await click(button('Send'));
+    expect(sends()).toHaveLength(1);
+    const { requestId, ...body } = sendBody(0);
+    expect(typeof requestId).toBe('string');
+    expect(body).toEqual({ content: 'Summarize this' });
+  });
+
+  test('browses Home without sharing it and gives the reason for a private entry', async () => {
+    await openChat();
+    await openShareDialog();
+    expect(button(/^Home/).disabled).toBe(true);
+    await click(button('Open Home'));
+    expect(shareDialog()?.textContent).toContain('Your whole home folder can’t be shared');
+    expect(button(/^Library/).disabled).toBe(true);
+    expect(button(/^Library/).textContent).toContain('your Mac’s private settings');
+    expect(buttons('Open Library')).toHaveLength(0);
+    expect(button('Share folder').disabled).toBe(true);
+    await click(button('Back'));
+    expect(shareDialog()?.textContent).toContain('Shared before');
+    await click(button(/^Receipts/));
+    await click(button('Share folder'));
+    const chips = win.document.querySelector('[aria-label="Draft shares"]');
+    expect(chips?.textContent).toContain('Receipts');
+    expect(chips?.querySelector('small')?.textContent).toBe('folder');
+  });
+
+  test('searches by name or pasted path, and lets Enter and Escape stay in the dialog', async () => {
+    await openChat({ live: running() });
+    await type(box(), 'Keep this draft');
+    await openShareDialog();
+    const search = shareSearch();
+    expect(win.document.activeElement.getAttribute('placeholder')).toBe(search.placeholder);
+    await type(search, 'tax');
+    const enter = await press(search, 'Enter');
+    expect(enter.defaultPrevented).toBe(true);
+    await wait(200);
+    expect(button(/^tax-letter.pdf/).textContent).toContain('~/Documents/tax-letter.pdf');
+    expect(button('Share folder').disabled).toBe(true);
+
+    await type(search, taxes.display);
+    await settle();
+    expect(button(/^Go to Taxes/).getAttribute('aria-pressed')).toBe('true');
+    expect(button('Share folder').disabled).toBe(false);
+    await click(button('Open Taxes'));
+    expect(shareDialog()?.querySelector('[aria-current="location"]')?.textContent).toBe('Taxes');
+    await type(shareSearch(), taxLetter.path);
+    await settle();
+    expect(button('Share file').disabled).toBe(false);
+
+    await press(shareSearch(), 'Escape');
+    expect(shareDialog()).toBeNull();
+    expect(win.document.activeElement.getAttribute('aria-label')).toBe(shareLabel);
+    expect(box().value).toBe('Keep this draft');
+    expect(sends()).toHaveLength(0);
+    expect(aborts()).toHaveLength(0);
+  });
+
+  test('explains a possible privacy prompt when the start list takes at least one second', async () => {
+    let finishListing: ((reply: Reply) => void) | undefined;
+    const pending = new Promise<Reply>((resolve) => {
+      finishListing = resolve;
+    });
+    server.files = (url) =>
+      url.pathname === '/api/files/list' && !url.searchParams.has('path')
+        ? pending
+        : fakeMacFiles(url);
+    await openChat();
+    await openShareDialog();
+    const status = () => shareDialog()?.querySelector('[role="status"]')?.textContent;
+    expect(status()).toBe('Looking on your Mac…');
+    await wait(1000);
+    expect(status()).toContain('Waiting for your Mac…');
+    expect(status()).toContain('Your Mac may be asking whether Annex can see your files.');
+    expect(status()).toContain('click Allow.');
+    expect(button('Cancel').disabled).toBe(false);
+    expect(button('Share folder').disabled).toBe(true);
+    await act(async () => finishListing?.(listing(null, null, [home, documents, desktop])));
+    await settle();
+    expect(status()).toBeUndefined();
+    expect(button('Open Documents')).toBeDefined();
+  });
+
+  test('shows a wait only after one second, explains Mac privacy denial, and retries the folder', async () => {
+    let finishListing: ((reply: Reply) => void) | undefined;
+    const pending = new Promise<Reply>((resolve) => {
+      finishListing = resolve;
+    });
+    let attempts = 0;
+    server.files = (url) => {
+      if (url.searchParams.get('path') === documents.path && ++attempts === 1) return pending;
+      return fakeMacFiles(url);
+    };
+    await openChat();
+    await openShareDialog();
+    await click(button('Open Documents'));
+    expect(shareDialog()?.textContent).not.toContain('Waiting for your Mac');
+    expect(button('Share folder').disabled).toBe(true);
+    await wait(1000);
+    expect(shareDialog()?.textContent).toContain('Waiting for your Mac…');
+    expect(shareDialog()?.textContent).toContain('whether Annex may see your Documents folder');
+    await act(async () =>
+      finishListing?.({
+        status: 403,
+        body: {
+          error: {
+            code: 'mac_access_denied',
+            message: 'Your Mac didn’t let Annex see Documents.',
+            macAccess: { path: documents.path, folder: 'Documents', privacy: 'Documents' },
+          },
+        },
+      }),
+    );
+    await settle();
+    expect(shareDialog()?.textContent).not.toContain('Waiting for your Mac');
+    expect(shareDialog()?.textContent).toContain('Your Mac didn’t let Annex see Documents.');
+    expect(shareDialog()?.textContent).toContain(
+      'System Settings → Privacy & Security → Files & Folders',
+    );
+    expect(shareDialog()?.textContent).toContain('Documents Folder');
+    await click(button('Try again'));
+    expect(attempts).toBe(2);
+    expect(button(/^tax-letter.pdf/)).toBeDefined();
+    await click(button('Cancel'));
+    expect(shareDialog()).toBeNull();
+    expect(sends()).toHaveLength(0);
+  });
+
+  test('aborts superseded searches and keeps available results alongside privacy denials', async () => {
+    let oldSignal: AbortSignal | null | undefined;
+    let lateReply: ((reply: Reply) => void) | undefined;
+    const oldSearch = new Promise<Reply>((resolve) => {
+      lateReply = resolve;
+    });
+    server.files = (url, signal) => {
+      if (url.searchParams.get('q') === 'old') {
+        oldSignal = signal;
+        return oldSearch;
+      }
+      if (url.searchParams.get('q') === 'new')
+        return searchResults([taxLetter], {
+          partial: true,
+          denied: [{ path: desktop.path, folder: 'Desktop', privacy: 'Desktop' }],
+        });
+      return fakeMacFiles(url);
+    };
+    await openChat();
+    await openShareDialog();
+    await type(shareSearch(), 'old');
+    await wait(200);
+    expect(oldSignal?.aborted).toBe(false);
+    await type(shareSearch(), 'new');
+    expect(oldSignal?.aborted).toBe(true);
+    await wait(200);
+    await act(async () => lateReply?.(searchResults([receipts])));
+    await settle();
+    expect(shareDialog()?.textContent).toContain('Your Mac didn’t let Annex see Desktop.');
+    expect(shareDialog()?.textContent).toContain('Showing the matches found so far.');
+    expect(shareDialog()?.textContent).not.toContain('Receipts');
+    await click(button(/^tax-letter.pdf/));
+    expect(button('Share file').disabled).toBe(false);
+  });
+
+  test('caps draft shares at ten and re-enables the folder button when one is removed', async () => {
+    await openChat();
+    for (let i = 0; i < 10; i++) {
+      await openShareDialog();
+      await click(button(/^Receipts/));
+      await click(button('Share folder'));
+    }
+    const chips = buttons('Remove Receipts');
+    expect(chips).toHaveLength(10);
+    expect(button(shareLabel).disabled).toBe(true);
+    const [first] = chips;
+    if (!first) throw new Error('No draft share to remove');
+    await click(first);
+    expect(buttons('Remove Receipts')).toHaveLength(9);
+    expect(button(shareLabel).disabled).toBe(false);
+  });
+});
 
 // ---------- the message box ----------
 
