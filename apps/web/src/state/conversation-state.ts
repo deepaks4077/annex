@@ -166,8 +166,11 @@ export type TimelineEntry =
 export function timeline(state: ConversationState): TimelineEntry[] {
   const out: TimelineEntry[] = state.items.map((m) => ({ kind: 'message', key: m.id, message: m }));
   if (state.live.running) {
+    // Saved steps can arrive before the live event clears their provisional copies.
+    const savedSteps = new Set(state.items.flatMap((m) => (m.step ? [m.step.toolCallId] : [])));
     for (const step of state.live.steps)
-      out.push({ kind: 'step', key: `s-${step.toolCallId}`, step });
+      if (!savedSteps.has(step.toolCallId))
+        out.push({ kind: 'step', key: `s-${step.toolCallId}`, step });
     // While a step runs there's nothing to say yet, so the "Thinking…" line is left out.
     if (state.live.text !== null || state.live.steps.length === 0)
       out.push({ kind: 'live', key: 'live', text: state.live.text });

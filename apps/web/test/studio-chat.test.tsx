@@ -8,7 +8,16 @@
  */
 /* eslint-disable @typescript-eslint/require-await -- async act() flushes React's work, even for a sync event */
 /* eslint-disable @typescript-eslint/unbound-method -- the native value setter is called with .call(box) */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from 'bun:test';
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
@@ -547,20 +556,34 @@ describe('steps on the page (SB-1, SB-2, SB-6)', () => {
   });
 
   test('a running step shows live and open; it stays one line when it finishes', async () => {
-    const c = await openChat({
-      items: [message('user', 'List my files')],
-      live: running({ steps: [step('t1', 'ls /work', { status: 'running', exitCode: null })] }),
-    });
-    expect(page()).toContain('Alex is working in its computer…');
-    const line = button(/^Alex used its computer 1 time/);
-    expect(line.getAttribute('aria-expanded')).toBe('true');
-    expect(nameOf(button(/ls \/work/))).toContain('Running…');
+    const errors = spyOn(console, 'error');
+    try {
+      const c = await openChat({
+        items: [message('user', 'List my files')],
+        live: running({ steps: [step('t1', 'ls /work', { status: 'running', exitCode: null })] }),
+      });
+      expect(page()).toContain('Alex is working in its computer…');
+      const line = button(/^Alex used its computer 1 time/);
+      expect(line.getAttribute('aria-expanded')).toBe('true');
+      const row = button(/ls \/work/);
+      expect(nameOf(row)).toContain('Running…');
 
-    await serverSays(c, { type: 'item', item: stepMessage(step('t1', 'ls /work')) });
-    await serverSays(c, { type: 'live', live: running({ text: 'You have' }), queued: [] });
-    expect(buttons(/^Alex used its computer/)).toHaveLength(1);
-    expect(nameOf(button(/ls \/work/))).not.toContain('Running…');
-    expectInOrder('List my files', 'Alex used its computer 1 time', 'You have');
+      await serverSays(c, { type: 'item', item: stepMessage(step('t1', 'ls /work')) });
+      // The saved item arrives before the next live event removes its running copy.
+      expect(errors.mock.calls.filter((args) => /same key/i.test(String(args[0])))).toEqual([]);
+      expect(button(/^Alex used its computer 1 time/)).toBe(line);
+      expect(button(/ls \/work/)).toBe(row);
+      expect(nameOf(row)).toContain('Done');
+      expect(nameOf(row)).not.toContain('Running…');
+      await serverSays(c, { type: 'live', live: running({ text: 'You have' }), queued: [] });
+      expect(buttons(/^Alex used its computer/)).toHaveLength(1);
+      expect(button(/ls \/work/)).toBe(row);
+      expect(nameOf(button(/ls \/work/))).not.toContain('Running…');
+      expectInOrder('List my files', 'Alex used its computer 1 time', 'You have');
+      expect(errors.mock.calls.filter((args) => /same key/i.test(String(args[0])))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   test('an approval card stays apart from the steps before it', async () => {
