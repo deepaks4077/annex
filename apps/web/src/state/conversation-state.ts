@@ -5,7 +5,6 @@
 import {
   IDLE_LIVE,
   type Approval,
-  type Checkpoint,
   PROTOCOL_VERSION,
   type ConversationEvent,
   type ConversationSummary,
@@ -39,7 +38,6 @@ export type ConversationState = {
   /** Approval requests waiting for you. */
   approvals: Approval[];
   /** The newest undo point seen on this connection (the undo list reloads when it changes). */
-  lastCheckpoint: Checkpoint | null;
   /** The conversation's sandbox, or null before its first step. */
   sandbox: SandboxView | null;
 };
@@ -53,7 +51,6 @@ export const initialState: ConversationState = {
   queued: [],
   pending: [],
   approvals: [],
-  lastCheckpoint: null,
   sandbox: null,
 };
 
@@ -143,8 +140,6 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
         approvals: event.approval.status === 'pending' ? [...others, event.approval] : others,
       };
     }
-    case 'checkpoint':
-      return { ...state, lastCheckpoint: event.checkpoint };
     case 'sandbox':
       return { ...state, sandbox: event.sandbox };
     case 'deleted':

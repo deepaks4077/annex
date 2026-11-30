@@ -40,8 +40,6 @@ export type Config = {
    * sandbox mount ever needs an exception to "never mount the data folder".
    */
   stagingDir: string;
-  /** Tests only (`ALEXAGENT_TEST_MERGE_DELAY_MS`): a pause before merging each file. Default 0. */
-  mergeDelayMs: number;
   /**
    * Where the OpenRouter and TinyFish keys come from (`ALEXAGENT_SECRETS`): `keychain` (the default:
    * the env vars, then the macOS Keychain, including the earlier hand-made items), `app` (the Preview:
@@ -164,7 +162,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       env.ALEXAGENT_STAGING_DIR ??
         join(homedir(), 'Library', 'Application Support', 'AlexAgent Staging'),
     ),
-    mergeDelayMs: Number(env.ALEXAGENT_TEST_MERGE_DELAY_MS ?? 0),
     secrets: secretSource(env.ALEXAGENT_SECRETS),
     keychain: {
       openRouter: {

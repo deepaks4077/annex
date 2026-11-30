@@ -7,8 +7,9 @@ import { z } from 'zod';
 /**
  * 5: build step 4 (budget, settings). 6: the `sandbox` event, `snapshot.sandbox`, and the sandbox pause
  * route (build step 5). 8: release (`"<provider>/<model>"` model ids, stored settings, keys, setup).
+ * 9: removed conversation Finish, Apply and undo points.
  */
-export const PROTOCOL_VERSION = 8;
+export const PROTOCOL_VERSION = 9;
 
 // ---------- models ----------
 
@@ -89,8 +90,6 @@ export const ConversationSummary = z.object({
   preview: z.string().nullable(),
   /** The granted folder, if any. */
   folder: Folder.nullable().optional(),
-  /** Set when you pressed Finish; cleared by your next message. */
-  finishedAt: z.string().nullable().optional(),
   /** What this conversation has cost so far, in US dollars (CS4). */
   spentUsd: z.number().optional(),
   /** A waiting approval, including while a different conversation is open. */
@@ -256,7 +255,7 @@ export const DecideApprovalRequest = z.object({
 });
 export type DecideApprovalRequest = z.infer<typeof DecideApprovalRequest>;
 
-// ---------- folders, review and undo points ----------
+// ---------- folder grant ----------
 
 export const GrantFolderRequest = z.object({
   /** A folder on your Mac, e.g. /Users/you/Receipts. */
@@ -269,35 +268,6 @@ export type GrantFolderResponse = {
   /** The sandbox is already running: it sees the folder after its next fresh start. */
   pendingRestart: boolean;
 };
-
-export type FinishResponse = { hasChanges: boolean };
-
-/** What the agent changed in the copy, compared with your real folder (paths are relative to it). */
-export type ChangeSet = {
-  added: string[];
-  changed: string[];
-  deleted: string[];
-  /** Never merged: links, special files, and files you also changed. */
-  rejected: { path: string; reason: string }[];
-  /** Send this back to Apply, so exactly what you reviewed is applied. */
-  version: string;
-};
-
-export const ApplyChangesRequest = z.object({ version: z.string().min(1) });
-export type ApplyChangesRequest = z.infer<typeof ApplyChangesRequest>;
-
-export type ApplyResult = { applied: string[]; checkpointId: string | null };
-
-export const Checkpoint = z.object({
-  id: z.string(),
-  conversationId: z.string(),
-  /** Why it was taken, e.g. "Before applying changes". */
-  label: z.string(),
-  createdAt: z.string(),
-  filesChanged: z.number(),
-  toolCallId: z.string().optional(),
-});
-export type Checkpoint = z.infer<typeof Checkpoint>;
 
 // ---------- sandbox ----------
 
@@ -352,8 +322,6 @@ export const ConversationEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('sandbox'), sandbox: SandboxView }),
   /** An approval was created or changed. */
   z.object({ type: z.literal('approval'), approval: Approval }),
-  /** An undo point was taken. */
-  z.object({ type: z.literal('checkpoint'), checkpoint: Checkpoint }),
   z.object({ type: z.literal('live'), live: LiveState, queued: z.array(QueuedMessage) }),
   z.object({ type: z.literal('conversation'), conversation: ConversationSummary }),
   z.object({ type: z.literal('deleted') }),

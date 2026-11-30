@@ -1,5 +1,6 @@
 /** Wires the server together. Used by main.ts and by tests. */
 import { mkdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PermissionGate } from './approvals/gate.ts';
 import { ApprovalService, migrateApprovals } from './approvals/service.ts';
@@ -7,7 +8,6 @@ import { ActivitySignals } from './conversations/activity.ts';
 import type { Config } from './config.ts';
 import { ConversationService, migrate } from './conversations/service.ts';
 import { migrateWorkspace, WorkspaceService } from './conversations/workspace.ts';
-import { CheckpointService, migrateCheckpoints } from './tools/checkpoints/service.ts';
 import type { AppSettings } from '@alexagent/protocol';
 import { Budget, migrateBudget } from './conversations/budget.ts';
 import {
@@ -66,8 +66,6 @@ export type AlexAgentOverrides = {
   gate?: PermissionGate;
   /** Tests: conversation modes/presets, until the app exposes direct folders and network settings. */
   sandboxPolicyOf?(conversationId: string): Pick<InstructionsInput, 'folders' | 'network'>;
-  /** Tests only: a pause before merging each file, to stop the app partway through a merge. */
-  mergeDelayMs?: number;
   /**
    * Keys handed in (tests): kept in an in-memory Keychain, as if saved. Default: no keys, so the
    * scripted model. Environment variables are ignored unless `realKeychain` is set.
@@ -106,7 +104,6 @@ export async function createAlexAgent(
   migrateToolProcesses(db);
   migrateApprovals(db);
   migrateWorkspace(db);
-  migrateCheckpoints(db);
   migrateBudget(db);
   migrateSettings(db);
   const userSettings = new SettingsStore(db, config);
@@ -312,7 +309,6 @@ export async function createAlexAgent(
     },
     log,
   });
-  const checkpoints = new CheckpointService({ db, dataDir: config.dataDir });
   const pool: HarnessPool = new HarnessPool({
     dataDir: config.dataDir,
     models,
@@ -323,7 +319,6 @@ export async function createAlexAgent(
       signals.update(id, {
         working: s.running || s.queued > 0,
         awaitingUser: approvals.hasPending(id),
-        finished: service.isFinished(id),
       });
     },
     idleCloseMs: config.idleCloseMs,
@@ -363,11 +358,9 @@ export async function createAlexAgent(
     stagingDir: config.stagingDir,
     runtimeDir: config.runtimeDir,
     forbidden: LOCKED_FORBIDDEN_MOUNTS,
-    checkpoints,
     sandboxes,
     agentOf: (id) => service.agentOf(id),
     isWorking: (id) => service.isWorking(id),
-    setFinished: (id, finished) => service.setFinished(id, finished),
     onChange: (id) => {
       service.touch(id);
       // HA12: a folder granted (or removed) changes what the agent is told.
@@ -377,9 +370,7 @@ export async function createAlexAgent(
           log('could not update the instructions', { conversationId: id, error: String(error) }),
         );
     },
-    onFinished: (id) => signals.send(id, 'finished'),
     log,
-    mergeDelayMs: overrides.mergeDelayMs ?? config.mergeDelayMs,
   });
   const sandboxFeed = new SandboxFeed({
     sandboxes,
@@ -404,7 +395,6 @@ export async function createAlexAgent(
     pool,
     approvals,
     workspace,
-    checkpoints,
     sandbox: sandboxFeed,
     port: config.port,
     devOrigin: config.devOrigin,
@@ -436,7 +426,6 @@ export async function createAlexAgent(
     sandboxes,
     approvals,
     workspace,
-    checkpoints,
     sandboxFeed,
     hostWarnings,
     budget,
@@ -448,14 +437,14 @@ export async function createAlexAgent(
     db,
     /** Startup order: before any conversation resumes. */
     async boot() {
+      // The retired undo points have their own storage, separate from the staging copies.
+      await rm(join(config.dataDir, 'checkpoints'), { recursive: true, force: true });
       const swept = runner.sweepOrphansOnBoot();
       const report = await sandboxes.reconcileOnBoot();
       if (report.broken.length || report.removedOrphans.length)
         log('sandboxes reconciled', { ...report });
       // Pi reports each cut-off step `interrupted` when its conversation reopens; it never re-runs it.
       service.markForRecovery(swept.interrupted.map((s) => s.conversationId));
-      // A merge a crash cut off is finished before anything else touches the folder.
-      await workspace.resumeOnBoot();
       await service.recoverOnBoot(log);
       // A decision whose follow-up message a crash cut off gets it now.
       await approvals.resendFollowUps();

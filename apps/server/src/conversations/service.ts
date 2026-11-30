@@ -36,7 +36,6 @@ type Row = {
   preview: string | null;
   needs_recovery: number;
   deleted_at: string | null;
-  finished_at: string | null;
   /** Added by migrateBudget. */
   spent_usd?: number;
 };
@@ -61,10 +60,9 @@ export function migrate(db: SqlDatabase): void {
       created_at TEXT NOT NULL
     );
   `);
-  // set by Finish, cleared by the next message (CS12).
   const columns = db.query<{ name: string }, []>('PRAGMA table_info(conversations)').all();
-  if (!columns.some((c) => c.name === 'finished_at'))
-    db.run('ALTER TABLE conversations ADD COLUMN finished_at TEXT');
+  if (columns.some((c) => c.name === 'finished_at'))
+    db.run('ALTER TABLE conversations DROP COLUMN finished_at');
   // Conversations made before agents existed (MVP stage 1) get theirs now (invariant 14).
   const missing = db
     .query<{ id: string; created_at: string }, []>(
@@ -169,7 +167,7 @@ export class ConversationService {
     sandboxes: SandboxManager;
     steps: StepStopper;
     /**
-     * Removes what other services keep for a conversation (approvals, the folder copy, undo points).
+     * Removes what other services keep for a conversation (approvals and the folder copy).
      * Must be safe to repeat.
      */
     onForget?: (id: string) => void | Promise<void>;
@@ -228,7 +226,6 @@ export class ConversationService {
       lastActiveAt: row.last_active_at,
       preview: row.preview ? approvalTextForYou(row.preview) : null,
       folder: this.folderOf(row.id),
-      finishedAt: row.finished_at,
       spentUsd: row.spent_usd ?? 0,
       needsApproval: this.needsApproval(row.id),
     };
@@ -351,7 +348,7 @@ export class ConversationService {
     // Set before submitting, so a crash in between still recovers it.
     this.db
       .query(
-        `UPDATE conversations SET needs_recovery = 1, last_active_at = ?, finished_at = NULL,
+        `UPDATE conversations SET needs_recovery = 1, last_active_at = ?,
            title = CASE WHEN title_set_by_user = 0 AND title = ? THEN ? ELSE title END,
            preview = ?
          WHERE id = ?`,
@@ -407,17 +404,6 @@ export class ConversationService {
       this.db.query('DELETE FROM agents WHERE conversation_id = ?').run(id);
       this.db.query('DELETE FROM conversations WHERE id = ?').run(id);
     })();
-  }
-
-  /** Finish sets this; the next message clears it (CS12). */
-  setFinished(id: string, finished: boolean): void {
-    this.db
-      .query('UPDATE conversations SET finished_at = ? WHERE id = ?')
-      .run(finished ? this.now().toISOString() : null, id);
-  }
-
-  isFinished(id: string): boolean {
-    return Boolean(this.row(id)?.finished_at);
   }
 
   /** An answer is running or waiting to run. */

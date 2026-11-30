@@ -1,7 +1,7 @@
 /**
  * Remove all Annex data (FS-Q6). Two halves:
  * - `removeLiveData`, while the app runs: every conversation through the normal delete (its sandbox,
- *   folder copy, undo points and record), then Annex's own Keychain items.
+ *   folder copy and record), then Annex's own Keychain items.
  * - `wipeFolders`, after a clean shutdown: the data folder's contents, the sandbox folder (the
  *   prepared system) and the folder-copies folder. Never a person's real folders.
  */

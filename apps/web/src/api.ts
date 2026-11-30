@@ -1,13 +1,9 @@
 import type {
   ApiError,
   AppSettings,
-  ApplyResult,
   Approval,
-  ChangeSet,
-  Checkpoint,
   ConversationSummary,
   CreateConversationRequest,
-  FinishResponse,
   GrantFolderResponse,
   ModelId,
   SendMessageResponse,
@@ -70,8 +66,6 @@ export const api = {
     call<ConversationSummary>('PATCH', `/api/conversations/${id}`, { model }),
   remove: (id: string) => call<undefined>('DELETE', `/api/conversations/${id}`),
   abort: (id: string) => call<undefined>('POST', `/api/conversations/${id}/abort`),
-  /** 202: a pause asked during a command happens when the command ends. */
-  pauseSandbox: (id: string) => call<undefined>('POST', `/api/conversations/${id}/sandbox/pause`),
   /** Reset computer. 409 while a step runs. */
   resetSandbox: (id: string) => call<undefined>('POST', `/api/conversations/${id}/sandbox/reset`),
   decide: (approvalId: string, decision: 'approve' | 'decline', note?: string) =>
@@ -85,14 +79,7 @@ export const api = {
       content,
       ...(mode ? { mode } : {}),
     }),
-  /** The one folder this conversation works on (a copy; your folder changes only on Apply). */
+  /** The one folder this conversation works on (a copy). */
   grantFolder: (id: string, path: string) =>
     call<GrantFolderResponse>('POST', `/api/conversations/${id}/folder`, { path }),
-  finish: (id: string) => call<FinishResponse>('POST', `/api/conversations/${id}/finish`),
-  changes: (id: string) => call<ChangeSet>('GET', `/api/conversations/${id}/changes`),
-  apply: (id: string, version: string) =>
-    call<ApplyResult>('POST', `/api/conversations/${id}/changes/apply`, { version }),
-  checkpoints: (id: string) => call<Checkpoint[]>('GET', `/api/conversations/${id}/checkpoints`),
-  restore: (id: string, checkpointId: string) =>
-    call<unknown>('POST', `/api/conversations/${id}/checkpoints/${checkpointId}/restore`),
 };

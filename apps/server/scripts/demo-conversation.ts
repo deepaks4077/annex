@@ -51,7 +51,7 @@ const FINAL_ANSWER = `Here's October at a glance:
 | 27 Oct | Pharmacy | 9.90 |
 | | **Total** | **124.85** |
 
-I saved it as **summary.csv** in my copy of Receipts. Nothing in your own folder has changed yet: check the new file, and apply it when you're happy.`;
+I saved it as **summary.csv** in my copy of Receipts. Your original files are unchanged.`;
 
 /** The models list the pretend OpenRouter returns: the default model, passing every check. */
 const MODELS = {

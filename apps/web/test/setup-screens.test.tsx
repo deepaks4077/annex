@@ -54,7 +54,7 @@ describe('the screens, in order', () => {
     const html = (await at(2)).html();
     expect(html).toContain('What Alex can and can&#x27;t do');
     expect(html).toContain('Step 2 of 7');
-    expect(html).toContain('Change your folders until you press <b>Apply</b>');
+    expect(html).toContain('Change the original files in folders you share');
     expect(html).toContain('Alex can make mistakes');
     expect(buttons(html)).toEqual(['Back', 'I understand']);
   });

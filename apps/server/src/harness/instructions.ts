@@ -16,7 +16,7 @@ export type InstructionsFolder = {
   /** Where the agent sees it, e.g. `/work/Receipts`. */
   guestPath: string;
   mode: 'rw' | 'ro';
-  /** A staging copy (changes need review and Apply), or the person's real folder (direct mode). */
+  /** A staging copy, or the person's real folder (direct mode). */
   copy: boolean;
 };
 
@@ -131,7 +131,7 @@ export function renderInstructions(input: InstructionsInput): string {
     if (isSandboxFree(input))
       add(
         "  Any command runs straight away, without asking: your computer is offline, and it can't",
-        "  change the person's real folders directly (changes to copies wait for their review).",
+        "  change the person's real folders directly.",
       );
     else {
       const reasons: string[] = [];
@@ -176,11 +176,7 @@ export function renderInstructions(input: InstructionsInput): string {
     );
   const copies = folders.filter((f) => f.copy).map((f) => f.name);
   if (copies.length)
-    add(
-      `You're working on a copy of ${joinNames(copies)}: your changes stay in the copy`,
-      'until the person reviews and applies them when the task is finished. Tell them when there are',
-      'changes to review.',
-    );
+    add(`You're working on a copy of ${joinNames(copies)}: your changes stay in the copy.`);
   const direct = folders.filter((f) => !f.copy).map((f) => f.name);
   if (direct.length)
     add(

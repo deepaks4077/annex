@@ -44,23 +44,19 @@ export default tseslint.config(
     rules: { 'no-restricted-imports': 'off' },
   },
   {
-    // code rule: only the sandbox and checkpoint code start processes.
+    // code rule: sandbox code starts processes.
     files: ['apps/server/src/**/*.ts'],
-    ignores: [
-      'apps/server/src/tools/sandbox/**',
-      'apps/server/src/tools/checkpoints/**',
-      'apps/server/src/cli/open.ts',
-    ],
+    ignores: ['apps/server/src/tools/sandbox/**', 'apps/server/src/cli/open.ts'],
     rules: {
       'no-restricted-syntax': [
         'error',
         {
           selector: 'ImportDeclaration[source.value=/^(node:)?child_process$/]',
-          message: 'Only tools/sandbox and tools/checkpoints may start processes.',
+          message: 'Only tools/sandbox may start processes.',
         },
         {
           selector: "MemberExpression[object.name='Bun'][property.name=/^(spawn|spawnSync|\\$)$/]",
-          message: 'Only tools/sandbox and tools/checkpoints may start processes.',
+          message: 'Only tools/sandbox may start processes.',
         },
       ],
     },

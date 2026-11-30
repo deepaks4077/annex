@@ -224,19 +224,6 @@ describe('conversation state', () => {
   });
 });
 
-test('a checkpoint event records the newest undo point, so the undo list reloads', () => {
-  const checkpoint = {
-    id: 'cp1',
-    conversationId: 'c1',
-    label: 'Before applying changes',
-    createdAt: '2026-11-11T10:00:00Z',
-    filesChanged: 2,
-  };
-  const s = reduce(initialState, { type: 'event', event: { type: 'checkpoint', checkpoint } });
-  expect(s.lastCheckpoint).toEqual(checkpoint);
-  expect(s.items).toEqual([]);
-});
-
 test('a sandbox event updates the status chip; the snapshot sets it on reconnect', () => {
   const s = snapshot();
   expect(s.sandbox).toBeNull();

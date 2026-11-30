@@ -317,7 +317,7 @@ test('privacy explains local data, private hosts, conditional search and no tele
     'cannot open web pages or download files.',
     'collects no usage data or crash reports.',
     'Show your keys in full again or write them to logs.',
-    'review the changes and press Apply.',
+    'Change the original files in folders you share.',
     '← Back to Annex',
   ])
     expect(html).toContain(text);

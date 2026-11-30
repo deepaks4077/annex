@@ -313,18 +313,13 @@ function CanAndCant({ view, ctl }: StepProps) {
               Run programs in <b>its own computer</b>
             </li>
             <li>Search the web, if you turn it on</li>
-            <li>
-              Make files you <b>review</b> before they reach your folder
-            </li>
           </ul>
         </div>
         <div className="su-card">
           <h2>Alex can't</h2>
           <ul>
             <li>See the rest of your Mac's files</li>
-            <li>
-              Change your folders until you press <b>Apply</b>
-            </li>
+            <li>Change the original files in folders you share</li>
             <li>Reach other devices on your home network</li>
             <li>Spend more than the limits you set</li>
           </ul>

@@ -1,7 +1,7 @@
 /**
  * Studio's sandbox status (sandboxing Done 6): a small chip saying what the
- * conversation's sandbox is doing, and a Pause button while it runs. Plain words; no internals.
- * Reset computer (G5): next to Pause, with a one-line confirmation saying
+ * conversation's sandbox is doing.
+ * Reset computer (G5) has a one-line confirmation saying
  * what is lost; offered by itself when the computer isn't responding. Never resets without a click.
  */
 import { useEffect, useRef, useState } from 'react';
@@ -39,7 +39,6 @@ export function SandboxChip({
   /** A step is running: Reset waits until it ends (stop it first). */
   stepRunning?: boolean;
 }) {
-  const [asked, setAsked] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -57,16 +56,6 @@ export function SandboxChip({
   ]
     .filter(Boolean)
     .join(' ');
-  const pause = async () => {
-    setAsked(true);
-    setError(null);
-    try {
-      await api.pauseSandbox(id);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setAsked(false);
-    }
-  };
   const reset = async () => {
     setResetting(true);
     setError(null);
@@ -89,17 +78,6 @@ export function SandboxChip({
         {sandbox.unresponsive ? 'Computer not responding' : resetting ? 'Resetting…' : label}
         {sandbox.pendingRestart && <span className="st-chip-extra"> · will restart fresh</span>}
       </span>
-      {sandbox.state === 'running' && (
-        <button
-          type="button"
-          className="st-ghost"
-          disabled={asked}
-          title="Pause the sandbox now. If a command is running, it pauses when the command ends."
-          onClick={() => void pause()}
-        >
-          {asked ? 'Pausing…' : 'Pause'}
-        </button>
-      )}
       {canReset && !confirming && (
         <button
           type="button"

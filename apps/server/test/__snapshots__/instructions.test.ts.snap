@@ -40,7 +40,7 @@ websites. If a task needs that, say so; only the person can turn on sites for it
 - bash: run a command in your computer. To find files or text, use \`rg\` (for example
   \`rg -l "invoice" /work\`) or \`ls\`.
   Any command runs straight away, without asking: your computer is offline, and it can't
-  change the person's real folders directly (changes to copies wait for their review).
+  change the person's real folders directly.
 You can't search the web in this conversation. If a task needs current
 information from the web, say so.
 
@@ -110,15 +110,13 @@ websites. If a task needs that, say so; only the person can turn on sites for it
 - bash: run a command in your computer. To find files or text, use \`rg\` (for example
   \`rg -l "invoice" /work\`) or \`ls\`.
   Any command runs straight away, without asking: your computer is offline, and it can't
-  change the person's real folders directly (changes to copies wait for their review).
+  change the person's real folders directly.
 You can't search the web in this conversation. If a task needs current
 information from the web, say so.
 
 ## The person's folders
 Receipts is at /work/Receipts (you can read and change it).
-You're working on a copy of Receipts: your changes stay in the copy
-until the person reviews and applies them when the task is finished. Tell them when there are
-changes to review.
+You're working on a copy of Receipts: your changes stay in the copy.
 Only work inside these folders and your own temporary folders.
 
 ## Approvals
@@ -190,9 +188,7 @@ information from the web, say so.
 ## The person's folders
 Notes is at /work/Notes (you can read and change it).
 Taxes is at /work/Taxes (read only).
-You're working on a copy of Taxes: your changes stay in the copy
-until the person reviews and applies them when the task is finished. Tell them when there are
-changes to review.
+You're working on a copy of Taxes: your changes stay in the copy.
 Notes is the person's real folder: changes take effect
 immediately. Be especially careful there.
 Only work inside these folders and your own temporary folders.
@@ -329,7 +325,7 @@ websites. If a task needs that, say so; only the person can turn on sites for it
 - bash: run a command in your computer. To find files or text, use \`rg\` (for example
   \`rg -l "invoice" /work\`) or \`ls\`.
   Any command runs straight away, without asking: your computer is offline, and it can't
-  change the person's real folders directly (changes to copies wait for their review).
+  change the person's real folders directly.
 - web_search: search the web. It works even when your computer is offline. You get titles,
   links and short extracts, but you can't open the pages themselves. When you describe what
   you can do online, say it as one thing, for example: "I can search the web and read the

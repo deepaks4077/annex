@@ -59,7 +59,7 @@ export function PrivacyScreen({ onDone }: { onDone: () => void }) {
           <li>Check for updates or contact GitHub by itself.</li>
           <li>Show your keys in full again or write them to logs.</li>
           <li>Let Alex’s computer see your Mac or other devices on your network.</li>
-          <li>Change your folders before you review the changes and press Apply.</li>
+          <li>Change the original files in folders you share.</li>
         </ul>
         <h2>Provided as is</h2>
         <p>

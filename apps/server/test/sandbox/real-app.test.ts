@@ -2,10 +2,8 @@
  * Build step 5 against the REAL SandboxManager ("Done when" 1 and 2).
  * Opt-in: ALEXAGENT_REAL_VM=1 with the shared smolvm and sandbox image. Skips otherwise.
  *
- * 1. The stage 2 scenario (steps 1-3, 5, 6, 8): grant → ls → approved summary.csv write →
- *    Finish → review → Apply → Restore → Delete, with real VMs.
- * 2. kill -9 of the app while a tool runs, and during the merge: after a restart nothing runs
- *    twice, and every VM smolvm knows has a record.
+ * Grant and use a working copy in a real VM, then check that a crash during a tool
+ * run leaves no unknown VMs and does not replay the tool.
  *
  * Temp folders only: the "real" folder, data and staging folders are under $TMPDIR, and the
  * runtime folder is a short /tmp/aart-t-… one. Everything is removed afterwards.
@@ -15,10 +13,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
-  ApplyResult,
   Approval,
-  ChangeSet,
-  Checkpoint,
   ConversationEvent,
   ConversationSummary,
   GrantFolderResponse,
@@ -121,10 +116,11 @@ if (!realVmEnabled()) {
       }
     };
 
-    test('scenario steps 1-3, 5, 6, 8 on real VMs: grant → ls → approved write → Finish → review → Apply → Restore → Delete', async () => {
+    test('read and edit a staging copy in a real VM and delete the conversation', async () => {
       const dirs = await shared;
       const agent = await startAgent(await dirs.newDataDir(), {
         sandbox: 'real',
+        policy: 'balanced',
         runtimeDir: dirs.runtimeDir,
       });
       const manager = agent.sandboxes as RealSandboxManager;
@@ -173,47 +169,14 @@ if (!realVmEnabled()) {
         );
         expect(existsSync(join(real, 'summary.csv'))).toBe(false);
 
-        // 5. Finish: the VM is stopped (the sandbox event says so); review shows the new file.
-        const agentId = agent.service.agentOf(conv.id);
-        await agent.request('POST', `/api/conversations/${conv.id}/finish`);
-        expect(manager.status(agentId ?? ('' as never))?.state).toBe('stopped');
-        await events.until((e) => e.type === 'sandbox' && e.sandbox.state === 'stopped');
-        const vm = (await manager.runtime.list()).find(
-          (v) => v.name === manager.runtimeNameOf(agentId ?? ('' as never)),
-        );
-        expect(vm?.state).toBe('stopped');
-        const changes = await json<ChangeSet>(
-          agent.request('GET', `/api/conversations/${conv.id}/changes`),
-        );
-        expect(changes).toMatchObject({ added: ['summary.csv'], changed: [], deleted: [] });
-
-        // Apply, then 6. Restore.
-        const applied = await json<ApplyResult>(
-          agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-            version: changes.version,
-          }),
-        );
-        expect(applied.applied).toEqual(['summary.csv']);
-        expect(readFileSync(join(real, 'summary.csv'), 'utf8')).toBe(
-          'receipt\napril.txt\nmarch.txt\n',
-        );
-        const restore = await agent.request(
-          'POST',
-          `/api/conversations/${conv.id}/checkpoints/${applied.checkpointId ?? ''}/restore`,
-        );
-        expect(restore.status).toBe(200);
-        expect(existsSync(join(real, 'summary.csv'))).toBe(false);
-        const points = await json<Checkpoint[]>(
-          agent.request('GET', `/api/conversations/${conv.id}/checkpoints`),
-        );
-        expect(points).toHaveLength(2);
-
-        // 8. Delete: the sandbox and its VM go; your folder stays.
+        // Deleting the conversation clears its staging copy and sandbox.
         events.close();
         expect((await agent.request('DELETE', `/api/conversations/${conv.id}`)).status).toBe(204);
         expect(manager.list()).toEqual([]);
         expect(await manager.runtime.list()).toEqual([]);
-        expect(existsSync(join(real, 'march.txt'))).toBe(true);
+        expect(existsSync(staging)).toBe(false);
+        expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 3.50\n');
+        expect(existsSync(join(real, 'summary.csv'))).toBe(false);
       } finally {
         await agent.close({ drainMs: 0 });
         await removeAllVms(manager.runtime);
@@ -226,18 +189,18 @@ if (!realVmEnabled()) {
     const base = `http://127.0.0.1:${port}`;
     const headers = { origin: base, 'content-type': 'application/json' };
     const main = join(import.meta.dir, '..', '..', 'src', 'main.ts');
-    const startServer = (dataDir: string, runtimeDir: string, mergeDelayMs = 0) =>
+    const startServer = (dataDir: string, runtimeDir: string) =>
       Bun.spawn(['bun', main], {
         env: {
           ...process.env,
           ...SUBPROCESS_ENV,
           ALEXAGENT_SANDBOX: 'real',
+          ALEXAGENT_POLICY: 'balanced',
           ALEXAGENT_DATA_DIR: dataDir,
           ALEXAGENT_RUNTIME_DIR: runtimeDir,
           ALEXAGENT_STAGING_DIR: stagingDirFor(dataDir),
           ALEXAGENT_PORT: String(port),
           ALEXAGENT_SPEED: '2000',
-          ALEXAGENT_TEST_MERGE_DELAY_MS: String(mergeDelayMs),
         },
         stdout: 'ignore',
         stderr: 'inherit',
@@ -322,83 +285,6 @@ if (!realVmEnabled()) {
         after.close();
         // The VM is known and its cut-off `sleep 600` was killed at startup.
         await expectNothingUnknown(dataDir, dirs.runtimeDir, '[s]leep 600');
-      } finally {
-        await finish(server, dataDir, dirs.runtimeDir);
-      }
-    }, 300_000);
-
-    test('kill -9 during the merge, after a real VM ran: the merge finishes once, and no VM is unknown', async () => {
-      const dirs = await shared;
-      const dataDir = await dirs.newDataDir();
-      const real = join(tempDir('alexagent-real-'), 'Receipts');
-      mkdirSync(real);
-      writeFileSync(join(real, 'old.txt'), 'kept\n');
-      const NAMES = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt'];
-      let server = startServer(dataDir, dirs.runtimeDir, 400);
-      try {
-        await waitReady();
-        const conv = await call<ConversationSummary>('POST', '/api/conversations', {});
-        await call('POST', `/api/conversations/${conv.id}/folder`, { path: real });
-        // A look-only step, so a real VM starts with the copy attached.
-        const ev = events(conv.id);
-        await ev.until((e) => e.type === 'snapshot');
-        await call('POST', `/api/conversations/${conv.id}/messages`, {
-          requestId: crypto.randomUUID(),
-          content: 'run ls',
-        });
-        const ls = stepItem(await ev.until((e) => stepItem(e)?.command === 'ls', 120_000));
-        expect(ls).toMatchObject({ status: 'ok', output: 'old.txt\n' });
-        await ev.until(
-          answered(() => true),
-          60_000,
-        ); // the answer ends before Finish
-        ev.close();
-        const staging = join(stagingDirFor(dataDir), conv.id, '1');
-        for (const n of NAMES) writeFileSync(join(staging, n), `new ${n}\n`);
-        // The answer is saved a moment before the run ends; Finish waits for that (409 until then).
-        for (let i = 0; ; i++) {
-          const r = await fetch(`${base}/api/conversations/${conv.id}/finish`, {
-            method: 'POST',
-            headers,
-          });
-          if (r.ok) break;
-          if (r.status !== 409 || i > 50) throw new Error(`finish: ${String(r.status)}`);
-          await Bun.sleep(100);
-        }
-        const changes = await call<ChangeSet>('GET', `/api/conversations/${conv.id}/changes`);
-        expect(changes.added).toEqual(NAMES);
-
-        void fetch(`${base}/api/conversations/${conv.id}/changes/apply`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ version: changes.version }),
-        }).catch(() => undefined);
-        for (let i = 0; i < 300 && !existsSync(join(real, 'a.txt')); i++) await Bun.sleep(10);
-        server.kill('SIGKILL');
-        await server.exited;
-        const merged = NAMES.filter((n) => existsSync(join(real, n)));
-        measure(
-          'files merged before kill -9',
-          `${String(merged.length)} of ${String(NAMES.length)}`,
-        );
-        expect(merged.length).toBeGreaterThan(0);
-        expect(merged.length).toBeLessThan(NAMES.length);
-
-        server = startServer(dataDir, dirs.runtimeDir, 0);
-        await waitReady();
-        for (const n of NAMES) expect(readFileSync(join(real, n), 'utf8')).toBe(`new ${n}\n`);
-        expect(readFileSync(join(real, 'old.txt'), 'utf8')).toBe('kept\n');
-        const points = await call<Checkpoint[]>('GET', `/api/conversations/${conv.id}/checkpoints`);
-        expect(points).toHaveLength(1);
-        const again = await call<ApplyResult>(
-          'POST',
-          `/api/conversations/${conv.id}/changes/apply`,
-          {
-            version: changes.version,
-          },
-        );
-        expect(again).toEqual({ applied: NAMES, checkpointId: points[0]?.id ?? null });
-        await expectNothingUnknown(dataDir, dirs.runtimeDir, '[l]s$');
       } finally {
         await finish(server, dataDir, dirs.runtimeDir);
       }

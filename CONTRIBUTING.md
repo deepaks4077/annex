@@ -104,6 +104,6 @@ It keeps everything in `/tmp/annex-demo` (removed when you press Ctrl-C), uses a
 memory and a pretend OpenRouter inside the script (no network, no cost, no Keychain), and needs
 `bun run setup` done first. Its made-up home contains `Documents/Receipts`, displayed as
 `~/Documents/Receipts`; your own home and folders are never used for conversation data.
-Open the link it prints in a separate browser profile, choose the
-conversation and **Review changes**, and take the screenshot at 1440x900 at 2x in the light theme.
+Open the link it prints in a separate browser profile, choose the conversation, and take the
+screenshot at 1440x900 at 2x in the light theme.
 It isn't a package script, and `bun run start` and `bun run preview` never use it.

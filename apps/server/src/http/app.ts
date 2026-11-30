@@ -2,7 +2,6 @@
  * HTTP + SSE layer. Local-only guard: Host and Origin checks (R15).
  */
 import {
-  ApplyChangesRequest,
   ApprovalStatus,
   GrantFolderRequest,
   CreateConversationRequest,
@@ -35,7 +34,6 @@ import {
 import { Conflict, NotFound, type ConversationService } from '../conversations/service.ts';
 import type { WorkspaceService } from '../conversations/workspace.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
-import { CheckpointError, type CheckpointService } from '../tools/checkpoints/service.ts';
 import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
 import { redactedJson } from '../runtime/log.ts';
 import { addReleaseRoutes, type ReleaseDeps } from './release-routes.ts';
@@ -45,7 +43,6 @@ export type HttpDeps = {
   pool: HarnessPool;
   approvals: ApprovalService;
   workspace: WorkspaceService;
-  checkpoints: CheckpointService;
   sandbox: SandboxFeed;
   port: number;
   devOrigin?: string | undefined;
@@ -81,7 +78,7 @@ function allowedLists(port: number, devOrigin: string | undefined) {
 }
 
 export function createHttpApp(deps: HttpDeps): Hono {
-  const { service, pool, approvals, workspace, checkpoints, sandbox } = deps;
+  const { service, pool, approvals, workspace, sandbox } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
   const app = new Hono();
@@ -154,7 +151,6 @@ export function createHttpApp(deps: HttpDeps): Hono {
     if (error instanceof Refused) return fail(422, 'refused', error.message);
     if (error instanceof BudgetExceeded)
       return fail(429, 'budget_exceeded', error.message, error.totals);
-    if (error instanceof CheckpointError) return fail(500, 'internal', error.message);
     if (error instanceof ConversationBroken) return fail(503, 'cant_open', error.message);
     console.error(redactedJson({ error: String(error) }));
     return fail(500, 'internal', 'Something went wrong');
@@ -222,7 +218,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
     return c.json(await approvals.decide(c.req.param('approvalId'), body));
   });
 
-  // ----- folder, finish, review, apply, undo points -----
+  // ----- folder grant -----
 
   app.post('/api/conversations/:id/folder', async (c) => {
     const id = c.req.param('id');
@@ -231,26 +227,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
     return c.json(await workspace.grant(id, body.path));
   });
 
-  app.post('/api/conversations/:id/finish', async (c) => {
-    const id = c.req.param('id');
-    service.get(id);
-    return c.json(await workspace.finish(id));
-  });
-
-  app.get('/api/conversations/:id/changes', async (c) => {
-    const id = c.req.param('id');
-    service.get(id);
-    return c.json(await workspace.changes(id));
-  });
-
-  app.post('/api/conversations/:id/changes/apply', async (c) => {
-    const id = c.req.param('id');
-    service.get(id);
-    const body = ApplyChangesRequest.parse(await c.req.json());
-    return c.json(await workspace.apply(id, body.version));
-  });
-
-  // the Pause button. 202: a pause asked during a command happens when it ends.
+  // Internal pause route. 202: a pause asked during a command happens when it ends.
   app.post('/api/conversations/:id/sandbox/pause', (c) => {
     const id = c.req.param('id');
     service.get(id); // 404
@@ -267,18 +244,6 @@ export function createHttpApp(deps: HttpDeps): Hono {
     service.get(id); // 404
     await sandbox.reset(id);
     return c.body(null, 204);
-  });
-
-  app.get('/api/conversations/:id/checkpoints', (c) => {
-    const id = c.req.param('id');
-    service.get(id);
-    return c.json(workspace.checkpoints(id));
-  });
-
-  app.post('/api/conversations/:id/checkpoints/:cid/restore', async (c) => {
-    const id = c.req.param('id');
-    service.get(id);
-    return c.json(await workspace.restore(id, c.req.param('cid')));
   });
 
   // ----- live updates -----
@@ -340,9 +305,6 @@ export function createHttpApp(deps: HttpDeps): Hono {
       const unsubApprovals = approvals.subscribe(id, (approval) => {
         if (snapshotSent) emit({ type: 'approval', approval });
       });
-      const unsubCheckpoints = checkpoints.subscribe(id, (checkpoint) =>
-        emit({ type: 'checkpoint', checkpoint }),
-      );
       // Changes before the snapshot are already in it (`snapshot.sandbox`); later ones follow.
       const unsubSandbox = sandbox.subscribe(id, (view) => {
         if (snapshotSent) emit({ type: 'sandbox', sandbox: view });
@@ -393,7 +355,6 @@ export function createHttpApp(deps: HttpDeps): Hono {
       unsubDeleted();
       unsubList();
       unsubApprovals();
-      unsubCheckpoints();
       unsubSandbox();
       await stopWatch?.().catch(() => undefined);
       lease?.release();

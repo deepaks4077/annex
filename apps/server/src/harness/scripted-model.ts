@@ -415,7 +415,7 @@ const HELP = `Here is what the script responds to:
 - **change** followed by a command (for example **change touch notes.txt**) does the same, for a command that changes things, so you see an approval card.
 - **read**, **write** and **edit** use the agent's file tools: **read notes.txt**, **write notes.txt: some text**, **edit notes.txt: old -> new**. Inside the folder you gave it they run straight away; elsewhere, writing asks first.
 - **search** followed by words (for example **search Bun JavaScript runtime**, or **search news: …**) searches the web with TinyFish, once a TinyFish key is set up. Every search is shown as a step.
-- **Summarize my receipts** walks through the main example: give the conversation a folder first, then the agent lists it, asks before writing summary.csv in its copy, and you press Finish, review and Apply.
+- **Summarize my receipts** walks through the main example: give the conversation a folder first, then the agent lists it and writes summary.csv in its copy.
 - **fail** makes the model call fail at once with a plain error, with no retry. **fail 400** does the same.
 - **fail 429** gets a rate-limit error twice, retries on its own, and then answers.
 - **fail 503** gets a "service unavailable" error every time, so it retries, then gives up.
@@ -463,6 +463,6 @@ const PLAN = `Here's how I'd approach that, once I have real tools:
 1. **Gather.** Read the folder you gave me and list what's there.
 2. **Sort.** Group the items by date and type, and flag anything I can't read.
 3. **Draft.** Write the summary into a new file in my working copy, not your real folder.
-4. **Check in.** Show you what changed, so you can apply it or not.
+4. **Check in.** Tell you what changed in the copy.
 
 Nothing above actually ran: I'm the scripted stand-in, and tools come in a later milestone.`;

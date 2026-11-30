@@ -76,8 +76,7 @@ export function lockedDeny(tool: string, args: unknown): string | undefined {
 /**
  * Balanced (Q1 b; "Policy defaults"):
  * - `read` anywhere in the sandbox;
- * - `write` and `edit` inside a read-write folder (`/work/<Folder>`): the agent changes only the copy,
- *   and your real folder changes only when you press Apply;
+ * - `write` and `edit` inside `/home/alex/shared` (FP13) or an existing read-write copy mount;
  * - look-only `bash` commands;
  * - `web_search` (Q7 a).
  * Everything else has no rule, so it asks.
@@ -97,6 +96,8 @@ export function balancedRule(
     const path = pathOf(args);
     if (path === undefined) return { kind: 'none' };
     const target = posix.resolve(ws.cwd, path);
+    const shared = posix.relative('/home/alex/shared', target);
+    if (shared !== '' && shared !== '..' && !shared.startsWith('../')) return { kind: 'allow' };
     const inRw = ws.mounts.some((m) => {
       if (m.readOnly) return false;
       // Direct changes still ask (Q2); only staging copies can be written without asking.
@@ -111,7 +112,7 @@ export function balancedRule(
   return { kind: 'none' };
 }
 
-/** Locked denies are checked first by ApprovalService; staging Apply is a separate user action. */
+/** Locked denies are checked first by ApprovalService. */
 export function sandboxFreeRule(
   tool: string,
   args: unknown,

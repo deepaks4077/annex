@@ -562,7 +562,7 @@ function Chat({
         provider={provider}
         onKey={provider.last4 ? onKey : undefined}
       />
-      <FolderPanel c={c} running={running} lastCheckpoint={state.lastCheckpoint} />
+      <FolderPanel c={c} running={running} />
       {modelUnavailable && settings && (
         <div className="st-banner" role="status">
           This conversation’s model is no longer available.{' '}

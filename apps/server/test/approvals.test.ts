@@ -52,6 +52,31 @@ test('(a) a look-only command (ls) is allowed without asking, and runs', async (
   expect(agent.approvals.list(conv.id)).toEqual([]);
 });
 
+test('Balanced allows write and edit inside shared and still checks other paths', async () => {
+  const balanced = await startAgent(undefined, { policy: 'balanced' });
+  agent = balanced;
+  const conv = await balanced.create();
+  const check = (tool: 'write' | 'edit', path: string) =>
+    balanced.approvals.check({
+      conversationId: conv.id,
+      toolCallId: crypto.randomUUID(),
+      tool,
+      args: { path },
+      runsIn: 'vm',
+    });
+
+  expect((await check('write', '/home/alex/shared/report.txt')).kind).toBe('allow');
+  expect((await check('edit', '../home/alex/shared/sub/report.txt')).kind).toBe('allow');
+  expect(balanced.approvals.list(conv.id)).toEqual([]);
+
+  for (const path of ['/home/alex/shared-backup/file', '/home/alex/shared/../file']) {
+    expect((await check('edit', path)).kind).toBe('block');
+  }
+  expect(balanced.approvals.list(conv.id, 'pending')).toHaveLength(2);
+  expect((await check('write', '/home/alex/shared/.ssh/id_rsa')).kind).toBe('block');
+  expect(balanced.approvals.list(conv.id, 'pending')).toHaveLength(2);
+});
+
 test('(b) ask → Approve once → the same call runs once → used up; the same step later asks again', async () => {
   const { agent, conv, events, spy, runs } = await open();
   const agentId = agent.service.agentOf(conv.id);

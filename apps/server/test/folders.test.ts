@@ -1,20 +1,12 @@
 /**
- * MVP stage 2, build step 3: folder grant, staging copy, Pi's built-in tools in the
- * sandbox, finish, review, apply with an undo point, restore, and delete. Scripted model and fake
- * SandboxManager only (D20). Every folder here is a temp folder; nothing touches a real home folder.
+ * Typed folder grants and staging copies. The model and SandboxManager are fakes,
+ * and all shared files are temporary fixtures.
  */
 import { afterEach, expect, test } from 'bun:test';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { ApplyResult, ChangeSet, Checkpoint, GrantFolderResponse } from '@alexagent/protocol';
+import type { GrantFolderResponse } from '@alexagent/protocol';
 import { allowEverything } from '../src/approvals/gate.ts';
 import { toolExtension } from '../src/harness/tool-bridge.ts';
 import type { AgentId } from '../src/tools/sandbox/contract.ts';
@@ -50,7 +42,7 @@ const json = async <T>(res: Response | Promise<Response>): Promise<T> =>
 const stagingOf = (a: TestAgent, id: string) =>
   realpathSync(join(stagingDirFor(a.dataDir), id, '1'));
 
-test('(a) scenario steps 1-3, 5, 6, 8: grant → ls → free write → Finish → review → Apply → Restore → Delete', async () => {
+test('the agent reads and writes the copy while the original stays intact', async () => {
   const { agent, conv, events, spy } = await open();
   const real = receipts();
 
@@ -89,85 +81,78 @@ test('(a) scenario steps 1-3, 5, 6, 8: grant → ls → free write → Finish �
   );
   expect(existsSync(join(real, 'summary.csv'))).toBe(false); // only the copy changed
 
-  // 5. Finish: the sandbox is stopped; the review shows summary.csv as added.
-  const finished = await json<{ hasChanges: boolean }>(
-    agent.request('POST', `/api/conversations/${conv.id}/finish`),
-  );
-  expect(finished.hasChanges).toBe(true);
-  expect(spy.fake.status(agentId ?? ('' as never))?.state).toBe('stopped');
-  expect(spy.activity.at(-1)?.activity).toBe('finished');
-  expect(agent.service.get(conv.id).finishedAt).toBeTruthy();
-  const changes = await json<ChangeSet>(
-    agent.request('GET', `/api/conversations/${conv.id}/changes`),
-  );
-  expect(changes).toMatchObject({ added: ['summary.csv'], changed: [], deleted: [], rejected: [] });
-
-  // Apply takes an undo point of the real folder first, then merges.
-  const applied = await json<ApplyResult>(
-    agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-      version: changes.version,
-    }),
-  );
-  expect(applied.applied).toEqual(['summary.csv']);
-  const cpEvent = await events.until((e) => e.type === 'checkpoint');
-  expect(cpEvent.type === 'checkpoint' ? cpEvent.checkpoint.id : undefined).toBe(
-    applied.checkpointId ?? undefined,
-  );
-  expect(readFileSync(join(real, 'summary.csv'), 'utf8')).toBe('receipt\napril.txt\nmarch.txt\n');
-  const list = await json<Checkpoint[]>(
-    agent.request('GET', `/api/conversations/${conv.id}/checkpoints`),
-  );
-  expect(list.map((c) => c.label)).toEqual(['Before applying changes']);
-  expect(
-    (await json<ChangeSet>(agent.request('GET', `/api/conversations/${conv.id}/changes`))).added,
-  ).toEqual([]);
-
-  // 6. Undo: restoring the undo point removes the file again; the review offers it again.
-  const restore = await agent.request(
-    'POST',
-    `/api/conversations/${conv.id}/checkpoints/${applied.checkpointId ?? ''}/restore`,
-  );
-  expect(restore.status).toBe(200);
-  expect(existsSync(join(real, 'summary.csv'))).toBe(false);
   expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 3.50\n');
-  expect(
-    (await json<ChangeSet>(agent.request('GET', `/api/conversations/${conv.id}/changes`))).added,
-  ).toEqual(['summary.csv']);
-  expect(
-    (await json<Checkpoint[]>(agent.request('GET', `/api/conversations/${conv.id}/checkpoints`)))
-      .length,
-  ).toBe(2); // the state before the restore was saved too
 
-  // Apply after Restore really applies again (the review is new, not the one already applied).
-  const again = await json<ChangeSet>(
-    agent.request('GET', `/api/conversations/${conv.id}/changes`),
-  );
-  expect(again.version).not.toBe(changes.version);
-  const stale = await agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-    version: changes.version,
-  });
-  // Repeating the request already done just returns its saved result and changes nothing.
-  expect(((await stale.json()) as ApplyResult).checkpointId).toBe(applied.checkpointId);
-  expect(existsSync(join(real, 'summary.csv'))).toBe(false);
-  const reapplied = await json<ApplyResult>(
-    agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-      version: again.version,
-    }),
-  );
-  expect(reapplied.applied).toEqual(['summary.csv']);
-  expect(reapplied.checkpointId).not.toBe(applied.checkpointId);
-  expect(readFileSync(join(real, 'summary.csv'), 'utf8')).toBe('receipt\napril.txt\nmarch.txt\n');
-
-  // 8. Delete: the record, the agent, the copy, the undo points and the sandbox go; your folder stays.
+  // Deleting the conversation clears its staging copy and sandbox.
   events.close();
   expect((await agent.request('DELETE', `/api/conversations/${conv.id}`)).status).toBe(204);
   expect(existsSync(join(stagingDirFor(agent.dataDir), conv.id))).toBe(false);
-  expect(existsSync(join(agent.dataDir, 'checkpoints', conv.id))).toBe(false);
-  expect(agent.db.query('SELECT COUNT(*) AS n FROM checkpoints').get()).toEqual({ n: 0 });
   expect(agent.db.query('SELECT COUNT(*) AS n FROM workspace_roots').get()).toEqual({ n: 0 });
   expect(agent.service.agentOf(conv.id)).toBeUndefined();
   expect(spy.destroyed).toEqual([agentId as AgentId]);
-  expect(existsSync(join(real, 'march.txt'))).toBe(true);
+  expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 3.50\n');
+  expect(existsSync(join(real, 'summary.csv'))).toBe(false);
+});
+
+test('upgrading clears undo points and old jobs while keeping an existing folder copy', async () => {
+  const before = await startAgent();
+  agent = before;
+  const conv = await before.create();
+  const real = receipts();
+  const { folder } = await json<GrantFolderResponse>(
+    before.request('POST', `/api/conversations/${conv.id}/folder`, { path: real }),
+  );
+  const staging = stagingOf(before, conv.id);
+  writeFileSync(join(staging, 'march.txt'), 'coffee 4.00\n');
+  const undoDir = join(before.dataDir, 'checkpoints', conv.id);
+  mkdirSync(undoDir, { recursive: true });
+  writeFileSync(join(undoDir, 'HEAD'), 'ref: refs/heads/main\n');
+  before.db.run(`
+    ALTER TABLE conversations ADD COLUMN finished_at TEXT;
+    ALTER TABLE workspace_roots ADD COLUMN manifest_json TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE workspace_roots ADD COLUMN restores INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE checkpoints (id TEXT PRIMARY KEY);
+    INSERT INTO checkpoints VALUES ('undo');
+    CREATE TABLE apply_jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+    INSERT INTO apply_jobs VALUES ('old-job', 'started');
+  `);
+  before.db
+    .query('UPDATE conversations SET finished_at = ? WHERE id = ?')
+    .run('2026-11-29T12:00:00.000Z', conv.id);
+  await before.dispose(false);
+  agent = undefined;
+
+  agent = await startAgent(before.dataDir);
+  expect(agent.service.get(conv.id)).toMatchObject({ folder, status: 'idle' });
+  expect(agent.service.get(conv.id)).not.toHaveProperty('finishedAt');
+  expect(agent.workspace.mountsOf(conv.id)).toEqual([
+    { hostPath: staging, guestPath: folder.guestPath, readOnly: false },
+  ]);
+  expect(readFileSync(join(staging, 'march.txt'), 'utf8')).toBe('coffee 4.00\n');
+  expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 3.50\n');
+  expect(existsSync(undoDir)).toBe(false);
+  expect(
+    agent.db
+      .query("SELECT name FROM sqlite_master WHERE name IN ('apply_jobs', 'checkpoints')")
+      .all(),
+  ).toEqual([]);
+  expect(
+    agent.db
+      .query<{ name: string }, []>('PRAGMA table_info(conversations)')
+      .all()
+      .map((c) => c.name),
+  ).not.toContain('finished_at');
+
+  const base = `/api/conversations/${conv.id}`;
+  const retired = [
+    ['POST', 'finish'],
+    ['GET', 'changes'],
+    ['POST', 'changes/apply'],
+    ['GET', 'checkpoints'],
+    ['POST', 'checkpoints/undo/restore'],
+  ] as const;
+  for (const [method, path] of retired)
+    expect((await agent.request(method, `${base}/${path}`)).status).toBe(404);
 });
 
 test("(b) Pi's read, write, edit and bash run through SandboxExecutionEnv; bash gets the 10-minute default", async () => {
@@ -242,81 +227,6 @@ test('(b) a call without a ticket is refused; an unknown tool is blocked', async
     arguments: {},
   });
   expect(blocked).toEqual({ block: 'There is no tool called launch_rocket.' });
-});
-
-test('(c) a link in the copy that points outside it is listed as rejected and never followed on Apply', async () => {
-  const { agent, conv } = await open();
-  const real = receipts();
-  await agent.request('POST', `/api/conversations/${conv.id}/folder`, { path: real });
-  const staging = stagingOf(agent, conv.id);
-  const outside = tempDir('alexagent-outside-');
-  writeFileSync(join(outside, 'secret.txt'), 'private\n');
-  // What a tricked agent could leave in its copy:
-  symlinkSync(join(outside, 'secret.txt'), join(staging, 'steal.txt'));
-  symlinkSync(outside, join(staging, 'linked'));
-  writeFileSync(join(staging, 'march.txt'), 'coffee 4.00\n');
-
-  await agent.request('POST', `/api/conversations/${conv.id}/finish`);
-  const changes = await json<ChangeSet>(
-    agent.request('GET', `/api/conversations/${conv.id}/changes`),
-  );
-  expect(changes.changed).toEqual(['march.txt']);
-  expect(changes.added).toEqual([]);
-  expect(changes.rejected.map((r) => r.path)).toEqual(['linked', 'steal.txt']);
-  expect(changes.rejected[0]?.reason).toContain('link');
-
-  const applied = await json<ApplyResult>(
-    agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-      version: changes.version,
-    }),
-  );
-  expect(applied.applied).toEqual(['march.txt']);
-  expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 4.00\n');
-  expect(existsSync(join(real, 'steal.txt'))).toBe(false);
-  expect(existsSync(join(real, 'linked'))).toBe(false);
-  expect(readFileSync(join(outside, 'secret.txt'), 'utf8')).toBe('private\n');
-});
-
-test('(d) Apply is refused (409) if the real folder changed since the review; the same Apply twice is a no-op', async () => {
-  const { agent, conv } = await open();
-  const real = receipts();
-  await agent.request('POST', `/api/conversations/${conv.id}/folder`, { path: real });
-  const staging = stagingOf(agent, conv.id);
-  writeFileSync(join(staging, 'may.txt'), 'lunch 9.00\n');
-  writeFileSync(join(staging, 'april.txt'), 'books 15.00\n');
-  await agent.request('POST', `/api/conversations/${conv.id}/finish`);
-  const seen = await json<ChangeSet>(agent.request('GET', `/api/conversations/${conv.id}/changes`));
-  expect(seen).toMatchObject({ added: ['may.txt'], changed: ['april.txt'] });
-
-  // You edit the real april.txt yourself before pressing Apply.
-  writeFileSync(join(real, 'april.txt'), 'books 13.00\n');
-  const stale = await agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-    version: seen.version,
-  });
-  expect(stale.status).toBe(409);
-  expect(readFileSync(join(real, 'april.txt'), 'utf8')).toBe('books 13.00\n');
-  expect(existsSync(join(real, 'may.txt'))).toBe(false);
-
-  // The new review never overwrites your edit: april.txt is rejected, may.txt can still go in.
-  const fresh = await json<ChangeSet>(
-    agent.request('GET', `/api/conversations/${conv.id}/changes`),
-  );
-  expect(fresh.added).toEqual(['may.txt']);
-  expect(fresh.rejected).toEqual([
-    { path: 'april.txt', reason: 'it was also changed in your folder since it was copied' },
-  ]);
-  const apply = () =>
-    json<ApplyResult>(
-      agent.request('POST', `/api/conversations/${conv.id}/changes/apply`, {
-        version: fresh.version,
-      }),
-    );
-  const first = await apply();
-  const second = await apply();
-  expect(second).toEqual(first);
-  expect(first.applied).toEqual(['may.txt']);
-  expect(agent.workspace.checkpoints(conv.id)).toHaveLength(1); // one undo point, not two
-  expect(readFileSync(join(real, 'april.txt'), 'utf8')).toBe('books 13.00\n');
 });
 
 test('(f) granting a forbidden folder is refused in plain words', async () => {
