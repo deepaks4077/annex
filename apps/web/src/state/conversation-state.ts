@@ -9,6 +9,7 @@ import {
   type ConversationEvent,
   type ConversationSummary,
   type LiveState,
+  type MemoryLine,
   type Message,
   type MessageShare,
   type QueuedMessage,
@@ -43,7 +44,14 @@ export type ConversationState = {
   approvals: Approval[];
   /** The conversation's sandbox, or null before its first step. */
   sandbox: SandboxView | null;
+  memoryLines: ChangedMemoryLine[];
 };
+
+export type ChangedMemoryLine = Extract<MemoryLine, { kind: 'changed' }>;
+
+function hasCounts(line: MemoryLine): line is ChangedMemoryLine {
+  return line.kind === 'changed' && line.added + line.changed + line.forgotten > 0;
+}
 
 export const initialState: ConversationState = {
   connection: 'connecting',
@@ -55,6 +63,7 @@ export const initialState: ConversationState = {
   pending: [],
   approvals: [],
   sandbox: null,
+  memoryLines: [],
 };
 
 export type Action =
@@ -130,6 +139,7 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
         pending: prune(state.pending, event.items, event.queued),
         approvals: event.pendingApprovals,
         sandbox: event.sandbox,
+        memoryLines: event.memoryLines.filter(hasCounts),
       };
     case 'item': {
       if (state.items.some((i) => i.id === event.item.id)) return state;
@@ -156,8 +166,13 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
     case 'sandbox':
       return { ...state, sandbox: event.sandbox };
     case 'memory.card':
-    case 'memory.line':
       return state;
+    case 'memory.line': {
+      const line = event.line;
+      if (line.kind !== 'changed') return state;
+      const others = state.memoryLines.filter((previous) => previous.id !== line.id);
+      return { ...state, memoryLines: hasCounts(line) ? [...others, line] : others };
+    }
     case 'deleted':
       return { ...state, connection: 'deleted' };
   }
@@ -166,6 +181,7 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
 /** One list of things to draw, oldest first: saved messages, then waiting ones, then sending ones. */
 export type TimelineEntry =
   | { kind: 'message'; key: string; message: Message }
+  | { kind: 'memory'; key: string; line: ChangedMemoryLine }
   | { kind: 'queued'; key: string; text: string; shares?: MessageShare[] }
   | { kind: 'pending'; key: string; pending: PendingSend }
   | { kind: 'live'; key: string; text: string | null }
@@ -175,7 +191,15 @@ export type TimelineEntry =
   | { kind: 'approval'; key: string; approval: Approval };
 
 export function timeline(state: ConversationState): TimelineEntry[] {
-  const out: TimelineEntry[] = state.items.map((m) => ({ kind: 'message', key: m.id, message: m }));
+  const memoryByRequest = new Map(state.memoryLines.map((line) => [line.requestId, line]));
+  const out: TimelineEntry[] = [];
+  for (const message of state.items) {
+    if (message.role === 'user' && message.requestId) {
+      const line = memoryByRequest.get(message.requestId);
+      if (line) out.push({ kind: 'memory', key: `memory-${line.id}`, line });
+    }
+    out.push({ kind: 'message', key: message.id, message });
+  }
   if (state.live.running) {
     // Saved steps can arrive before the live event clears their provisional copies.
     const savedSteps = new Set(state.items.flatMap((m) => (m.step ? [m.step.toolCallId] : [])));

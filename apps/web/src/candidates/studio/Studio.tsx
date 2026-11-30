@@ -27,6 +27,7 @@ import { SettingsScreen } from './SettingsScreen.tsx';
 import { PrivacyScreen } from './PrivacyScreen.tsx';
 import { accountApi, keyActions } from './account-client.ts';
 import { useAccount } from './use-account.ts';
+import { useMemory } from './use-memory.ts';
 import { type KeyService, type KeyCard, type SettingsSection } from './account-types.ts';
 import { listStore, settingsStore } from '../../state/stores.ts';
 import { dataRemovalState } from '../../state/data-removal.ts';
@@ -84,6 +85,11 @@ export function Studio() {
   const [keyService, setKeyService] = useState<KeyService | null>(null);
   const [modelConversation, setModelConversation] = useState<{ id: string; model: string } | null>(
     null,
+  );
+  const memory = useMemory(
+    !unauthorized && (screen?.kind === 'settings' || modelConversation !== null),
+    list.memory,
+    settings,
   );
   const returnFocus = useRef<HTMLElement | null>(null);
   const privacyReturn = useRef<typeof screen>(null);
@@ -331,11 +337,13 @@ export function Studio() {
                   }
                 : {})}
               settings={settings}
+              memory={memory}
               userName={settings?.yourName ?? ''}
               models={account.models.map((model) => ({
                 id: model.id,
                 label: model.label,
                 tested: model.tested,
+                contextWindow: model.contextWindow,
                 priceHint: model.priceHint
                   ? `About ${money(model.priceHint.perAnswerUsd)} per answer · about ${model.priceHint.answersPerFiveUsd} answers for $5`
                   : 'Price unavailable',
@@ -409,6 +417,7 @@ export function Studio() {
         {modelConversation && !screen && (
           <ModelDialog
             selected={modelConversation.model}
+            memory={memory}
             models={account.models
               .filter((m) =>
                 [

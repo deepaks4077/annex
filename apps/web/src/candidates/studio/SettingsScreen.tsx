@@ -5,6 +5,7 @@ import {
   INSTRUCTIONS_SECRET_MESSAGE,
   instructionsCharCount,
   instructionsTooLongMessage,
+  type AppSettings,
 } from '@alexagent/protocol';
 import { ApiFailure } from '../../api.ts';
 import { money } from '../../shared/format.ts';
@@ -24,6 +25,9 @@ import { SidebarToggle } from './SidebarLayout.tsx';
 import { RELEASE_LINKS } from '../../release-links.ts';
 import { RemoveDataDialog } from './RemoveDataDialog.tsx';
 import { Icon, type IconName } from './Icon.tsx';
+import { MemoryPage } from './MemoryPage.tsx';
+import { memoryModelWarning } from './memory-client.ts';
+import type { MemoryPageState } from './use-memory.ts';
 
 export type SettingsChange = {
   agentName?: string;
@@ -32,13 +36,21 @@ export type SettingsChange = {
   howToWork?: string;
   defaultModel?: string;
   webSearch?: boolean;
+  memory?: Partial<AppSettings['memory']>;
   budget?: { conversationCapUsd?: number; dailyCapUsd?: number };
 };
-export type SettingsModel = { id: string; label: string; tested: boolean; priceHint: string };
+export type SettingsModel = {
+  id: string;
+  label: string;
+  tested: boolean;
+  priceHint: string;
+  contextWindow?: number | undefined;
+};
 export type SettingsScreenProps = {
   section: SettingsSection;
   modelSelection?: { selected: string; onSelect: (id: string) => Promise<void> };
   settings: SettingsResponse | undefined;
+  memory?: MemoryPageState;
   userName: string;
   models: SettingsModel[];
   openrouter: KeyCard;
@@ -68,11 +80,13 @@ const sections: [SettingsSection, string, IconName][] = [
   ['web', 'Web search', 'globe'],
   ['spending', 'Spending', 'coin'],
   ['assistant', 'Alex and you', 'chat'],
+  ['memory', 'Memory', 'tray'],
   ['computer', 'Alex’s computer', 'laptop'],
   ['appearance', 'Appearance', 'sun'],
   ['about', 'About', 'info'],
 ];
 export function SettingsScreen(props: SettingsScreenProps) {
+  const checkingMemory = !!props.memory && !props.memory.view && !props.memory.error;
   const instructionsMaxChars =
     props.settings?.memoryLimits?.instructionsMaxChars ??
     DEFAULT_MEMORY_LIMITS.instructionsMaxChars;
@@ -209,41 +223,59 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <p className="st-account-muted">
                 Only models that can see pictures, use tools, and have a private host are listed.
               </p>
+              {checkingMemory && (
+                <p className="st-account-muted" role="status">
+                  Checking which memories fit…
+                </p>
+              )}
+              {props.memory?.error && (
+                <p className="st-account-muted" role="status">
+                  Couldn’t check which memories fit.
+                </p>
+              )}
               <div className="st-settings-models">
                 {props.models
                   .filter((model) =>
                     `${model.label} ${model.id}`.toLowerCase().includes(query.toLowerCase()),
                   )
-                  .map((model) => (
-                    <label className="st-settings-model" key={model.id}>
-                      <input
-                        type="radio"
-                        name="default-model"
-                        value={model.id}
-                        checked={
-                          (props.modelSelection?.selected ?? props.settings?.defaultModel) ===
-                          model.id
-                        }
-                        disabled={busy || (!props.modelSelection && props.locks.defaultModel)}
-                        onChange={() =>
-                          void perform(
-                            () =>
-                              props.modelSelection
-                                ? props.modelSelection.onSelect(model.id)
-                                : props.onSave({ defaultModel: model.id }),
-                            'Default model saved.',
-                          )
-                        }
-                      />
-                      <span>
-                        <strong>{model.label}</strong>
-                        <small>
-                          {model.tested ? 'Tested with Alex' : 'Not yet tested with Alex'}
-                        </small>
-                      </span>
-                      <small>{model.priceHint}</small>
-                    </label>
-                  ))}
+                  .map((model) => {
+                    const warning = memoryModelWarning(props.memory?.view, model);
+                    return (
+                      <label className="st-settings-model" key={model.id}>
+                        <input
+                          type="radio"
+                          name="default-model"
+                          value={model.id}
+                          checked={
+                            (props.modelSelection?.selected ?? props.settings?.defaultModel) ===
+                            model.id
+                          }
+                          disabled={
+                            busy ||
+                            checkingMemory ||
+                            (!props.modelSelection && props.locks.defaultModel)
+                          }
+                          onChange={() =>
+                            void perform(
+                              () =>
+                                props.modelSelection
+                                  ? props.modelSelection.onSelect(model.id)
+                                  : props.onSave({ defaultModel: model.id }),
+                              'Default model saved.',
+                            )
+                          }
+                        />
+                        <span>
+                          <strong>{model.label}</strong>
+                          <small>
+                            {model.tested ? 'Tested with Alex' : 'Not yet tested with Alex'}
+                          </small>
+                          {warning && <small className="st-memory-warning">{warning}</small>}
+                        </span>
+                        <small>{model.priceHint}</small>
+                      </label>
+                    );
+                  })}
               </div>
               {!props.models.length && (
                 <p className="st-account-muted">Connect OpenRouter to choose a model.</p>
@@ -405,6 +437,16 @@ export function SettingsScreen(props: SettingsScreenProps) {
                   rewritten.
                 </p>
               </div>
+            )}
+          </Section>
+          <Section id="memory" title="Memory">
+            {props.memory && (
+              <MemoryPage
+                memory={props.memory}
+                environment={props.settings?.memoryLimitsSetByEnvironment ?? []}
+                switches={props.settings?.memory}
+                onSwitch={(memory) => props.onSave({ memory })}
+              />
             )}
           </Section>
           <Section id="computer" title="Alex’s computer">

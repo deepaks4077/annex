@@ -39,6 +39,7 @@ import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
 import type { MemoryPersonApi } from '../memory/types.ts';
 import { redactedJson } from '../runtime/log.ts';
 import { MacPermissionDenied, MacPrivateFolder, type MacFiles } from '../runtime/mac-files.ts';
+import { addMemoryRoutes } from './memory-routes.ts';
 import { addReleaseRoutes, type ReleaseDeps } from './release-routes.ts';
 
 export type HttpDeps = {
@@ -194,6 +195,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
   });
 
   if (deps.release) addReleaseRoutes(app, deps.release);
+  addMemoryRoutes(app, deps);
 
   // What this launch offers (models, whether web search is set up, limits). Never a key.
   app.get('/api/settings', (c) => c.json(deps.settings()));

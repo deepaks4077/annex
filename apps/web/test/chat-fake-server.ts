@@ -16,6 +16,8 @@ import {
   type ListEvent,
   type LiveState,
   type Message,
+  type MemoryLine,
+  type ModelInfo,
   type ProvidersResponse,
   type QueuedMessage,
   type SandboxView,
@@ -25,6 +27,7 @@ import {
   type Step,
   type WebSearchStatus,
 } from '@alexagent/protocol';
+import type { MemoryPageData } from '../src/candidates/studio/memory-client.ts';
 
 /** The browser's EventSource, replaced: the test decides what the server streams. */
 export class FakeEventSource {
@@ -45,7 +48,12 @@ export class FakeEventSource {
   }
 }
 
-export type RecordedRequest = { method: string; path: string; body: unknown };
+export type RecordedRequest = {
+  method: string;
+  path: string;
+  body: unknown;
+  memoryRevision?: string;
+};
 export type Reply = { status: number; body?: unknown };
 
 const NOW = '2026-11-29T10:00:00.000Z';
@@ -121,6 +129,18 @@ export const running = (patch: Partial<LiveState> = {}): LiveState => ({
 
 export class FakeServer {
   readonly requests: RecordedRequest[] = [];
+  models: ModelInfo[] = [];
+  memory: MemoryPageData = {
+    enabled: true,
+    askFirst: true,
+    revision: 0,
+    items: [],
+    topics: [],
+    used: { tokens: 0, limitTokens: DEFAULT_MEMORY_LIMITS.maxTokens },
+    limits: { ...DEFAULT_MEMORY_LIMITS },
+  };
+  memoryWrite?: (request: RecordedRequest) => Reply;
+  memoryRead?: () => Reply | Promise<Reply>;
   files?: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>;
   shared: SharedListing = { entries: [], clearsAt: null };
   /** What setup still needs: `provider` is the "no AI service set up" state. */
@@ -169,6 +189,8 @@ export class FakeServer {
       queued?: QueuedMessage[];
       approvals?: Approval[];
       sandbox?: SandboxView;
+      memoryLines?: MemoryLine[];
+      hasEarlier?: boolean;
     } = {},
   ): void {
     this.emit(c.id, {
@@ -176,13 +198,13 @@ export class FakeServer {
       protocolVersion: PROTOCOL_VERSION,
       conversation: c,
       items: state.items ?? [],
-      hasEarlier: false,
+      hasEarlier: state.hasEarlier ?? false,
       live: state.live ?? IDLE_LIVE,
       queued: state.queued ?? [],
       pendingApprovals: state.approvals ?? [],
       sandbox: state.sandbox ?? null,
       memoryCards: [],
-      memoryLines: [],
+      memoryLines: state.memoryLines ?? [],
     });
   }
 
@@ -214,7 +236,11 @@ export class FakeServer {
     const connected = !this.needs.includes('provider');
     if (method === 'GET' && path === '/api/settings') return { status: 200, body: this.settings };
     if (method === 'GET' && path === '/api/setup') return { status: 200, body: this.setup() };
-    if (method === 'GET' && path === '/api/models') return { status: 200, body: [] };
+    if (method === 'GET' && path === '/api/models') return { status: 200, body: this.models };
+    if (method === 'GET' && path === '/api/providers/openrouter/models')
+      return { status: 200, body: { models: this.models } };
+    if (method === 'GET' && path === '/api/memory')
+      return this.memoryRead?.() ?? { status: 200, body: this.memory };
     if (method === 'GET' && path === '/api/providers')
       return {
         status: 200,
@@ -260,11 +286,17 @@ export class FakeServer {
       input instanceof Request ? input.url : input instanceof URL ? input.pathname : input;
     const method = init?.method ?? 'GET';
     const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
-    this.requests.push({ method, path, body });
+    const memoryRevision = new Headers(init?.headers).get('X-Memory-Revision');
+    const request = { method, path, body, ...(memoryRevision === null ? {} : { memoryRevision }) };
+    this.requests.push(request);
     const reply =
       this.files && method === 'GET' && path.startsWith('/api/files/')
         ? await this.files(new URL(path, 'http://localhost'), init?.signal)
-        : await this.route(method, path);
+        : this.memoryWrite &&
+            method !== 'GET' &&
+            (path.startsWith('/api/memory') || path === '/api/settings')
+          ? this.memoryWrite(request)
+          : await this.route(method, path);
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,
       headers: { 'content-type': 'application/json' },

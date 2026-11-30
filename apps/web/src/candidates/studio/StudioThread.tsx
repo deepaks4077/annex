@@ -251,7 +251,8 @@ function StudioMessage() {
     entry?.kind === 'activity' ||
     entry?.kind === 'approval' ||
     (entry?.kind === 'message' && !!entry.message.step);
-  const note = entry?.kind === 'message' && entry.message.role === 'note';
+  const note =
+    entry?.kind === 'memory' || (entry?.kind === 'message' && entry.message.role === 'note');
   const user =
     (!entry && role === 'user') ||
     entry?.kind === 'queued' ||
@@ -327,6 +328,7 @@ function StudioText({ text }: TextMessagePartProps) {
     (s) => s.message.role === 'user' && s.message.attachments.length > 0,
   );
   if (hasShares) return <>{text}</>;
+  if (entry?.kind === 'memory') return <>{text}</>;
   if (!entry)
     return role === 'user' ? (
       <div className="st-bubble">{text}</div>

@@ -24,11 +24,15 @@ import { Window } from 'happy-dom';
 import {
   IDLE_LIVE,
   PROTOCOL_VERSION,
+  SCRIPTED_MODEL,
+  SCRIPTED_SLOW_MODEL,
+  type AppSettings,
   type ConversationSummary,
   type ListEvent,
   type MacEntry,
   type MacListing,
   type MacSearch,
+  type MemoryItem,
   type SendMessageRequest,
 } from '@alexagent/protocol';
 import {
@@ -652,6 +656,552 @@ test('Studio drops a stale GET that returns while a save is in flight', async ()
     pending.resolve(new Response(null, { status: 503 }));
     route.mockRestore();
   }
+});
+
+function memoryItem(id: number, text: string, topics = ['home']): MemoryItem {
+  const createdAt = new Date(Date.UTC(2026, 10, id)).toISOString();
+  return {
+    id: 'memory-' + String(id),
+    text,
+    topics,
+    createdAt,
+    updatedAt: createdAt,
+    version: 1,
+    source: 'added by you',
+  };
+}
+
+async function openMemory(items: MemoryItem[] = []) {
+  server.memory.items = items;
+  server.memory.topics = [
+    { id: 'personal', name: 'Personal', sort: 1, sensitive: false, description: 'About you' },
+    { id: 'home', name: 'Home', sort: 2, sensitive: false, description: 'Household' },
+  ];
+  await openChat();
+  await click(button('Settings'));
+  const link = win.document.querySelector('a[href="#settings-memory"]');
+  if (!(link instanceof win.HTMLAnchorElement)) throw new Error('Missing Memory in Settings');
+  await act(async () => link.click());
+  await settle();
+  expect(link.getAttribute('aria-current')).toBe('location');
+}
+
+const openMemoryDialog = () => {
+  const dialog = win.document.querySelector('dialog[open]');
+  if (!dialog) throw new Error('Expected a dialog');
+  return dialog;
+};
+
+function memoryButton(name: string, parent = '#settings-memory') {
+  const found = buttons(name).find((candidate) => candidate.closest(parent));
+  if (!found) throw new Error('Missing memory button ' + name);
+  return found;
+}
+
+async function memoryForm(text: string, topic?: string) {
+  const dialog = openMemoryDialog();
+  const input = dialog.querySelector('textarea');
+  if (!input) throw new Error('Expected a memory text box');
+  await type(input as unknown as HTMLTextAreaElement, text);
+  if (topic) {
+    const checkbox = [...dialog.querySelectorAll('label')]
+      .find((label) => label.textContent.trim() === topic)
+      ?.querySelector('input');
+    if (!checkbox) throw new Error('Missing the ' + topic + ' topic');
+    await act(async () => checkbox.click());
+  }
+  return dialog;
+}
+
+function memoryToggle(label: string) {
+  const fieldLabel = [...win.document.querySelectorAll('#settings-memory label')].find(
+    (element) => element.textContent.trim() === label,
+  );
+  const control = win.document.getElementById(fieldLabel?.getAttribute('for') ?? '');
+  if (!(control instanceof win.HTMLInputElement)) throw new Error('Missing ' + label);
+  expect(control.getAttribute('role')).toBe('switch');
+  return control;
+}
+
+test('Memory Settings groups by topic, switches to newest first, and filters and searches', async () => {
+  const receipts = memoryItem(2, 'Keeps the receipts in a blue folder.', ['personal', 'home']);
+  const older = memoryItem(1, 'Lives near a long walking trail.', ['personal']);
+  const others = Array.from({ length: 9 }, (_, i) =>
+    memoryItem(i + 3, 'Routine number ' + String(i)),
+  );
+  await openMemory([receipts, ...others, older]);
+  expect(count(receipts.text)).toBe(2);
+  const personal = win.document.querySelector('#settings-memory section[aria-label="Personal"]');
+  const rows = personal?.querySelectorAll('li > div > p');
+  expect(Array.from(rows ?? []).map((entry) => entry.textContent)).toEqual([
+    older.text,
+    receipts.text,
+  ]);
+  await click(button('Newest first'));
+  expect(count(receipts.text)).toBe(1);
+  expect(page().indexOf(others[8]?.text ?? '')).toBeLessThan(page().indexOf(receipts.text));
+  await click(button('Home'));
+  expect(page()).not.toContain(older.text);
+  await type(byPlaceholder('Search memories…'), 'RECEIPTS');
+  expect(page()).toContain(receipts.text);
+  expect(page()).not.toContain(others[0]?.text);
+  await type(byPlaceholder('Search memories…'), 'unknown phrase');
+  expect(page()).toContain('No matching memories.');
+});
+
+test('Memory Settings applies successful adds and versioned edits even when a refresh fails', async () => {
+  await openMemory();
+  const initial = memoryItem(1, 'Keeps a blue folder for receipts.');
+  const edited = {
+    ...initial,
+    text: 'Keeps a green folder for receipts.',
+    version: 2,
+    topics: ['home', 'personal'],
+  };
+  server.memoryWrite = ({ method }) => {
+    const item = method === 'POST' ? initial : edited;
+    server.memory.items = [item];
+    server.memoryRead = () => ({ status: 503 });
+    return { status: method === 'POST' ? 201 : 200, body: { ok: true, item } };
+  };
+  await click(button('Add a memory…'));
+  expect(memoryButton('Save', 'dialog[open]').disabled).toBe(true);
+  await memoryForm(initial.text, 'Home');
+  await click(memoryButton('Save', 'dialog[open]'));
+  expect(server.sent('POST', '/api/memory').map(({ body }) => body)).toEqual([
+    { text: initial.text, topics: ['home'] },
+  ]);
+  expect(page()).toContain(initial.text);
+  expect(page()).toContain('Couldn’t refresh memory.');
+
+  await click(button('Edit'));
+  expect(openMemoryDialog().querySelector('textarea')?.value).toBe(initial.text);
+  await memoryForm(edited.text, 'Personal');
+  await click(memoryButton('Save', 'dialog[open]'));
+  expect(server.sent('PATCH', '/api/memory/' + initial.id).map(({ body }) => body)).toEqual([
+    { text: edited.text, topics: edited.topics, expectedVersion: 1 },
+  ]);
+  expect(page()).toContain(edited.text);
+  expect(page()).not.toContain(initial.text);
+});
+
+test.each([
+  { opener: 'Delete', confirm: 'Delete memory' },
+  { opener: 'Forget everything…', confirm: 'Forget everything' },
+])(
+  '$opener removes erased text even when the next Memory GET fails',
+  async ({ opener, confirm }) => {
+    const erased = memoryItem(1, 'Keeps the old records.');
+    const other = memoryItem(2, 'Keeps passports in the dresser.');
+    await openMemory([erased, other]);
+    server.memoryWrite = ({ method }) => {
+      server.memory.items = method === 'DELETE' ? [other] : [];
+      server.memoryRead = () => ({ status: 503 });
+      return method === 'DELETE' ? { status: 200, body: { ok: true } } : { status: 204 };
+    };
+    await click(memoryButton(opener));
+    await click(memoryButton(confirm, 'dialog[open]'));
+    expect(page()).toContain('Couldn’t refresh memory.');
+    expect(page()).not.toContain(erased.text);
+    if (opener === 'Delete') expect(page()).toContain(other.text);
+    else {
+      expect(page()).not.toContain(other.text);
+      expect(page()).toContain('No memories yet.');
+    }
+  },
+);
+
+test('Memory Settings confirms delete and Forget everything before writing', async () => {
+  const item = memoryItem(1, 'Knows where the old receipts are.');
+  const other = memoryItem(2, 'Keeps passports in a different box.');
+  await openMemory([item, other]);
+  server.memoryWrite = ({ method }) => {
+    server.memory.items = method === 'DELETE' ? [other] : [];
+    return method === 'DELETE' ? { status: 200, body: { ok: true } } : { status: 204 };
+  };
+  const path = '/api/memory/' + item.id + '?expectedVersion=1';
+  await click(memoryButton('Delete'));
+  expect(openMemoryDialog().textContent).toContain(item.text);
+  expect(openMemoryDialog().textContent).toContain(
+    'Conversations already open are told when you next write there.',
+  );
+  await click(button('Cancel'));
+  expect(server.sent('DELETE', path)).toHaveLength(0);
+  await click(memoryButton('Delete'));
+  await click(button('Delete memory'));
+  expect(server.sent('DELETE', path)).toHaveLength(1);
+  expect(page()).not.toContain(item.text);
+  expect(page()).toContain(other.text);
+
+  await click(button('Forget everything…'));
+  expect(openMemoryDialog().textContent).toContain('This can’t be undone.');
+  await click(button('Cancel'));
+  expect(server.sent('POST', '/api/memory/forget-all')).toHaveLength(0);
+  await click(button('Forget everything…'));
+  await click(button('Forget everything'));
+  expect(server.sent('POST', '/api/memory/forget-all').map(({ body }) => body)).toEqual([
+    { confirm: 'forget' },
+  ]);
+  expect(page()).toContain('No memories yet.');
+});
+
+test('Memory Settings uses model capacity, marks environment limits read-only, and keeps a refused draft', async () => {
+  server.memory.used = { tokens: 1140, limitTokens: 1600 };
+  server.memory.limits.itemMaxChars = 120;
+  server.settings.memoryLimitsSetByEnvironment = ['itemMaxChars', 'contextPercent'];
+  await openMemory([memoryItem(1, 'Keeps a blue folder for receipts.')]);
+  const meter = win.document.querySelector('meter[aria-label="Memory use"]');
+  expect(meter?.getAttribute('max')).toBe('1600');
+  expect(meter?.getAttribute('value')).toBe('1140');
+  expect(page()).toContain('1,140 of 1,600 tokens (about 2 of 3 pages)');
+  server.memory.used.limitTokens = 5000;
+  server.memory.revision++;
+  await act(async () =>
+    server.emitList({ type: 'memory', revision: server.memory.revision, count: 1 }),
+  );
+  await settle();
+  expect(page()).toContain('1,140 of 5,000 tokens (about 2 of 8 pages)');
+  const label = [...win.document.querySelectorAll('#settings-memory dt')].find(
+    ({ textContent }) => textContent === 'Longest memory (characters)',
+  );
+  expect(label?.nextElementSibling.textContent).toBe('120');
+  expect(label?.nextElementSibling.querySelector('input')).toBeNull();
+  expect(page()).toContain('Set when Annex was started · read-only');
+
+  server.memoryWrite = () => ({ status: 422, body: { refused: 'memory_full' } });
+  const draft = 'Prefers to keep the paper receipts.';
+  await click(button('Add a memory…'));
+  const dialog = await memoryForm(draft, 'Home');
+  await click(memoryButton('Save', 'dialog[open]'));
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(
+    'Memory is full. Delete or shorten a memory first.',
+  );
+  expect(dialog.querySelector('textarea')?.value).toBe(draft);
+});
+
+test('Memory Settings writes both switches and refetches after a list-stream revision', async () => {
+  const kept = memoryItem(1, 'Keeps the old records.');
+  await openMemory([kept]);
+  server.memoryWrite = ({ body }) => {
+    const settings = body as { memory: Partial<AppSettings['memory']> };
+    server.settings.memory = { ...server.settings.memory, ...settings.memory };
+    server.memory = { ...server.memory, ...settings.memory };
+    return { status: 200, body: server.settings };
+  };
+  for (const label of ['Use memory', 'Ask before saving']) {
+    expect(memoryToggle(label).checked).toBe(true);
+    await act(async () => memoryToggle(label).click());
+    await settle();
+    expect(memoryToggle(label).checked).toBe(false);
+    expect(page()).toContain(kept.text);
+  }
+  expect(server.sent('PUT', '/api/settings').map(({ body }) => body)).toEqual([
+    { memory: { enabled: false } },
+    { memory: { askFirst: false } },
+  ]);
+
+  server.memory.items = [];
+  server.memory.revision++;
+  await act(async () =>
+    server.emitList({ type: 'memory', revision: server.memory.revision, count: 0 }),
+  );
+  await settle();
+  expect(page()).not.toContain(kept.text);
+});
+
+test.each([
+  { label: 'Ask before saving', field: 'askFirst' },
+  { label: 'Use memory', field: 'enabled' },
+] as const)(
+  '$label shows the confirmed setting when the Memory GET fails',
+  async ({ label, field }) => {
+    const kept = memoryItem(1, 'Keeps the old records.');
+    await openMemory([kept]);
+    server.memoryWrite = ({ body }) => {
+      const change = body as { memory: Partial<AppSettings['memory']> };
+      server.settings.memory = { ...server.settings.memory, ...change.memory };
+      server.memoryRead = () => ({ status: 503 });
+      return { status: 200, body: server.settings };
+    };
+    expect(memoryToggle(label).checked).toBe(true);
+    await act(async () => memoryToggle(label).click());
+    await settle();
+    expect(server.sent('PUT', '/api/settings').map(({ body }) => body)).toEqual([
+      { memory: { [field]: false } },
+    ]);
+    expect(page()).toContain('Couldn’t refresh memory.');
+    expect(memoryToggle(label).checked).toBe(false);
+    expect(server.memory[field]).toBe(true); // The last Memory response had the old value.
+    expect(page()).toContain(kept.text);
+  },
+);
+
+test.each([
+  { label: 'Ask before saving', field: 'askFirst' },
+  { label: 'Use memory', field: 'enabled' },
+] as const)(
+  '$label reflects a newer value from another tab after a Memory GET',
+  async ({ label, field }) => {
+    await openMemory();
+    expect(memoryToggle(label).checked).toBe(true);
+    const added = memoryItem(1, 'Keeps the travel documents in the dresser.');
+    server.memory.items = [added];
+    server.memory[field] = false;
+    server.memory.revision++;
+    await act(async () =>
+      server.emitList({ type: 'memory', revision: server.memory.revision, count: 1 }),
+    );
+    await settle();
+    expect(page()).toContain(added.text);
+    expect(memoryToggle(label).checked).toBe(false);
+    expect(server.sent('PUT', '/api/settings')).toHaveLength(0);
+  },
+);
+
+test('a second-tab forget closes an untouched editor while the read is pending and after it fails', async () => {
+  const saved = memoryItem(1, 'Keeps the old records.');
+  await openMemory([saved]);
+  await click(memoryButton('Edit'));
+  expect(openMemoryDialog().querySelector('textarea')?.value).toBe(saved.text);
+
+  const read = Promise.withResolvers<Reply>();
+  server.memoryRead = () => read.promise;
+  server.memory.items = [];
+  server.memory.revision++;
+  await act(async () =>
+    server.emitList({ type: 'memory', revision: server.memory.revision, count: 0 }),
+  );
+  await settle();
+  expect(win.document.querySelector('dialog')).toBeNull();
+  expect(page()).not.toContain(saved.text);
+
+  await act(async () => read.resolve({ status: 503 }));
+  await settle();
+  expect(page()).toContain('Couldn’t load your memories.');
+  expect(page()).not.toContain(saved.text);
+  expect(win.document.querySelector('dialog')).toBeNull();
+});
+
+test('a failed refresh after a second-tab forget hides the old rows and preserves the draft', async () => {
+  const first = memoryItem(1, 'Keeps the old records.');
+  const forgotten = memoryItem(2, 'Keeps passports in the dresser.');
+  await openMemory([first, forgotten]);
+  await click(memoryButton('Edit'));
+  const draft = 'Keeps the records in a blue folder.';
+  const dialog = await memoryForm(draft, 'Personal');
+  server.memory.items = [first];
+  server.memory.revision++;
+  server.memoryRead = () => ({ status: 503 });
+  await act(async () =>
+    server.emitList({ type: 'memory', revision: server.memory.revision, count: 1 }),
+  );
+  await settle();
+  expect(openMemoryDialog()).toBe(dialog);
+  expect(dialog.querySelector('textarea')?.value).toBe(draft);
+  expect(dialog.textContent).toContain('Couldn’t load your memories.');
+  expect(dialog.textContent).toContain('This memory changed or was forgotten in another tab.');
+  expect(page()).not.toContain(first.text);
+  expect(page()).not.toContain(forgotten.text);
+
+  server.memoryRead = () => ({ status: 200, body: server.memory });
+  await click(memoryButton('Try again', 'dialog[open]'));
+  expect(openMemoryDialog()).toBe(dialog);
+  expect(dialog.querySelector('textarea')?.value).toBe(draft);
+  expect(dialog.querySelectorAll('input:checked')).toHaveLength(2);
+  expect(dialog.textContent).not.toContain('Couldn’t load your memories.');
+  expect(dialog.textContent).not.toContain('This memory changed or was forgotten in another tab.');
+  expect(page()).toContain(first.text);
+  expect(page()).not.toContain(forgotten.text);
+});
+
+test.each([
+  { status: 404, body: { error: { code: 'not_found', message: 'Memory not found.' } } },
+  { status: 409, body: { conflict: true } },
+] as const)(
+  'a missing edit target ($status) offers to save the draft as a new memory',
+  async (missing) => {
+    const erased = memoryItem(1, 'Keeps the old records.');
+    const draft = 'Keeps the new records in a blue folder.';
+    const replacement = memoryItem(2, draft, ['home', 'personal']);
+    await openMemory([erased]);
+    await click(memoryButton('Edit'));
+    const dialog = await memoryForm(draft, 'Personal');
+    server.memory.items = [];
+    server.memoryWrite = ({ method }) => {
+      if (method === 'PATCH') return missing;
+      server.memory.items = [replacement];
+      return { status: 201, body: { ok: true, item: replacement } };
+    };
+    await click(memoryButton('Save', 'dialog[open]'));
+    expect(openMemoryDialog()).toBe(dialog);
+    expect(dialog.textContent).toContain('This memory changed or was forgotten in another tab.');
+    expect(dialog.querySelector('textarea')?.value).toBe(draft);
+    expect(page()).not.toContain(erased.text);
+    expect(server.sent('POST', '/api/memory')).toHaveLength(0);
+    await click(memoryButton('Save as new', 'dialog[open]'));
+    expect(server.sent('POST', '/api/memory').map(({ body }) => body)).toEqual([
+      { text: draft, topics: ['home', 'personal'] },
+    ]);
+    expect(page()).toContain(draft);
+    expect(win.document.querySelector('dialog')).toBeNull();
+  },
+);
+
+test.each(['before the list event', 'after the list event'] as const)(
+  'Forget everything rechecks the count when another tab adds a memory %s',
+  async (timing) => {
+    const first = memoryItem(1, 'Keeps the old records.');
+    const addedElsewhere = memoryItem(2, 'Keeps passports in the dresser.');
+    await openMemory([first]);
+    await click(memoryButton('Forget everything…'));
+    expect(openMemoryDialog().textContent).toContain('the one saved memory');
+
+    server.memory.items = [first, addedElsewhere];
+    server.memory.revision = 1;
+    server.memoryWrite = ({ memoryRevision }) => {
+      if (memoryRevision !== String(server.memory.revision))
+        return { status: 409, body: { conflict: true, count: server.memory.items.length } };
+      server.memory.items = [];
+      server.memory.revision++;
+      return { status: 204 };
+    };
+    const confirm = () => memoryButton('Forget everything', 'dialog[open]');
+    if (timing === 'after the list event') {
+      await act(async () => server.emitList({ type: 'memory', revision: 1, count: 2 }));
+      await settle();
+    } else {
+      await click(confirm());
+      expect(openMemoryDialog().textContent).toContain(
+        'Review the updated count before confirming.',
+      );
+      expect(server.memory.items).toEqual([first, addedElsewhere]);
+    }
+    expect(openMemoryDialog().textContent).toContain('all 2 memories');
+    await click(confirm());
+    expect(
+      server.sent('POST', '/api/memory/forget-all').map(({ memoryRevision }) => memoryRevision),
+    ).toEqual(timing === 'after the list event' ? ['1'] : ['0', '1']);
+    expect(page()).toContain('No memories yet.');
+  },
+);
+
+test('Memory Settings preserves a draft on a version conflict and requires a fresh edit', async () => {
+  const first = memoryItem(1, 'Keeps the old records.');
+  const elsewhere = { ...first, version: 2, text: 'Keeps the updated records.' };
+  await openMemory([first]);
+  server.memoryWrite = () => {
+    server.memory.items = [elsewhere];
+    return { status: 409, body: { conflict: true, current: elsewhere } };
+  };
+  await click(button('Edit'));
+  const draft = 'Keeps the records in a blue folder.';
+  const dialog = await memoryForm(draft);
+  await click(memoryButton('Save', 'dialog[open]'));
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+    'This memory changed elsewhere.',
+  );
+  expect(dialog.querySelector('textarea')?.value).toBe(draft);
+  expect(memoryButton('Save', 'dialog[open]').disabled).toBe(true);
+  await click(button('Cancel'));
+  await click(button('Edit'));
+  expect(openMemoryDialog().querySelector('textarea')?.value).toBe(elsewhere.text);
+});
+
+test('the model picker warns only for models with too little room for memory', async () => {
+  const model = { label: 'Small window', description: '', provider: 'scripted', tested: true };
+  server.models = [
+    { ...model, id: SCRIPTED_MODEL, contextWindow: 64_000 },
+    { ...model, id: SCRIPTED_SLOW_MODEL, label: 'Unknown window' },
+  ];
+  server.settings.models = [SCRIPTED_MODEL, SCRIPTED_SLOW_MODEL];
+  server.settings.defaultModel = SCRIPTED_MODEL;
+  server.memory.used = { tokens: 4000, limitTokens: 5000 };
+  await openChat({}, conversation('memory-model', { model: SCRIPTED_SLOW_MODEL }));
+  await click(button('Model: Unknown window'));
+  const options = [...openMemoryDialog().querySelectorAll('label')];
+  const warning = 'Your memories don’t all fit this model. Alex will see about 80% of them.';
+  expect(
+    options.find((label) => label.textContent.includes('Small window'))?.textContent,
+  ).toContain(warning);
+  expect(
+    options.find((label) => label.textContent.includes('Unknown window'))?.textContent,
+  ).not.toContain(warning);
+  expect(server.requests.some(({ method }) => method === 'PATCH')).toBe(false);
+  await click(button('More models…'));
+  expect(win.document.querySelector('#settings-ai')?.textContent).toContain(warning);
+});
+
+test('a Memory changed line waits for its message and is restored above an approval on reload', async () => {
+  const text = 'Where do I put receipts?';
+  const user = message('user', text, { requestId: 'person-request' });
+  const approvalText = 'Approved 7eb9517f-b882-4c27-915d-ad1f7defd364';
+  const followUp = message('user', approvalText, { requestId: 'approval-request' });
+  const changed = {
+    kind: 'changed',
+    id: 'change-1',
+    requestId: 'person-request',
+    added: 1,
+    changed: 0,
+    forgotten: 2,
+  } as const;
+  const approvalChange = {
+    ...changed,
+    id: 'change-2',
+    requestId: 'approval-request',
+    added: 0,
+    forgotten: 0,
+    changed: 1,
+  };
+  const zeroCounts = { ...changed, id: 'change-3', added: 0, forgotten: 0 };
+  const c = await openChat();
+  await serverSays(c, { type: 'memory.line', line: changed });
+  expect(log()).not.toContain('Memory changed');
+  await serverSays(c, { type: 'item', item: user });
+  const title = 'Memory changed since you last wrote here';
+  expectInOrder(title + ': 1 new, 2 forgotten', text);
+  expect(log()).not.toContain('0 changed');
+  await act(async () => root?.unmount());
+  await openChat(
+    { items: [user, followUp], memoryLines: [changed, approvalChange, zeroCounts] },
+    c,
+  );
+  expectInOrder(
+    title + ': 1 new, 2 forgotten',
+    text,
+    title + ': 1 changed',
+    'You approved this step once',
+  );
+  expect(log().split(title)).toHaveLength(3);
+  expect(log()).not.toContain(approvalText);
+});
+
+test('a Memory changed line appears once directly above its message when older history loads', async () => {
+  const older = message('user', 'Where are the stored receipts?', { requestId: 'older-request' });
+  const later = message('assistant', 'Here is where to find them.');
+  const change = {
+    kind: 'changed',
+    id: 'older-change',
+    requestId: 'older-request',
+    added: 1,
+    changed: 0,
+    forgotten: 0,
+  } as const;
+  const c = await openChat({ items: [later], hasEarlier: true, memoryLines: [change] });
+  const label = 'Memory changed since you last wrote here: 1 new';
+  expect(log()).not.toContain(label);
+  expect(log()).not.toContain(older.text);
+
+  const expanded = { items: [older, later], memoryLines: [change] };
+  await act(async () => server.snapshot(c, expanded));
+  await settle();
+  expectInOrder(label, older.text, later.text);
+  const line = [...win.document.querySelectorAll('[role="log"] p, [role="log"] div')].find(
+    (element) => element.textContent.trim() === label,
+  );
+  expect(line?.nextElementSibling.textContent).toContain(older.text);
+  expect(log().split(label)).toHaveLength(2);
+  await act(async () => server.snapshot(c, expanded));
+  expect(log().split(label)).toHaveLength(2);
 });
 
 // ---------- the Share window ----------

@@ -14,11 +14,19 @@ export class ApiFailure extends Error {
   readonly status: number;
   readonly code: string;
   readonly details: ApiError['error'] | undefined;
-  constructor(status: number, code: string, message: string, details?: ApiError['error']) {
+  readonly payload: unknown;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: ApiError['error'],
+    payload?: unknown,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.details = details;
+    this.payload = payload;
   }
 }
 
@@ -44,22 +52,25 @@ export async function call<T>(
   method: string,
   path: string,
   body?: unknown,
-  signal?: AbortSignal,
+  options?: Pick<RequestInit, 'signal' | 'headers'>,
 ): Promise<T> {
+  const headers = new Headers(options?.headers);
+  if (body !== undefined) headers.set('content-type', 'application/json');
   const res = await fetch(path, {
+    ...options,
     method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    ...(signal ? { signal } : {}),
   });
   if (res.status === 401) noteUnauthorized();
   if (!res.ok) {
-    const err = (await res.json().catch(() => null)) as ApiError | null;
+    const err = (await res.json().catch(() => null)) as Partial<ApiError> | null;
     throw new ApiFailure(
       res.status,
-      err?.error.code ?? 'internal',
-      err?.error.message ?? res.statusText,
+      err?.error?.code ?? 'internal',
+      err?.error?.message ?? res.statusText,
       err?.error,
+      err,
     );
   }
   return (res.status === 204 || res.status === 202 ? undefined : await res.json()) as T;
@@ -86,7 +97,7 @@ export const api = {
   send: (id: string, body: SendMessageRequest) =>
     call<SendMessageResponse>('POST', `/api/conversations/${id}/messages`, body),
   shared: (id: string, signal: AbortSignal) =>
-    call<SharedListing>('GET', `/api/conversations/${id}/shared`, undefined, signal),
+    call<SharedListing>('GET', `/api/conversations/${id}/shared`, undefined, { signal }),
   sharedDownload: (id: string, name: string) =>
     `/api/conversations/${id}/shared/download?${new URLSearchParams({ name })}`,
 };

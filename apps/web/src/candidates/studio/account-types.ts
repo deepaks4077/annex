@@ -87,4 +87,4 @@ export function menuFocusIndex(key: string, current: number, length: number): nu
   }
 }
 export type SettingsSection =
-  'ai' | 'web' | 'spending' | 'assistant' | 'computer' | 'appearance' | 'about';
+  'ai' | 'web' | 'spending' | 'assistant' | 'memory' | 'computer' | 'appearance' | 'about';

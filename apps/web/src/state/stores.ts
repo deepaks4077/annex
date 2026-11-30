@@ -9,6 +9,7 @@ import {
   PROTOCOL_VERSION,
   type AppSettings,
   type ConversationSummary,
+  type MemoryCount,
   type SendMessageRequest,
 } from '@alexagent/protocol';
 import { api, ApiFailure } from '../api.ts';
@@ -80,6 +81,7 @@ function completeSettings(settings: SettingsResponse): AppSettings {
 export class SettingsStore extends Emitter<AppSettings | undefined> {
   private readRequest = 0;
   private appliedRead = 0;
+  private latestMemoryRead: { request: number; memory: AppSettings['memory'] } | undefined;
   private writeGeneration = 0;
   private pendingWrites = 0;
   private readonly read: () => Promise<SettingsResponse>;
@@ -93,18 +95,51 @@ export class SettingsStore extends Emitter<AppSettings | undefined> {
     this.writeGeneration++;
     return (saved) => {
       this.pendingWrites--;
-      if (saved) this.set(completeSettings(saved));
+      if (saved) {
+        this.latestMemoryRead = undefined;
+        this.set(completeSettings(saved));
+      }
     };
   }
-  async refresh(): Promise<void> {
+
+  private beginRead() {
     const request = ++this.readRequest;
     const generation = this.writeGeneration;
     const overlapsWrite = this.pendingWrites > 0;
+    return { request, current: () => !overlapsWrite && generation === this.writeGeneration };
+  }
+
+  /** Only a completed Memory GET may contribute its two settings. */
+  beginMemoryRead(): (memory: AppSettings['memory']) => void {
+    const { request, current } = this.beginRead();
+    return ({ enabled, askFirst }) => {
+      if (!current() || request <= (this.latestMemoryRead?.request ?? 0)) return;
+      const memory = { enabled, askFirst };
+      this.latestMemoryRead = { request, memory };
+      if (
+        this.state &&
+        (this.state.memory.enabled !== enabled || this.state.memory.askFirst !== askFirst)
+      ) {
+        this.set({ ...this.state, memory });
+      }
+    };
+  }
+
+  async refresh(): Promise<void> {
+    const { request, current } = this.beginRead();
     try {
       const settings = await this.read();
-      if (!overlapsWrite && generation === this.writeGeneration && request > this.appliedRead) {
+      if (current() && request > this.appliedRead) {
         this.appliedRead = request;
-        this.set(completeSettings(settings));
+        const next = completeSettings(settings);
+        const lastMemory = this.latestMemoryRead;
+        // A full read can fill in other settings after a newer Memory GET has completed.
+        if (lastMemory && (request < lastMemory.request || !settings.memory)) {
+          this.set({ ...next, memory: lastMemory.memory });
+        } else {
+          this.latestMemoryRead = { request, memory: next.memory };
+          this.set(next);
+        }
       }
     } catch {
       /* Keep the last settings while reconnecting. */
@@ -117,6 +152,7 @@ export type ListState = {
   online: boolean;
   outdated: boolean;
   conversations: ConversationSummary[];
+  memory?: MemoryCount;
 };
 
 function sortList(list: ConversationSummary[]): ConversationSummary[] {
@@ -166,9 +202,13 @@ export class ListStore extends Emitter<ListState> {
           online: true,
           outdated: false,
           conversations: sortList(e.conversations),
+          memory: e.memory,
         });
       else if (this.state.outdated) return;
-      else if (e.type === 'upsert')
+      else if (e.type === 'memory') {
+        if (e.revision > (this.state.memory?.revision ?? -1))
+          this.set({ ...this.state, memory: { revision: e.revision, count: e.count } });
+      } else if (e.type === 'upsert')
         this.set({
           ...this.state,
           conversations: sortList([
@@ -176,8 +216,7 @@ export class ListStore extends Emitter<ListState> {
             e.conversation,
           ]),
         });
-      else if (e.type === 'remove')
-        this.set({ ...this.state, conversations: list.filter((c) => c.id !== e.id) });
+      else this.set({ ...this.state, conversations: list.filter((c) => c.id !== e.id) });
     };
   }
 

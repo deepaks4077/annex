@@ -95,6 +95,43 @@ test('an overlapping read is dropped even when the queued write fails first', as
   expect(store.get()).toBeUndefined();
 });
 
+test('only a Memory GET started after a settings write can supersede its switch values', () => {
+  const store = new SettingsStore();
+  const earlier = store.beginMemoryRead();
+  const finish = store.beginWrite();
+  const overlapping = store.beginMemoryRead();
+  const saved = { ...settings(2), memory: { enabled: false, askFirst: false } };
+  finish(saved);
+  earlier({ enabled: true, askFirst: true });
+  overlapping({ enabled: true, askFirst: true });
+  expect(store.get()).toBe(saved);
+
+  const current = store.beginMemoryRead();
+  current({ enabled: false, askFirst: true });
+  expect(store.get()).toEqual({ ...saved, memory: { enabled: false, askFirst: true } });
+});
+
+test('a late full settings GET fills in other settings without replacing newer Memory values', async () => {
+  const earlier = Promise.withResolvers<AppSettings>();
+  let calls = 0;
+  const store = new SettingsStore(() =>
+    ++calls === 1 ? earlier.promise : Promise.resolve(settings(3)),
+  );
+  const full = store.refresh();
+  const firstMemory = store.beginMemoryRead();
+  const latestMemory = store.beginMemoryRead();
+  latestMemory({ enabled: false, askFirst: false });
+  firstMemory({ enabled: true, askFirst: true });
+  earlier.resolve(settings(2));
+  await full;
+  expect(store.get()).toEqual({ ...settings(2), memory: { enabled: false, askFirst: false } });
+
+  const beforeLatestFull = store.beginMemoryRead();
+  await store.refresh();
+  beforeLatestFull({ enabled: false, askFirst: false });
+  expect(store.get()).toEqual(settings(3));
+});
+
 test('Settings supplies missing memory fields on both reads and saves', async () => {
   const {
     aboutYou: _about,
