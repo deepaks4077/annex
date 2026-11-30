@@ -18,7 +18,8 @@ import {
 } from '@alexagent/protocol';
 import { Hono, type Context } from 'hono';
 import { streamSSE, type SSEStreamingApi } from 'hono/streaming';
-import { ZodError } from 'zod';
+import { isAbsolute } from 'node:path';
+import { z, ZodError } from 'zod';
 import type { ApprovalService } from '../approvals/service.ts';
 import { BudgetExceeded } from '../conversations/budget.ts';
 import { Refused } from '../conversations/errors.ts';
@@ -36,6 +37,7 @@ import type { WorkspaceService } from '../conversations/workspace.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
 import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
 import { redactedJson } from '../runtime/log.ts';
+import { MacPermissionDenied, MacPrivateFolder, type MacFiles } from '../runtime/mac-files.ts';
 import { addReleaseRoutes, type ReleaseDeps } from './release-routes.ts';
 
 export type HttpDeps = {
@@ -43,6 +45,7 @@ export type HttpDeps = {
   pool: HarnessPool;
   approvals: ApprovalService;
   workspace: WorkspaceService;
+  macFiles: MacFiles;
   sandbox: SandboxFeed;
   port: number;
   devOrigin?: string | undefined;
@@ -53,6 +56,12 @@ export type HttpDeps = {
   /** Stored settings, keys, AI services and setup. Absent in some layer tests. */
   release?: ReleaseDeps;
 };
+
+const FileQuery = z.string().refine((value) => !value.includes('\0'), 'Invalid file query');
+const ListPath = FileQuery.refine(
+  (value) => isAbsolute(value) || value === '~' || value.startsWith('~/'),
+  'Use an absolute path or a path starting with ~/',
+).optional();
 
 function fail(
   status: 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503,
@@ -78,7 +87,7 @@ function allowedLists(port: number, devOrigin: string | undefined) {
 }
 
 export function createHttpApp(deps: HttpDeps): Hono {
-  const { service, pool, approvals, workspace, sandbox } = deps;
+  const { service, pool, approvals, workspace, macFiles, sandbox } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
   const app = new Hono();
@@ -146,6 +155,14 @@ export function createHttpApp(deps: HttpDeps): Hono {
     if (error instanceof ZodError)
       return fail(400, 'bad_request', error.issues.map((i) => i.message).join('; '));
     if (error instanceof SyntaxError) return fail(400, 'bad_request', 'Body must be JSON');
+    if (error instanceof MacPrivateFolder) return fail(403, 'forbidden', error.message);
+    if (error instanceof MacPermissionDenied)
+      return Response.json(
+        {
+          error: { code: 'mac_access_denied', message: error.message, macAccess: error.access },
+        } satisfies ApiError,
+        { status: 403 },
+      );
     if (error instanceof NotFound) return fail(404, 'not_found', error.message);
     if (error instanceof Conflict) return fail(409, 'conflict', error.message);
     if (error instanceof Refused) return fail(422, 'refused', error.message);
@@ -217,6 +234,16 @@ export function createHttpApp(deps: HttpDeps): Hono {
     const body = DecideApprovalRequest.parse(await c.req.json());
     return c.json(await approvals.decide(c.req.param('approvalId'), body));
   });
+
+  app.get('/api/files/list', async (c) =>
+    c.json(await macFiles.list(ListPath.parse(c.req.query('path')))),
+  );
+
+  app.get('/api/files/recent', async (c) => c.json(await macFiles.recent()));
+
+  app.get('/api/files/search', async (c) =>
+    c.json(await macFiles.search(FileQuery.parse(c.req.query('q') ?? ''), c.req.raw.signal)),
+  );
 
   // ----- folder grant -----
 

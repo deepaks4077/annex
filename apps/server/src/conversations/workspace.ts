@@ -3,11 +3,12 @@
  *
  * The agent works on a read-write copy in STAGING_DIR; its changes stay there.
  */
-import { realpathSync } from 'node:fs';
 import { lstat, mkdir, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Folder, GrantFolderResponse } from '@alexagent/protocol';
+import { canShare } from '../files/share-policy.ts';
+import { realSharePath, resolveSharePolicy } from '../runtime/share-paths.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 import { cloneFolder } from '../staging/staging.ts';
 import type { AgentId, MountSpec, SandboxManager } from '../tools/sandbox/contract.ts';
@@ -44,45 +45,14 @@ type RootRow = {
   created_at: string;
 };
 
-/** Folders that may never be shared, or contain one that may not. */
-const SYSTEM_FOLDERS = [
-  '/System',
-  '/Library',
-  '/usr',
-  '/bin',
-  '/sbin',
-  '/etc',
-  '/private/etc',
-  '/dev',
-];
-/** May not be shared themselves; folders inside them are fine. */
-const TOO_WIDE = [
-  '/',
-  '/Users',
-  '/Volumes',
-  '/private',
-  '/private/var',
-  '/var',
-  '/tmp',
-  '/private/tmp',
-];
-
 const inside = (path: string, folder: string) => {
   const rel = relative(folder, path);
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
 };
 
-const real = (p: string) => {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-};
-
 /** Display only; canonicalize home because granted paths have already resolved symlinks. */
 export function folderDisplayPath(path: string, home = homedir()): string {
-  const rel = relative(real(home), path);
+  const rel = relative(realSharePath(home), path);
   if (rel === '') return '~';
   return rel === '..' || rel.startsWith('../') || isAbsolute(rel) ? path : `~/${rel}`;
 }
@@ -109,8 +79,8 @@ export class WorkspaceService {
   constructor(deps: WorkspaceDeps) {
     this.d = deps;
     if (
-      inside(real(deps.stagingDir), real(deps.dataDir)) ||
-      inside(real(deps.dataDir), real(deps.stagingDir))
+      inside(realSharePath(deps.stagingDir), realSharePath(deps.dataDir)) ||
+      inside(realSharePath(deps.dataDir), realSharePath(deps.stagingDir))
     )
       throw new Error('STAGING_DIR must be outside the data folder, and not contain it (D21)');
   }
@@ -148,23 +118,6 @@ export class WorkspaceService {
 
   // ---------- grant ----------
 
-  /** Why `path` may not be shared, or undefined. `path` is already symlink-resolved. */
-  private forbiddenReason(path: string): string | undefined {
-    const home = real(homedir());
-    if (path === home)
-      return 'your whole home folder is too much to share; pick a folder inside it';
-    if (TOO_WIDE.includes(path)) return 'that folder is too wide to share; pick a folder inside it';
-    const own = [this.d.dataDir, this.d.stagingDir, this.d.runtimeDir].map(real);
-    for (const f of own) if (inside(path, f) || inside(f, path)) return "it holds Annex's own data";
-    for (const f of this.d.forbidden.map(real))
-      if (inside(path, f) || inside(f, path))
-        return 'it holds passwords, keys or other private settings';
-    for (const f of SYSTEM_FOLDERS.map(real))
-      if (inside(path, f) || inside(f, path)) return "it's a system folder";
-    if (inside(home, path)) return 'it contains your whole home folder';
-    return undefined;
-  }
-
   async grant(id: string, path: string): Promise<GrantFolderResponse> {
     if (this.row(id)) throw new Conflict('This conversation already has a folder');
     if (this.d.isWorking(id)) throw new Conflict("Can't add a folder while the agent is working");
@@ -175,7 +128,13 @@ export class WorkspaceService {
       throw new Refused(`There's no folder at ${path}`);
     }
     if (!(await lstat(target)).isDirectory()) throw new Refused(`${path} isn't a folder`);
-    const why = this.forbiddenReason(target);
+    const why = canShare(
+      target,
+      resolveSharePolicy({
+        ownData: [this.d.dataDir, this.d.stagingDir, this.d.runtimeDir],
+        forbidden: this.d.forbidden,
+      }),
+    );
     if (why) throw new Refused(`That folder can't be shared: ${why}.`);
 
     const staging = join(this.d.stagingDir, id, '1');

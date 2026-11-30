@@ -33,6 +33,7 @@ import type { PlatformProbes } from './tools/sandbox/platform.ts';
 import type { HostToolDefinition } from './tools/types.ts';
 import { createWebSearchTool } from './tools/web-search.ts';
 import { createHttpApp } from './http/app.ts';
+import { MacFiles } from './runtime/mac-files.ts';
 import { openDatabase } from './runtime/sqlite.ts';
 import { SandboxFeed } from './conversations/sandbox-feed.ts';
 import { LOCKED_FORBIDDEN_MOUNTS, pickSandbox } from './sandbox-choice.ts';
@@ -390,11 +391,16 @@ export async function createAlexAgent(
     ...(overrides.platformProbes ? { probes: overrides.platformProbes } : {}),
     ...(overrides.preparer ? { preparer: overrides.preparer } : {}),
   });
+  const macFiles = new MacFiles({
+    ownData: [config.dataDir, config.stagingDir, config.runtimeDir],
+    forbidden: LOCKED_FORBIDDEN_MOUNTS,
+  });
   const app = createHttpApp({
     service,
     pool,
     approvals,
     workspace,
+    macFiles,
     sandbox: sandboxFeed,
     port: config.port,
     devOrigin: config.devOrigin,
@@ -426,6 +432,7 @@ export async function createAlexAgent(
     sandboxes,
     approvals,
     workspace,
+    macFiles,
     sandboxFeed,
     hostWarnings,
     budget,

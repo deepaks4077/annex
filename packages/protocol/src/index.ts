@@ -129,11 +129,59 @@ export type ApiErrorCode =
   | 'conflict'
   | 'refused'
   | 'forbidden'
+  | 'mac_access_denied'
   | 'budget_exceeded'
   | 'cant_open'
   | 'internal';
 export type ApiError = {
-  error: { code: ApiErrorCode; message: string; budget?: BudgetTotals };
+  error: {
+    code: ApiErrorCode;
+    message: string;
+    budget?: BudgetTotals;
+    macAccess?: MacAccessDenied;
+  };
+};
+
+// ---------- Share window ----------
+
+/** Mac folders that can trigger a Files & Folders permission prompt. */
+export type MacPrivacyFolder = 'Documents' | 'Desktop' | 'Downloads' | 'iCloud Drive';
+
+export type MacAccessDenied = {
+  path: string;
+  folder: string;
+  privacy?: MacPrivacyFolder;
+};
+
+export type MacEntry = {
+  path: string;
+  display: string;
+  name: string;
+  kind: 'folder' | 'file';
+  /** Metadata is omitted when the row can be shown but its metadata can't be read. */
+  modified?: string;
+  size?: number;
+  canBrowse: boolean;
+  canShare: boolean;
+  refused?: string;
+  privacy?: MacPrivacyFolder;
+  sharedAt?: string;
+};
+
+export type MacListing = {
+  /** Null when showing the start shortcuts. */
+  path: string | null;
+  display: string;
+  parent: string | null;
+  entries: MacEntry[];
+};
+
+export type MacRecent = { entries: MacEntry[] };
+
+export type MacSearch = {
+  entries: MacEntry[];
+  partial: boolean;
+  denied: MacAccessDenied[];
 };
 
 // ---------- conversation view ----------
