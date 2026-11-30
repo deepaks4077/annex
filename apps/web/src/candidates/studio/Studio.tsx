@@ -18,9 +18,8 @@ import { useSelectedId } from '../../state/navigation.ts';
 import { EditableTitle } from '../../shared/EditableTitle.tsx';
 import { relativeTime } from '../../shared/format.ts';
 import { useConfirm } from '../../shared/useConfirm.ts';
-import { SandboxChip } from './SandboxChip.tsx';
+import { SandboxChip, SandboxNotice } from './SandboxChip.tsx';
 import { SharedPanel, useSharedListing } from './SharedPanel.tsx';
-import { ShareIcon } from './ShareIcon.tsx';
 import { AccountMenu } from './AccountMenu.tsx';
 import { KeyDialog } from './KeyDialog.tsx';
 import { ModelDialog } from './ModelDialog.tsx';
@@ -34,8 +33,14 @@ import { dataRemovalState } from '../../state/data-removal.ts';
 import { SidebarLayout, SidebarToggle } from './SidebarLayout.tsx';
 import './studio.css';
 import { StudioThread } from './StudioThread.tsx';
-import { filterConversations, groupConversations } from './conversation-list.ts';
-import { usePaperTheme } from './paper-theme.ts';
+import {
+  conversationGroup,
+  filterConversations,
+  groupConversations,
+  type ConversationGroupLabel,
+} from './conversation-list.ts';
+import { usePaperTheme, useResolvedTheme, type PaperTheme } from './paper-theme.ts';
+import { AnnexMark, Icon } from './Icon.tsx';
 import { setupGate, useSetupGate } from '../../setup/gate.ts';
 import { needsProvider, SetupBanners } from '../../setup/Banners.tsx';
 import type { SetupState } from '../../setup/contract.ts';
@@ -53,6 +58,7 @@ export function Studio() {
   // Settings (with today's spending) are fetched, not pushed: refetch when any cost changes.
   const settings = useSettings(list.conversations.reduce((sum, c) => sum + (c.spentUsd ?? 0), 0));
   const { theme, chooseTheme } = usePaperTheme();
+  const resolvedTheme = useResolvedTheme(theme);
   const account = useAccount(
     settings,
     list.conversations.map((c) => `${c.id}:${c.status}:${c.spentUsd ?? 0}`).join('|'),
@@ -113,12 +119,13 @@ export function Studio() {
     return () => window.removeEventListener('keydown', onKey);
   }, [screen, keyService]);
   const [query, setQuery] = useState('');
-  const [now, setNow] = useState(() => new Date());
+  // Row times ("5 min ago") are relative: redraw now and then so they stay true.
+  const [, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 30_000);
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
-  const groups = groupConversations(filterConversations(list.conversations, query), now);
+  const groups = groupConversations(filterConversations(list.conversations, query));
   const agentName = settings?.agentName ?? 'Alex';
   const setupStatus = useSetupGate().status;
   // After setup: open the first conversation, with the starter idea if one was picked (step 8).
@@ -150,27 +157,27 @@ export function Studio() {
       sidebar={(closeOverlay) => (
         <>
           <div className="st-brand">
-            <span className="st-logo" aria-hidden>
-              {agentName.charAt(0)}
-            </span>
-            Annex
+            <AnnexMark />
+            <span className="st-brand-name">Annex</span>
+            <button
+              type="button"
+              className="st-icon-btn st-new"
+              aria-label="New conversation"
+              title="New conversation"
+              onClick={() => {
+                closeOverlay();
+                void newConversation();
+              }}
+            >
+              <Icon name="pencil" />
+            </button>
           </div>
-          <button
-            type="button"
-            className="st-new"
-            onClick={() => {
-              closeOverlay();
-              void newConversation();
-            }}
-          >
-            + New conversation
-          </button>
           <label className="st-search">
-            <span aria-hidden>⌕</span>
+            <Icon name="search" />
             <input
               type="search"
               aria-label="Search conversations"
-              placeholder="Search conversations"
+              placeholder="Search"
               aria-keyshortcuts="Meta+K Control+K"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -180,15 +187,55 @@ export function Studio() {
             />
             <kbd aria-hidden>⌘K</kbd>
           </label>
+          <nav className="st-side-nav" aria-label="Places">
+            <button
+              type="button"
+              className="st-side-link"
+              aria-current={screen ? undefined : 'page'}
+              onClick={() => {
+                closeOverlay();
+                if (screen) closeScreen();
+              }}
+            >
+              <Icon name="chat" />
+              <span>Conversations</span>
+            </button>
+            <button
+              type="button"
+              className="st-side-link"
+              aria-current={screen?.kind === 'settings' ? 'page' : undefined}
+              aria-keyshortcuts="Meta+Comma Control+Comma"
+              onClick={() => {
+                closeOverlay();
+                openSettings('ai');
+              }}
+            >
+              <Icon name="sliders" />
+              <span>Settings</span>
+              <kbd aria-hidden>⌘,</kbd>
+            </button>
+          </nav>
           <nav className="st-list" aria-label="Conversations">
             {groups.map((group) => (
-              <section key={group.label} aria-label={group.label}>
-                <h2 className="st-list-group">{group.label}</h2>
+              <section
+                key={group.label}
+                aria-label={group.label}
+                className={`st-group-${GROUP_CLASS[group.label]}`}
+              >
+                <h2 className="st-list-group">
+                  {group.label}
+                  {group.label !== 'Recent' && (
+                    <span className="st-count">
+                      <span className="visually-hidden">: </span>
+                      {group.conversations.length}
+                    </span>
+                  )}
+                </h2>
                 {group.conversations.map((c) => (
                   <ListRow
                     key={c.id}
                     c={c}
-                    active={c.id === selected}
+                    active={c.id === selected && !screen}
                     onOpen={() => {
                       select(c.id);
                       setScreen(null);
@@ -316,6 +363,9 @@ export function Studio() {
           <Chat
             key={current.id}
             c={current}
+            theme={resolvedTheme}
+            onTheme={chooseTheme}
+            onNew={() => void newConversation()}
             settings={settings}
             models={account.models}
             setupStatus={setupStatus}
@@ -332,7 +382,6 @@ export function Studio() {
             agentName={agentName}
             setupStatus={setupStatus}
             real={account.openrouter.status === 'connected'}
-
             onNew={() => void newConversation()}
           />
         )}
@@ -371,6 +420,12 @@ export function Studio() {
   );
 }
 
+const GROUP_CLASS: Record<ConversationGroupLabel, string> = {
+  'Needs you': 'needs',
+  Working: 'working',
+  Recent: 'recent',
+};
+
 function ListRow({
   c,
   active,
@@ -382,8 +437,18 @@ function ListRow({
 }) {
   const [renaming, setRenaming] = useState(false);
   const del = useConfirm(() => void actions.remove(c.id));
+  const group = conversationGroup(c);
+  // Needs you and Working rows add a one-line preview; Recent rows are title and time.
+  const state =
+    group === 'Needs you'
+      ? 'is-needs'
+      : group === 'Working'
+        ? 'is-working'
+        : c.status === 'cant-open'
+          ? 'is-cant-open'
+          : 'is-idle';
   return (
-    <div className={`st-row ${active ? 'is-active' : ''}`}>
+    <div className={`st-row ${state} ${active ? 'is-active' : ''}`}>
       {renaming ? (
         <EditableTitle
           id={c.id}
@@ -400,46 +465,47 @@ function ListRow({
           onDoubleClick={() => setRenaming(true)}
           aria-current={active}
         >
-          <span className="st-row-title">
-            <StatusDot status={c.status} />
-            {c.needsApproval && (
-              <span className="st-needs-you" title="Needs you">
-                <span className="visually-hidden">Needs you</span>
-              </span>
-            )}
-            {c.title}
+          <span className="st-row-top">
+            <span className="st-row-ind" aria-hidden />
+            <span className="st-row-title">
+              <RowState c={c} />
+              {c.title}
+            </span>
+            <span className="st-row-time">{relativeTime(c.lastActiveAt)}</span>
           </span>
-          <span className="st-row-preview">{c.preview ?? 'No messages yet'}</span>
-          <span className="st-row-time">{relativeTime(c.lastActiveAt)}</span>
+          {group !== 'Recent' && (
+            <span className="st-row-preview">{c.preview ?? 'No messages yet'}</span>
+          )}
         </button>
       )}
       <div className="st-row-tools">
-        <button type="button" title="Rename" onClick={() => setRenaming(true)}>
-          ✎
+        <button type="button" title="Rename" aria-label="Rename" onClick={() => setRenaming(true)}>
+          <Icon name="pencil" />
         </button>
         <button
           type="button"
           title="Delete"
+          aria-label={del.armed ? undefined : 'Delete'}
           className={del.armed ? 'is-armed' : ''}
           onClick={del.press}
         >
-          {del.armed ? 'Delete?' : '🗑'}
+          {del.armed ? 'Delete?' : <Icon name="trash" />}
         </button>
       </div>
     </div>
   );
 }
 
-function StatusDot({ status }: { status: ConversationSummary['status'] }) {
-  if (status === 'idle') return null;
-  return (
-    <span
-      className={`st-dot st-dot-${status}`}
-      title={status === 'working' ? 'Working' : "Can't open"}
-    >
-      <span className="visually-hidden">{status === 'working' ? 'Working: ' : "Can't open: "}</span>
-    </span>
-  );
+/** What the row's dot means, for screen readers (the dot itself is decorative). */
+function RowState({ c }: { c: ConversationSummary }) {
+  const text = c.needsApproval
+    ? 'Needs you: '
+    : c.status === 'working'
+      ? 'Working: '
+      : c.status === 'cant-open'
+        ? "Can't open: "
+        : '';
+  return text ? <span className="visually-hidden">{text}</span> : null;
 }
 
 function Welcome({
@@ -460,6 +526,9 @@ function Welcome({
       </header>
       <SetupBanners status={setupStatus} agentName={agentName} />
       <div className="st-welcome">
+        <div className="st-empty-mark" aria-hidden>
+          {agentName.charAt(0)}
+        </div>
         <h1>What should {agentName} work on?</h1>
         <p>
           {real
@@ -467,6 +536,7 @@ function Welcome({
             : 'Connect an AI service to start chatting: use the account menu at the bottom left.'}
         </p>
         <button type="button" className="st-primary" onClick={onNew}>
+          <Icon name="pencil" />
           Start a conversation
         </button>
       </div>
@@ -476,6 +546,9 @@ function Welcome({
 
 function Chat({
   c,
+  theme,
+  onTheme,
+  onNew,
   settings,
   setupStatus,
   onDeleted,
@@ -485,6 +558,9 @@ function Chat({
   onModels,
 }: {
   c: ConversationSummary;
+  theme: 'light' | 'dark';
+  onTheme: (theme: PaperTheme) => void;
+  onNew: () => void;
   settings: AppSettings | undefined;
   setupStatus: SetupState | undefined;
   onDeleted: () => void;
@@ -512,6 +588,7 @@ function Chat({
   const modelUnavailable = Boolean(settings && !settings.models.includes(c.model));
   const agentName = settings?.agentName ?? 'Alex';
   const modelName = models.find((model) => model.id === c.model)?.label ?? c.model;
+  const waiting = state.approvals.length > 0;
   const status = state.approvals.length
     ? `${agentName} is waiting for your approval`
     : state.live.steps.some((step) => step.status === 'running')
@@ -524,60 +601,79 @@ function Chat({
     <div className="st-chat">
       <header className="st-header">
         <SidebarToggle />
-        <EditableTitle id={c.id} title={c.title} className="st-title" />
-        <div className="st-header-tools">
+        <div className="st-head-text">
+          <EditableTitle id={c.id} title={c.title} className="st-title" />
+          <div className="st-head-meta">
+            <SandboxChip
+              id={c.id}
+              agentName={agentName}
+              sandbox={state.sandbox}
+              stepRunning={state.live.steps.some((step) => step.status === 'running')}
+            />
+            {settings && (
+              <span
+                className="st-meta-chip st-spend"
+                title={`Spending limits: ${money(settings.budget.conversationCapUsd)} per conversation, ${money(settings.budget.dailyCapUsd)} per day`}
+              >
+                {money(c.spentUsd ?? 0)} <span>of {money(settings.budget.conversationCapUsd)}</span>
+              </span>
+            )}
+            {waiting && (
+              <span className="st-meta-chip st-meta-needs">
+                <span className="st-dot st-dot-needs" aria-hidden />
+                Needs you
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="st-head-actions">
           <button
             ref={sharedButton}
             type="button"
-            className="st-ghost st-shared-trigger"
+            className="st-ghost st-sm st-shared-trigger"
             aria-expanded={sharedOpen}
             aria-controls={sharedOpen ? sharedId : undefined}
+            title={`Files in ${agentName}’s computer`}
             onClick={() => setSharedOpen(!sharedOpen)}
           >
-            <ShareIcon kind="folder" />
+            <Icon name="tray" />
             Shared
-            {sharedOpen && shared.listing?.entries.length
-              ? ` · ${shared.listing.entries.length}`
-              : ''}
+            {sharedOpen && shared.listing?.entries.length ? (
+              <span className="st-count">{shared.listing.entries.length}</span>
+            ) : null}
           </button>
-          <SandboxChip
-            id={c.id}
-            sandbox={state.sandbox}
-            stepRunning={state.live.steps.some((step) => step.status === 'running')}
-          />
-          {settings && (
-            <span
-              className="st-spend"
-              title={`Spending limits: ${money(settings.budget.conversationCapUsd)} per conversation, ${money(settings.budget.dailyCapUsd)} per day`}
-            >
-              {money(c.spentUsd ?? 0)} of {money(settings.budget.conversationCapUsd)}
-            </span>
-          )}
           {/* Only when there's a choice: with the real model, it's the one offered (Q1). */}
           {(settings?.models.length ?? 0) > 1 && (
             <button
               type="button"
-              className="st-ghost"
+              className="st-ghost st-sm"
               aria-label={`Model: ${modelName}`}
               aria-haspopup="dialog"
               disabled={running}
               title={running ? 'Change the model after this answer' : 'Choose a model'}
               onClick={onModels}
             >
-              {modelName} <span aria-hidden>⌄</span>
+              {modelName} <Icon name="chevDown" size={14} />
             </button>
           )}
+          <ThemeButton theme={theme} onTheme={onTheme} />
+          <button type="button" className="st-ghost st-sm st-hide-narrow" onClick={onNew}>
+            <Icon name="pencil" />
+            New conversation
+          </button>
           <HeaderMenu>
             <button
               type="button"
-              className={`st-ghost ${del.armed ? 'is-armed' : ''}`}
+              className={`st-quiet st-sm ${del.armed ? 'st-danger' : ''}`}
               onClick={del.press}
             >
+              <Icon name="trash" />
               {del.armed ? 'Click again to delete' : 'Delete'}
             </button>
           </HeaderMenu>
         </div>
       </header>
+      <SandboxNotice sandbox={state.sandbox} />
       <SetupBanners
         status={setupStatus}
         agentName={agentName}
@@ -588,7 +684,7 @@ function Chat({
         <div className="st-banner" role="status">
           This conversation’s model is no longer available.{' '}
           <button
-            className="st-ghost"
+            className="st-ghost st-sm"
             disabled={running}
             onClick={() => void actions.setModel(c.id, settings.defaultModel)}
           >
@@ -602,7 +698,10 @@ function Chat({
       )}
       {state.connection === 'outdated' && (
         <div className="st-banner">
-          Annex was updated. <button onClick={() => window.location.reload()}>Reload</button>
+          Annex was updated.{' '}
+          <button className="st-ghost st-sm" onClick={() => window.location.reload()}>
+            Reload
+          </button>
         </div>
       )}
       <div className="st-chat-body">
@@ -617,6 +716,7 @@ function Chat({
           agentName={agentName}
           modelName={modelName}
           status={status}
+          waiting={waiting}
           noProvider={noProvider}
         />
         {sharedOpen && (
@@ -659,8 +759,32 @@ function HeaderMenu({ children }: { children: ReactNode }) {
         event.currentTarget.querySelector('summary')?.focus();
       }}
     >
-      <summary aria-label="Conversation actions">⋯</summary>
+      <summary className="st-icon-btn" aria-label="Conversation actions">
+        <Icon name="dots" />
+      </summary>
       <div className="st-menu-popover">{children}</div>
     </details>
+  );
+}
+
+/** The header's light/dark button: switches away from what you see now. */
+function ThemeButton({
+  theme,
+  onTheme,
+}: {
+  theme: 'light' | 'dark';
+  onTheme: (theme: PaperTheme) => void;
+}) {
+  const label = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+  return (
+    <button
+      type="button"
+      className="st-icon-btn"
+      aria-label={label}
+      title={label}
+      onClick={() => onTheme(theme === 'dark' ? 'light' : 'dark')}
+    >
+      <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+    </button>
   );
 }

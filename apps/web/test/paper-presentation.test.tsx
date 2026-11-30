@@ -90,19 +90,29 @@ test('dark tokens are the same whether chosen by the switch or by the system', a
   expect(systemDark).toEqual(dark);
 });
 
-test('Paper text, small labels and filled buttons meet WCAG AA in both themes', async () => {
+test('Inset text, small labels and filled buttons meet WCAG AA in both themes', async () => {
   const { light, dark } = tokenBlocks(await studioCss());
   for (const tokens of [light, dark]) {
-    for (const foreground of ['text', 'muted', 'faint'])
-      for (const background of ['bg', 'panel', 'surface', 'bubble', 'warn-soft', 'line-soft'])
+    // Body text, secondary text and small grey labels on every surface they sit on.
+    for (const foreground of ['text', 'text-2', 'muted', 'faint'])
+      for (const background of ['card', 'win', 'hover-card', 'hover', 'active', 'bubble', 'code'])
         expect(contrast(tokens[foreground], tokens[background])).toBeGreaterThanOrEqual(4.5);
-    // Accent text (links, step labels) and error text on the page and cards.
-    for (const foreground of ['accent', 'danger'])
-      for (const background of ['bg', 'panel', 'surface'])
+    // Coloured text: "needs you" (ember), done (green) and errors (red), on the page and their tints.
+    for (const [foreground, tint] of [
+      ['ember-text', 'ember-soft'],
+      ['ok-text', 'ok-soft'],
+      ['danger-text', 'danger-soft'],
+    ] as const)
+      for (const background of ['card', 'win', tint])
         expect(contrast(tokens[foreground], tokens[background])).toBeGreaterThanOrEqual(4.5);
-    // Filled buttons: the primary button (bg on text) and the armed Delete (bg on danger).
-    expect(contrast(tokens.bg, tokens.text)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(tokens.bg, tokens.danger)).toBeGreaterThanOrEqual(4.5);
+    // Filled buttons: ink (Send, Approve once) and red (an armed Delete) carry text; the ember
+    // Stop button only shows a square, so it needs 3:1 like other non-text shapes.
+    expect(contrast(tokens['on-ink'], tokens.text)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens['on-ember'], tokens.ember)).toBeGreaterThanOrEqual(3);
+    expect(contrast(tokens['on-danger'], tokens.danger)).toBeGreaterThanOrEqual(4.5);
+    // The focus ring stands out from the sheet and the window (WCAG 1.4.11, 3:1).
+    for (const background of ['card', 'win'])
+      expect(contrast(tokens.ring, tokens[background])).toBeGreaterThanOrEqual(3);
   }
 });
 

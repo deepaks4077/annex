@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useSyncExternalStore, useState } from 'react';
 
 export type PaperTheme = 'system' | 'light' | 'dark';
 export const PAPER_THEME_STORAGE_KEY = 'alexagent.studio.paper-theme';
@@ -45,4 +45,32 @@ export function usePaperTheme() {
     setTheme(writePaperTheme(nextPaperTheme(theme)));
   }
   return { theme, cycleTheme, chooseTheme };
+}
+
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+function systemPrefersDark(): boolean {
+  try {
+    return window.matchMedia(DARK_QUERY).matches;
+  } catch {
+    return false;
+  }
+}
+function subscribeToSystemTheme(onChange: () => void): () => void {
+  try {
+    const query = window.matchMedia(DARK_QUERY);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  } catch {
+    return () => undefined;
+  }
+}
+
+/** What the page shows: System follows the Mac's setting (the header's light/dark button). */
+export function resolvePaperTheme(theme: PaperTheme, systemDark: boolean): 'light' | 'dark' {
+  return theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
+}
+
+export function useResolvedTheme(theme: PaperTheme): 'light' | 'dark' {
+  const systemDark = useSyncExternalStore(subscribeToSystemTheme, systemPrefersDark, () => false);
+  return resolvePaperTheme(theme, systemDark);
 }

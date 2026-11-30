@@ -9,6 +9,19 @@ import {
   toolPresentation,
   type ActivityStep,
 } from './activity.ts';
+import { Icon, type IconName } from './Icon.tsx';
+
+/** The Inset look draws each tool's icon (activity.ts names it with a character) as a line icon. */
+const TOOL_ICONS: Record<string, IconName> = {
+  '⇩': 'download',
+  '🔍': 'globe',
+  '✎': 'pencil',
+  '📄': 'file',
+  '›_': 'terminal',
+};
+function ToolIcon({ tool }: { tool: string }) {
+  return <Icon name={TOOL_ICONS[toolPresentation(tool).icon] ?? 'terminal'} />;
+}
 
 /** CSS contract: st-activity with is-open/is-live; summary, icons, label,
  * failed, chevron and steps suffixes. Rows retain st-step classes, adding details. */
@@ -43,7 +56,7 @@ export function ActivityLine({
         <span className="st-activity-icons" aria-hidden="true">
           {steps.slice(0, MAX_ICONS).map((step) => (
             <span key={step.toolCallId} className="st-activity-icon">
-              {toolPresentation(step.tool).icon}
+              <ToolIcon tool={step.tool} />
             </span>
           ))}
         </span>
@@ -51,8 +64,9 @@ export function ActivityLine({
         {summary.failed > 0 && (
           <span className="st-activity-failed"> · {summary.failed} failed</span>
         )}
+        {current.busy && <span className="st-spin" aria-hidden="true" />}
         <span className="st-activity-chevron" aria-hidden="true">
-          ›
+          <Icon name="chev" />
         </span>
       </button>
       <div id={id} className="st-activity-steps" hidden={!current.open}>
@@ -89,7 +103,10 @@ export function StepCard({ step }: { step: ActivityStep }) {
   const id = useId();
   const tool = toolPresentation(step.tool);
   return (
-    <div className={`st-step${running ? ' is-live' : ''}`} aria-busy={running}>
+    <div
+      className={`st-step${running ? ' is-live' : ''}${bad ? ' is-failed' : ''}`}
+      aria-busy={running}
+    >
       <button
         type="button"
         className="st-step-head"
@@ -98,19 +115,31 @@ export function StepCard({ step }: { step: ActivityStep }) {
         onClick={() => setExpanded(!expanded)}
       >
         <span className="st-step-mark" aria-hidden="true">
-          {step.status === 'ok' ? '✓' : tool.icon}
+          {running ? (
+            <span className="st-spin" />
+          ) : step.status === 'ok' ? (
+            <Icon name="check" />
+          ) : bad ? (
+            <Icon name="x" />
+          ) : (
+            <Icon name="info" />
+          )}
         </span>
-        <span className="st-step-what">
-          <span className="st-step-tool" title={step.tool}>
-            {running ? tool.doing : tool.done}
-          </span>{' '}
-          <code className="st-step-command">{stepTarget(step)}</code>
+        <span className="st-step-tool-icon" aria-hidden="true">
+          <ToolIcon tool={step.tool} />
         </span>
+        <span className="st-step-tool" title={step.tool}>
+          {running ? tool.doing : tool.done}
+        </span>{' '}
+        <code className="st-step-command">{stepTarget(step)}</code>
         {step.status === 'ok' ? (
           <span className="visually-hidden">{STEP_STATUS.ok}</span>
         ) : (
           <span className={`st-tag${bad ? ' st-tag-error' : ''}`}>{STEP_STATUS[step.status]}</span>
         )}
+        <span className="st-step-chevron" aria-hidden="true">
+          <Icon name="chevDown" />
+        </span>
       </button>
       {step.notice && <p className="st-step-notice">{step.notice}</p>}
       <div id={id} className="st-step-details" hidden={!expanded}>

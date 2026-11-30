@@ -9,7 +9,7 @@ import type {
 import { ApiFailure } from '../../api.ts';
 import { formatSize, relativeTime } from '../../shared/format.ts';
 import { macAccessDenied, macFiles } from '../../state/mac-files.ts';
-import { ShareIcon } from './ShareIcon.tsx';
+import { Icon } from './Icon.tsx';
 
 export const SHARE_LABEL = 'Share a folder or file';
 
@@ -169,9 +169,6 @@ export function ShareDialog({
       }}
     >
       <header className="st-share-heading">
-        <span className="st-share-heading-icon">
-          <ShareIcon kind="share" />
-        </span>
         <div>
           <h2 id={titleId}>{SHARE_LABEL}</h2>
           <p>
@@ -180,34 +177,36 @@ export function ShareDialog({
         </div>
         <button
           type="button"
-          className="st-share-close"
+          className="st-share-close st-icon-btn"
           aria-label="Close Share window"
           onClick={onClose}
         >
-          ✕
+          <Icon name="x" />
         </button>
       </header>
-      <div className="st-share-search">
-        <ShareIcon kind="search" />
-        <input
-          ref={search}
-          type="search"
-          aria-label="Search, or paste a path"
-          placeholder="Search, or paste a path…"
-          value={input}
-          onChange={(event) => {
-            setSelection(undefined);
-            setInput(event.target.value);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              event.stopPropagation();
-            }
-          }}
-        />
+      <div className="st-share-bar">
+        {listing?.path && <ShareBreadcrumbs listing={listing} onGo={go} />}
+        <div className="st-share-search">
+          <Icon name="search" />
+          <input
+            ref={search}
+            type="search"
+            aria-label="Search, or paste a path"
+            placeholder="Search, or paste a path…"
+            value={input}
+            onChange={(event) => {
+              setSelection(undefined);
+              setInput(event.target.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }}
+          />
+        </div>
       </div>
-      {listing?.path && <ShareBreadcrumbs listing={listing} onGo={go} />}
       <div className="st-share-list">
         {page === null && (
           <p className="st-share-status" role="status">
@@ -294,7 +293,7 @@ export function ShareDialog({
           </p>
         )}
         {(denied.length > 0 || page?.kind === 'error') && (
-          <button type="button" className="st-ghost st-share-retry" onClick={retry}>
+          <button type="button" className="st-ghost st-sm st-share-retry" onClick={retry}>
             Try again
           </button>
         )}
@@ -306,7 +305,7 @@ export function ShareDialog({
       )}
       <footer className="st-share-footer">
         <span>Folders and single files. Share more by opening this again.</span>
-        <button type="button" className="st-ghost" onClick={onClose}>
+        <button type="button" className="st-quiet" onClick={onClose}>
           Cancel
         </button>
         <button
@@ -341,11 +340,11 @@ function ShareBreadcrumbs({
     <nav className="st-share-breadcrumbs" aria-label="Current folder">
       <button
         type="button"
-        className="st-ghost"
+        className="st-icon-btn st-share-back"
         aria-label="Back"
         onClick={() => onGo({ path: listing.parent })}
       >
-        ‹
+        <Icon name="back" />
       </button>
       {home ? (
         parts.map((part, index) => {
@@ -405,7 +404,12 @@ function ShareRow({
         aria-pressed={selected}
         onClick={onSelect}
       >
-        <ShareIcon kind={entry.canShare ? entry.kind : 'lock'} />
+        <span className="st-share-check" aria-hidden="true">
+          <Icon name={entry.canShare ? 'check' : 'lock'} size={13} />
+        </span>
+        <span className="st-share-kind" aria-hidden="true">
+          <Icon name={entry.kind === 'folder' ? 'folder' : 'file'} />
+        </span>
         <span className="st-share-row-text">
           <span>
             {pastedPath && entry.kind === 'folder' ? (
@@ -421,11 +425,6 @@ function ShareRow({
             <small>Can’t be shared{entry.refused ? `: ${entry.refused}` : ''}</small>
           )}
         </span>
-        {selected && (
-          <span className="st-share-tick" aria-hidden="true">
-            ✓
-          </span>
-        )}
       </button>
       {entry.canBrowse && (
         <button
@@ -434,7 +433,7 @@ function ShareRow({
           aria-label={`Open ${entry.name}`}
           onClick={onOpen}
         >
-          ›
+          <Icon name="chev" />
         </button>
       )}
     </li>

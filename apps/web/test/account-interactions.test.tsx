@@ -170,7 +170,7 @@ test('account arrows wrap, Home/End move focus, Escape restores trigger, and dis
     container.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)'),
   );
   expect(document.activeElement).toBe(required(items[0]));
-  expect(items[0]?.textContent).toContain('Model:');
+  expect(items[0]?.textContent).toMatch(/^Model/);
   await key(required(document.activeElement), 'ArrowDown');
   expect(document.activeElement).toBe(required(items[1]));
   await key(required(document.activeElement), 'End');

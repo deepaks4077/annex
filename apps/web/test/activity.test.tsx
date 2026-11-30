@@ -215,14 +215,14 @@ describe('activity rows match the mock-up', () => {
   });
   test('a finished step shows a check and a past-tense verb; others keep their status tag', () => {
     const done = renderToStaticMarkup(<StepCard step={step('one')} />);
-    expect(done).toContain('✓');
+    expect(done).toContain('st-icon-check');
     expect(done).toContain('Ran');
     expect(done).toContain('<span class="visually-hidden">Done</span>');
     expect(done).not.toContain('st-tag');
     const running = renderToStaticMarkup(<StepCard step={step('one', 'running')} />);
     expect(running).toContain('Running<');
     expect(running).toContain('class="st-tag">Running…');
-    expect(running).not.toContain('✓');
+    expect(running).not.toContain('st-icon-check');
   });
   test('a multi-line or long command is also shown whole, as text, in the opened row', () => {
     const script = 'python3 -c "\nprint(1)\n<b>x</b>"';

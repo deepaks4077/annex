@@ -16,6 +16,7 @@ import type { PaperTheme } from './paper-theme.ts';
 import { SidebarToggle } from './SidebarLayout.tsx';
 import { RELEASE_LINKS } from '../../release-links.ts';
 import { RemoveDataDialog } from './RemoveDataDialog.tsx';
+import { Icon, type IconName } from './Icon.tsx';
 
 export type SettingsChange = {
   agentName?: string;
@@ -53,14 +54,14 @@ export type SettingsScreenProps = {
   onDone: () => void;
   onRemoveAll?: (() => Promise<void>) | undefined;
 };
-const sections: [SettingsSection, string][] = [
-  ['ai', 'AI service'],
-  ['web', 'Web search'],
-  ['spending', 'Spending'],
-  ['assistant', 'Your assistant'],
-  ['computer', 'Alex’s computer'],
-  ['appearance', 'Appearance'],
-  ['about', 'About'],
+const sections: [SettingsSection, string, IconName][] = [
+  ['ai', 'AI service', 'sparkle'],
+  ['web', 'Web search', 'globe'],
+  ['spending', 'Spending', 'coin'],
+  ['assistant', 'Your assistant', 'chat'],
+  ['computer', 'Alex’s computer', 'laptop'],
+  ['appearance', 'Appearance', 'sun'],
+  ['about', 'About', 'info'],
 ];
 export function SettingsScreen(props: SettingsScreenProps) {
   const root = useRef<HTMLDivElement>(null);
@@ -68,6 +69,13 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [removeOpen, setRemoveOpen] = useState(false);
+  // The section in view, shown in the list on the left (follows clicks and scrolling).
+  const [current, setCurrent] = useState<SettingsSection>(props.section);
+  const [asked, setAsked] = useState<SettingsSection>(props.section);
+  if (asked !== props.section) {
+    setAsked(props.section);
+    setCurrent(props.section);
+  }
   useEffect(() => {
     root.current
       ?.querySelector<HTMLElement>(`#settings-${props.section}`)
@@ -104,33 +112,54 @@ export function SettingsScreen(props: SettingsScreenProps) {
   };
   return (
     <div className="st-settings-screen" ref={root}>
-      <header className="st-header">
-        <SidebarToggle />
-        <h1 className="st-title">Settings</h1>
-        <button className="st-ghost" onClick={props.onDone}>
-          Done
-        </button>
-      </header>
-      <div className="st-settings-body">
-        <nav className="st-settings-nav" aria-label="Settings sections">
-          {sections.map(([id, label]) => (
-            <a
-              key={id}
-              href={`#settings-${id}`}
-              onClick={(event) => {
-                // Conversation navigation owns the URL hash; section jumps must preserve it.
-                event.preventDefault();
-                root.current
-                  ?.querySelector<HTMLElement>(`#settings-${id}`)
-                  ?.scrollIntoView({ block: 'start' });
-                root.current?.querySelector<HTMLElement>(`#settings-${id} h2`)?.focus();
-              }}
-            >
-              {label}
-            </a>
-          ))}
-        </nav>
-        <div className="st-settings-content">
+      <nav className="st-settings-nav" aria-label="Settings sections">
+        <span className="st-settings-nav-title" aria-hidden>
+          Settings
+        </span>
+        {sections.map(([id, label, icon]) => (
+          <a
+            key={id}
+            href={`#settings-${id}`}
+            aria-current={current === id ? 'location' : undefined}
+            onClick={(event) => {
+              // Conversation navigation owns the URL hash; section jumps must preserve it.
+              event.preventDefault();
+              setCurrent(id);
+              root.current
+                ?.querySelector<HTMLElement>(`#settings-${id}`)
+                ?.scrollIntoView({ block: 'start' });
+              root.current?.querySelector<HTMLElement>(`#settings-${id} h2`)?.focus();
+            }}
+          >
+            <Icon name={icon} />
+            {label}
+          </a>
+        ))}
+      </nav>
+      <div className="st-settings-main">
+        <header className="st-header">
+          <SidebarToggle />
+          <h1 className="st-title">Settings</h1>
+          <button className="st-ghost st-sm" onClick={props.onDone}>
+            Done
+          </button>
+        </header>
+        <div
+          className="st-settings-content"
+          onScroll={(event) => {
+            const box = event.currentTarget;
+            const top = box.getBoundingClientRect().top + 48;
+            let seen: SettingsSection = 'ai';
+            for (const [id] of sections) {
+              const section = box.querySelector(`#settings-${id}`);
+              if (section && section.getBoundingClientRect().top <= top) seen = id;
+            }
+            // At the very bottom, the last sections can't scroll to the top: pick the last one.
+            if (box.scrollTop + box.clientHeight >= box.scrollHeight - 2)
+              seen = sections[sections.length - 1]?.[0] ?? seen;
+            setCurrent(seen);
+          }}
+        >
           {notice && (
             <p className="st-settings-notice" role="status">
               {notice}
@@ -351,7 +380,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                     : `${(props.computer.diskBytes / 1_000_000_000).toFixed(2)} GB`}
                 </dd>
               </dl>
-              <button className="st-ghost" onClick={() => requestSetup('sandbox')}>
+              <button className="st-ghost st-sm" onClick={() => requestSetup('sandbox')}>
                 Prepare again
               </button>
               <p className="st-account-muted">
@@ -405,14 +434,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 <dd>Apache 2.0</dd>
                 <dt>Setup</dt>
                 <dd>
-                  <button className="st-ghost" onClick={() => requestSetup('start')}>
+                  <button className="st-ghost st-sm" onClick={() => requestSetup('start')}>
                     Run setup again
                   </button>
                   <small>Keeps your conversations.</small>
                 </dd>
                 <dt>Privacy</dt>
                 <dd>
-                  <button className="st-ghost" onClick={props.onPrivacy}>
+                  <button className="st-ghost st-sm" onClick={props.onPrivacy}>
                     What Annex stores, and what it sends
                   </button>
                 </dd>
@@ -428,7 +457,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 folders aren’t touched.
               </p>
               <button
-                className="st-ghost st-account-danger"
+                className="st-danger st-sm"
                 disabled={!props.onRemoveAll}
                 onClick={() => setRemoveOpen(true)}
               >
@@ -506,7 +535,7 @@ function SavedField({
       {locked ? (
         <EnvironmentNotice />
       ) : (
-        <button className="st-ghost" type="submit" disabled={busy || draft === value}>
+        <button className="st-ghost st-sm" type="submit" disabled={busy || draft === value}>
           Save
         </button>
       )}
@@ -558,12 +587,12 @@ function ServiceCard({
       </div>
       <div className="st-account-actions">
         {card.last4 && (
-          <button className="st-ghost" disabled={busy} onClick={() => onTest(service)}>
+          <button className="st-ghost st-sm" disabled={busy} onClick={() => onTest(service)}>
             Test again
           </button>
         )}
         <button
-          className="st-ghost"
+          className="st-ghost st-sm"
           disabled={busy || card.setByEnvironment}
           onClick={() => onKey(service)}
         >
@@ -571,7 +600,7 @@ function ServiceCard({
         </button>
         {card.last4 && (
           <button
-            className="st-ghost st-account-danger"
+            className={`st-sm ${removing ? 'st-danger' : 'st-quiet st-account-danger'}`}
             disabled={busy || card.setByEnvironment}
             onClick={() => {
               if (removing) {
@@ -588,7 +617,7 @@ function ServiceCard({
       {removing && (
         <p className="st-account-muted">
           Removes the key from the Keychain. Your conversations are kept.{' '}
-          <button className="st-ghost" onClick={() => setRemoving(false)}>
+          <button className="st-quiet st-sm" onClick={() => setRemoving(false)}>
             Cancel
           </button>
         </p>

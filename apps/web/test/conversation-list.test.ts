@@ -1,14 +1,25 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  conversationGroup,
   filterConversations,
   groupConversations,
   isConversationSearchShortcut,
 } from '../src/candidates/studio/conversation-list.ts';
 
-const at = (id: string, year: number, month: number, day: number, hour = 0, minute = 0) => ({
+type Row = {
+  id: string;
+  lastActiveAt: string;
+  status: 'idle' | 'working' | 'cant-open';
+  needsApproval?: boolean;
+};
+const row = (id: string, minute: number, extra: Partial<Row> = {}): Row => ({
   id,
-  lastActiveAt: new Date(year, month - 1, day, hour, minute).toISOString(),
+  lastActiveAt: new Date(2026, 10, 30, 14, minute).toISOString(),
+  status: 'idle',
+  ...extra,
 });
+const labels = (rows: readonly Row[]) =>
+  groupConversations(rows).map((group) => [group.label, group.conversations.map(({ id }) => id)]);
 
 describe('Paper conversation search', () => {
   const conversations = [
@@ -40,52 +51,76 @@ describe('Paper conversation search', () => {
   });
 });
 
-describe('Paper local calendar groups', () => {
-  test('midnight changes groups, without waiting for 24 elapsed hours', () => {
-    const items = [at('late', 2026, 11, 11, 23, 59), at('midnight', 2026, 11, 12)] as const;
-    expect(groupConversations(items, new Date(2026, 10, 12, 0, 1))).toEqual([
-      { label: 'Today', conversations: [items[1]] },
-      { label: 'Yesterday', conversations: [items[0]] },
+describe('Inset groups: Needs you, Working, Recent (ui-inset.md IN3)', () => {
+  test('a waiting approval is Needs you, a running answer is Working, everything else Recent', () => {
+    expect(conversationGroup(row('a', 0, { needsApproval: true }))).toBe('Needs you');
+    expect(conversationGroup(row('b', 0, { status: 'working' }))).toBe('Working');
+    expect(conversationGroup(row('c', 0))).toBe('Recent');
+    expect(conversationGroup(row('d', 0, { needsApproval: false }))).toBe('Recent');
+    // A conversation that can't open is not working: it stays in Recent, with its own dot.
+    expect(conversationGroup(row('e', 0, { status: 'cant-open' }))).toBe('Recent');
+    // A run waiting for your approval is still "working" on the server; it needs you first.
+    expect(conversationGroup(row('f', 0, { status: 'working', needsApproval: true }))).toBe(
+      'Needs you',
+    );
+  });
+
+  test('groups come in a fixed order, newest first inside each, and empty groups are left out', () => {
+    const rows = [
+      row('old-idle', 1),
+      row('new-working', 9, { status: 'working' }),
+      row('new-idle', 8),
+      row('waiting', 2, { needsApproval: true }),
+      row('old-working', 3, { status: 'working' }),
+    ];
+    expect(labels(rows)).toEqual([
+      ['Needs you', ['waiting']],
+      ['Working', ['new-working', 'old-working']],
+      ['Recent', ['new-idle', 'old-idle']],
     ]);
-    expect(groupConversations([items[0]], new Date(2026, 10, 11, 23, 59))[0]?.label).toBe('Today');
-  });
-  test('Monday is the week boundary, while Yesterday has priority', () => {
-    const sunday = at('sunday', 2026, 11, 8, 23, 59);
-    const monday = at('monday', 2026, 11, 9);
-    const tuesday = at('tuesday', 2026, 11, 10);
-    expect(groupConversations([sunday, monday, tuesday], new Date(2026, 10, 11))).toEqual([
-      { label: 'Yesterday', conversations: [tuesday] },
-      { label: 'This week', conversations: [monday] },
-      { label: 'Older', conversations: [sunday] },
-    ]);
-    expect(groupConversations([sunday], new Date(2026, 10, 9))[0]?.label).toBe('Yesterday');
-    expect(groupConversations([sunday], new Date(2026, 10, 10))[0]?.label).toBe('Older');
-  });
-  test('year and month rollover use local dates', () => {
-    const lastYear = at('last-year', 2025, 12, 31, 23, 59);
-    expect(groupConversations([lastYear], new Date(2026, 0, 1))[0]?.label).toBe('Yesterday');
-    const lastMonth = at('last-month', 2026, 10, 31, 23, 59);
-    expect(groupConversations([lastMonth], new Date(2026, 10, 1))[0]?.label).toBe('Yesterday');
-  });
-  test('DST transition days use calendar midnights rather than 24-hour subtraction', () => {
-    // Run this file with TZ=America/New_York as well as UTC to exercise DST.
-    for (const [month, day] of [
-      [3, 8],
-      [11, 1],
-    ] as const) {
-      const yesterday = at('previous-midnight', 2026, month, day);
-      expect(
-        groupConversations([yesterday], new Date(2026, month - 1, day + 1, 0, 1))[0]?.label,
-      ).toBe('Yesterday');
-    }
-  });
-  test('omits empty groups, retains input order and references, and tolerates invalid times', () => {
-    const items = [at('b', 2026, 11, 12, 9), at('a', 2026, 11, 12, 8)];
-    const groups = groupConversations(items, new Date(2026, 10, 12, 10));
-    expect(groups).toEqual([{ label: 'Today', conversations: items }]);
-    expect(groups[0]?.conversations[0]).toBe(items[0]);
-    expect(items.map(({ id }) => id)).toEqual(['b', 'a']);
+    expect(labels([row('only', 1)])).toEqual([['Recent', ['only']]]);
     expect(groupConversations([])).toEqual([]);
-    expect(groupConversations([{ lastActiveAt: 'invalid' }])[0]?.label).toBe('Older');
+  });
+
+  test('a conversation moves to Working when its approval is decided, then to Recent when the run ends', () => {
+    const other = row('other', 5);
+    const waiting = row('task', 1, { status: 'working', needsApproval: true });
+    expect(labels([other, waiting])).toEqual([
+      ['Needs you', ['task']],
+      ['Recent', ['other']],
+    ]);
+    // Approved (or declined): the server clears needsApproval while the run goes on.
+    const decided = { ...waiting, needsApproval: false };
+    expect(labels([other, decided])).toEqual([
+      ['Working', ['task']],
+      ['Recent', ['other']],
+    ]);
+    // The run ends: the answer is saved, so it is also the newest conversation.
+    const finished = {
+      ...decided,
+      status: 'idle' as const,
+      lastActiveAt: row('x', 9).lastActiveAt,
+    };
+    expect(labels([other, finished])).toEqual([['Recent', ['task', 'other']]]);
+  });
+
+  test('a run that starts moves a Recent conversation to Working, and Stop moves it back', () => {
+    const idle = row('task', 1);
+    expect(labels([idle])).toEqual([['Recent', ['task']]]);
+    expect(labels([{ ...idle, status: 'working' }])).toEqual([['Working', ['task']]]);
+    expect(labels([{ ...idle, status: 'idle' }])).toEqual([['Recent', ['task']]]);
+  });
+
+  test('keeps the input objects, does not change the input, and puts invalid times last', () => {
+    const rows = [row('a', 1), row('b', 2), { ...row('bad', 3), lastActiveAt: 'invalid' }];
+    const groups = groupConversations(rows);
+    expect(groups[0]?.conversations.map(({ id }) => id)).toEqual(['b', 'a', 'bad']);
+    expect(groups[0]?.conversations[1]).toBe(rows[0]);
+    expect(rows.map(({ id }) => id)).toEqual(['a', 'b', 'bad']);
+  });
+
+  test('equal times keep the order they came in', () => {
+    const same = [row('first', 4), row('second', 4), row('third', 4)];
+    expect(labels(same)).toEqual([['Recent', ['first', 'second', 'third']]]);
   });
 });

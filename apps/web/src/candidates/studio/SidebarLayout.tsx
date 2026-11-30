@@ -12,28 +12,41 @@ import {
   type ReactNode,
 } from 'react';
 import { SIDEBAR_DEFAULT_PX, SIDEBAR_MIN_PX, sidebarSize } from './sidebar-size.ts';
+import { Icon } from './Icon.tsx';
 import { isConversationSearchShortcut } from './conversation-list.ts';
 import type { PaperTheme } from './paper-theme.ts';
 
 const STORAGE_KEY = 'alexagent.studio.sidebar';
 const STEP_PX = 16;
 
-type Preference = { width: number; collapsed: boolean };
+/** `width: null` means the Inset default, which depends on the window. */
+type Preference = { width: number | null; collapsed: boolean };
+/** 268 px, or 240 px in windows under 1180 px. */
+const INSET_WIDTH_PX = 268;
+const INSET_NARROW_WIDTH_PX = 240;
+const INSET_NARROW_WINDOW_PX = 1180;
+export function defaultSidebarWidth(windowWidth: number): number {
+  return windowWidth < INSET_NARROW_WINDOW_PX ? INSET_NARROW_WIDTH_PX : INSET_WIDTH_PX;
+}
 function loadPreference(): Preference {
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
     if (saved && typeof saved === 'object' && 'width' in saved && 'collapsed' in saved) {
       if (
-        typeof saved.width === 'number' &&
-        Number.isFinite(saved.width) &&
+        (saved.width === null ||
+          (typeof saved.width === 'number' && Number.isFinite(saved.width))) &&
         typeof saved.collapsed === 'boolean'
       )
-        return { width: saved.width, collapsed: saved.collapsed };
+        // Paper saved its default (280 px) as soon as it opened: treat that as "the default".
+        return {
+          width: saved.width === SIDEBAR_DEFAULT_PX ? null : saved.width,
+          collapsed: saved.collapsed,
+        };
     }
   } catch {
     // Storage can be disabled, full, or contain an old value.
   }
-  return { width: SIDEBAR_DEFAULT_PX, collapsed: false };
+  return { width: null, collapsed: false };
 }
 
 const SidebarContext = createContext<{
@@ -50,7 +63,7 @@ export function SidebarToggle() {
     <button
       id={`${sidebar.id}-toggle`}
       type="button"
-      className="st-sidebar-toggle st-ghost"
+      className="st-sidebar-toggle st-icon-btn"
       aria-label={label}
       aria-expanded={sidebar.expanded}
       aria-controls={sidebar.id}
@@ -58,11 +71,7 @@ export function SidebarToggle() {
       title={`${label} (⌘\\ / Ctrl+\\)`}
       onClick={sidebar.toggle}
     >
-      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <rect x="1.5" y="2.5" width="15" height="13" rx="2" stroke="currentColor" />
-        <path d="M6.5 3v12" stroke="currentColor" />
-      </svg>
-      <span>{label}</span>
+      <Icon name="sidebar" size={18} />
     </button>
   );
 }
@@ -81,11 +90,13 @@ export function SidebarLayout({
   const id = useId();
   const [preference, setPreference] = useState(loadPreference);
   const [appWidth, setAppWidth] = useState(window.innerWidth);
+  const [windowWidth, setWindowWidth] = useState(window.innerWidth);
   const [overlay, setOverlay] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [searchRequest, setSearchRequest] = useState(0);
   const drag = useRef<{ pointerId: number; offset: number } | null>(null);
-  const size = sidebarSize(preference.width, appWidth);
+  const requested = preference.width ?? defaultSidebarWidth(windowWidth);
+  const size = sidebarSize(requested, appWidth);
   const expanded = size.narrow ? overlay : !preference.collapsed;
 
   useLayoutEffect(() => {
@@ -95,6 +106,7 @@ export function SidebarLayout({
       // Browser surfaces can briefly hide the app while resizing their viewport.
       const width = root.getBoundingClientRect().width || window.innerWidth;
       setAppWidth(width);
+      setWindowWidth(window.innerWidth);
       setOverlay(false);
     };
     measure();
@@ -199,7 +211,7 @@ export function SidebarLayout({
         style={
           {
             '--sidebar-width': `${size.width}px`,
-            '--sidebar-overlay-width': `${Math.min(Math.max(SIDEBAR_MIN_PX, preference.width), appWidth)}px`,
+            '--sidebar-overlay-width': `${Math.min(Math.max(SIDEBAR_MIN_PX, requested), appWidth)}px`,
           } as CSSProperties
         }
       >
@@ -223,7 +235,11 @@ export function SidebarLayout({
             onKeyDown={trapFocus}
           >
             {overlay && (
-              <button className="st-overlay-close st-ghost" type="button" onClick={closeOverlay}>
+              <button
+                className="st-overlay-close st-ghost st-sm"
+                type="button"
+                onClick={closeOverlay}
+              >
                 Hide conversations
               </button>
             )}
@@ -244,7 +260,7 @@ export function SidebarLayout({
             aria-valuetext={`${Math.round(size.width)} pixels`}
             title="Drag to resize. Double-click to reset."
             onKeyDown={onSeparatorKey}
-            onDoubleClick={() => resize(SIDEBAR_DEFAULT_PX)}
+            onDoubleClick={() => setPreference((saved) => ({ ...saved, width: null }))}
             onPointerDown={(event) => {
               if (event.button !== 0) return;
               event.preventDefault();

@@ -3,7 +3,7 @@ import type { SharedEntry, SharedListing } from '@alexagent/protocol';
 import { api } from '../../api.ts';
 import { formatSize } from '../../shared/format.ts';
 import type { ConversationState } from '../../state/conversation-state.ts';
-import { ShareIcon } from './ShareIcon.tsx';
+import { Icon } from './Icon.tsx';
 
 const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 const modified = new Intl.DateTimeFormat('en-GB', {
@@ -74,11 +74,11 @@ export function SharedPanel({
         <button
           ref={close}
           type="button"
-          className="st-share-close"
+          className="st-share-close st-icon-btn"
           aria-label="Close Shared"
           onClick={onClose}
         >
-          ✕
+          <Icon name="x" />
         </button>
       </header>
       <div className="st-shared-content">
@@ -88,13 +88,16 @@ export function SharedPanel({
         </p>
         {listing?.clearsAt != null && (
           <p className="st-shared-clears">
-            {agentName}’s computer will be cleared on{' '}
-            <strong>
-              <time dateTime={new Date(listing.clearsAt).toISOString()}>
-                {date.format(listing.clearsAt)}
-              </time>
-            </strong>
-            , 3 days after you last used this conversation. Download anything you want to keep.
+            <Icon name="info" />
+            <span>
+              {agentName}’s computer will be cleared on{' '}
+              <strong>
+                <time dateTime={new Date(listing.clearsAt).toISOString()}>
+                  {date.format(listing.clearsAt)}
+                </time>
+              </strong>
+              , 3 days after you last used this conversation. Download anything you want to keep.
+            </span>
           </p>
         )}
         {asleep && <p>{agentName}’s computer is asleep. Downloading wakes it up.</p>}
@@ -119,8 +122,8 @@ export function SharedPanel({
               />
             </>
           ) : (
-            <p>
-              Nothing shared yet. Use the folder button in the message box to share a folder or
+            <p className="st-shared-empty">
+              Nothing shared yet. Use the paperclip button in the message box to share a folder or
               file.
             </p>
           ))}
@@ -147,14 +150,18 @@ function SharedGroup({
   const heading = useId();
   return (
     <section aria-labelledby={heading}>
-      <h3 id={heading}>{title}</h3>
+      <h3 id={heading}>
+        {title} <span className="st-count">{entries.length || ''}</span>
+      </h3>
       {entries.length === 0 ? (
-        <p>No files here yet.</p>
+        <p className="st-shared-empty">No files here yet.</p>
       ) : (
         <ul>
           {entries.map((entry) => (
             <li key={entry.name}>
-              <ShareIcon kind={entry.kind} />
+              <span className="st-shared-icon" aria-hidden="true">
+                <Icon name={entry.kind === 'folder' ? 'folder' : 'file'} />
+              </span>
               <div className="st-shared-item">
                 <div>{entry.name}</div>
                 <div className="st-shared-meta">
@@ -168,7 +175,7 @@ function SharedGroup({
                 </div>
               </div>
               <a
-                className="st-ghost"
+                className="st-ghost st-sm"
                 href={api.sharedDownload(conversationId, entry.name)}
                 aria-label={`Download ${entry.name}${entry.kind === 'folder' ? ' as .zip' : ''}`}
               >

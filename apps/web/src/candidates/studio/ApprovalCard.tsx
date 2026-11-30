@@ -2,6 +2,7 @@ import { useEffect, useState, type KeyboardEvent } from 'react';
 import { MAX_NOTE_LENGTH, type Approval } from '@alexagent/protocol';
 import { actions } from '../../state/hooks.ts';
 import { delayApprovalButtons } from './approval-delay.ts';
+import { Icon } from './Icon.tsx';
 
 /**
  * Enter never approves (approveOnEnter: never). A browser turns Enter on a focused
@@ -39,11 +40,15 @@ function ApprovalRequest({ approval, agentName }: { approval: Approval; agentNam
       setBusy(false);
     }
   };
+  const noteId = `approval-note-${approval.id}`;
   return (
     <div className="st-approval" role="group" aria-label="Approval request">
-      <p className="st-approval-title">
-        <span aria-hidden>⚑</span> {agentName} wants to run a command
-      </p>
+      <div className="st-approval-head">
+        <span className="st-approval-icon" aria-hidden>
+          <Icon name="flag" />
+        </span>
+        <p className="st-approval-title">{agentName} wants to run a command</p>
+      </div>
       <dl className="st-approval-fields">
         <dt>What</dt>
         <dd>
@@ -55,46 +60,62 @@ function ApprovalRequest({ approval, agentName }: { approval: Approval; agentNam
         </dd>
       </dl>
       {declining && (
-        <input
-          className="st-approval-note"
-          type="text"
-          placeholder="Optional note for the agent (why not, or what to do instead)"
-          maxLength={MAX_NOTE_LENGTH}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void decide('decline');
-          }}
-          autoFocus
-        />
+        <div className="st-approval-note-field">
+          <label htmlFor={noteId}>Tell {agentName} why (optional)</label>
+          <input
+            id={noteId}
+            className="st-approval-note"
+            type="text"
+            placeholder="Optional note for the agent (why not, or what to do instead)"
+            maxLength={MAX_NOTE_LENGTH}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void decide('decline');
+            }}
+            autoFocus
+          />
+        </div>
       )}
+      {/* Decline comes first, so it is the first button you reach with the keyboard. */}
       <div className="st-approval-actions" onKeyDownCapture={blockApprovalEnter}>
         {declining ? (
           <>
-            <button type="button" disabled={!ready || busy} onClick={() => void decide('decline')}>
-              Decline
-            </button>
             <button
               type="button"
-              className="st-ghost"
+              className="st-quiet"
               disabled={!ready || busy}
               onClick={() => setDeclining(false)}
             >
               Back
+            </button>
+            <button
+              type="button"
+              className="st-danger"
+              disabled={!ready || busy}
+              onClick={() => void decide('decline')}
+            >
+              Decline
             </button>
           </>
         ) : (
           <>
             <button
               type="button"
+              className="st-ghost"
+              disabled={!ready || busy}
+              onClick={() => setDeclining(true)}
+            >
+              Decline…
+            </button>
+            <button
+              type="button"
               className="st-primary"
               disabled={!ready || busy}
               onClick={() => void decide('approve')}
             >
+              <Icon name="check" />
               Approve once
-            </button>
-            <button type="button" disabled={!ready || busy} onClick={() => setDeclining(true)}>
-              Decline…
             </button>
           </>
         )}

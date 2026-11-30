@@ -30,7 +30,7 @@ import { NO_PROVIDER_TEXT } from '../../setup/Banners.tsx';
 import { ApprovalCard } from './ApprovalCard.tsx';
 import { ActivityLine } from './ActivityLine.tsx';
 import { SHARE_LABEL, ShareDialog } from './ShareDialog.tsx';
-import { ShareIcon } from './ShareIcon.tsx';
+import { Icon, type IconName } from './Icon.tsx';
 import { groupActivity } from './activity.ts';
 import {
   convertEntry,
@@ -55,6 +55,8 @@ type Props = {
   agentName: string;
   modelName: string;
   status: string;
+  /** An approval is waiting: the status line turns ember. */
+  waiting?: boolean;
   /** No AI service is set up yet (AM-6): nothing can be sent. */
   noProvider: boolean;
 };
@@ -72,6 +74,7 @@ export function StudioThread({
   agentName,
   modelName,
   status,
+  waiting = false,
   noProvider,
 }: Props) {
   const [sharePaths] = useState(() => new Map<string, string>());
@@ -149,7 +152,11 @@ export function StudioThread({
                   <p className="st-note">Older messages aren't shown in this preview.</p>
                 )}
                 {state.connection !== 'connecting' && entries.length === 0 && (
-                  <StarterIdeas disabled={noProvider || shareStatus !== null} send={send} />
+                  <StarterIdeas
+                    agentName={agentName}
+                    disabled={noProvider || shareStatus !== null}
+                    send={send}
+                  />
                 )}
                 <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
                 {failure && <div className="st-failure">{failure}</div>}
@@ -166,6 +173,7 @@ export function StudioThread({
                     ? 'Sharing…'
                     : status
               }
+              waiting={waiting && !shareStatus}
               noProvider={noProvider}
               sharePaths={sharePaths}
               sendingShares={shareStatus !== null}
@@ -178,21 +186,43 @@ export function StudioThread({
   );
 }
 
-function StarterIdeas({ disabled, send }: { disabled: boolean; send: Props['send'] }) {
+const IDEA_ICONS: Record<string, IconName> = {
+  'Summarise a PDF': 'file',
+  'Plan a weekend trip': 'plane',
+  'Tidy a folder of receipts': 'receipt',
+};
+
+/** The empty conversation: the monogram tile, a heading and the starter ideas. */
+function StarterIdeas({
+  agentName,
+  disabled,
+  send,
+}: {
+  agentName: string;
+  disabled: boolean;
+  send: Props['send'];
+}) {
   const hasShares = useAuiState((s) => s.composer.attachments.length > 0);
   return (
-    <div className="st-suggest">
+    <div className="st-empty">
+      <div className="st-empty-mark" aria-hidden>
+        {agentName.charAt(0)}
+      </div>
+      <h2>What can {agentName} help with?</h2>
       <p>Try one of these:</p>
-      {STARTER_IDEAS.map((idea) => (
-        <button
-          key={idea}
-          type="button"
-          disabled={disabled || hasShares}
-          onClick={() => void send(idea)}
-        >
-          {idea}
-        </button>
-      ))}
+      <div className="st-suggest">
+        {STARTER_IDEAS.map((idea) => (
+          <button
+            key={idea}
+            type="button"
+            disabled={disabled || hasShares}
+            onClick={() => void send(idea)}
+          >
+            <Icon name={IDEA_ICONS[idea] ?? 'chat'} />
+            <span>{idea}</span>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -235,14 +265,17 @@ function StudioMessage() {
       aria-busy={live || undefined}
     >
       {hasShares ? (
-        <div className="st-bubble">
+        <>
+          {/* Share chips sit above the bubble. */}
           <ul className="st-share-chips st-sent-shares" aria-label="Shared items">
             <MessagePrimitive.Attachments>
               {({ attachment }) => <ShareChip name={attachment.name} kind={attachment.type} />}
             </MessagePrimitive.Attachments>
           </ul>
-          <MessagePrimitive.Parts components={PARTS} />
-        </div>
+          <div className="st-bubble">
+            <MessagePrimitive.Parts components={PARTS} />
+          </div>
+        </>
       ) : tool || note || user ? (
         <MessagePrimitive.Parts components={PARTS} />
       ) : (
@@ -309,11 +342,14 @@ function StudioText({ text }: TextMessagePartProps) {
     return text ? <Markdown text={text} modelName={modelName} /> : null;
   const followUp = entry.kind === 'message' ? approvalFollowUp(text) : null;
   return followUp ? (
-    <span className={`st-tag ${followUp.decision === 'declined' ? 'st-tag-error' : ''}`}>
-      {followUp.decision === 'approved'
-        ? 'You approved this step once'
-        : `You declined this step${followUp.note ? `: ${followUp.note}` : ''}`}
-    </span>
+    <p className={`st-decided ${followUp.decision === 'declined' ? 'is-declined' : ''}`}>
+      <Icon name={followUp.decision === 'approved' ? 'check' : 'x'} />
+      <span>
+        {followUp.decision === 'approved'
+          ? 'You approved this step once'
+          : `You declined this step${followUp.note ? `: ${followUp.note}` : ''}`}
+      </span>
+    </p>
   ) : (
     <div className="st-bubble">{text}</div>
   );
@@ -340,7 +376,7 @@ function StudioTool({ artifact }: ToolCallMessagePartProps) {
 function ShareChip({ name, kind, children }: { name: string; kind: string; children?: ReactNode }) {
   return (
     <li className="st-share-chip">
-      <ShareIcon kind={kind === 'folder' ? 'folder' : 'file'} />
+      <Icon name={kind === 'folder' ? 'folder' : 'file'} />
       <span>{name}</span>
       {kind === 'folder' && <small>folder</small>}
       {children}
@@ -350,12 +386,14 @@ function ShareChip({ name, kind, children }: { name: string; kind: string; child
 
 function StudioComposer({
   status,
+  waiting,
   noProvider,
   sharePaths,
   sendingShares,
   sendError,
 }: {
   status: string;
+  waiting: boolean;
   noProvider: boolean;
   sharePaths: Map<string, string>;
   sendingShares: boolean;
@@ -386,7 +424,12 @@ function StudioComposer({
   };
   return (
     <div className="st-composer-wrap">
-      <div className="st-status" aria-live="polite" aria-atomic="true">
+      <div
+        className="st-status"
+        data-kind={waiting ? 'waiting' : status ? 'working' : undefined}
+        aria-live="polite"
+        aria-atomic="true"
+      >
         {status && (
           <>
             <span className="st-dot st-dot-working" aria-hidden />
@@ -395,7 +438,7 @@ function StudioComposer({
         )}
       </div>
       <ComposerPrimitive.Root
-        className="composer st-composer"
+        className="st-composer"
         onSubmit={(e) => {
           e.preventDefault();
           submit();
@@ -410,83 +453,82 @@ function StudioComposer({
                     aria-label={`Remove ${attachment.name}`}
                     onClick={() => sharePaths.delete(attachment.id)}
                   >
-                    ✕
+                    <Icon name="x" size={12} />
                   </AttachmentPrimitive.Remove>
                 </ShareChip>
               )}
             </ComposerPrimitive.Attachments>
           </ul>
         )}
-        <div className="st-compose-line">
-          <ComposerPrimitive.Input
-            asChild
-            submitMode="none"
-            cancelOnEscape={false}
-            addAttachmentOnPaste={false}
-            autoFocus
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                submit();
-              }
-              if (e.key === 'Escape' && running) {
-                e.preventDefault();
-                aui.thread.cancelRun();
-              }
+        <ComposerPrimitive.Input
+          asChild
+          submitMode="none"
+          cancelOnEscape={false}
+          addAttachmentOnPaste={false}
+          autoFocus
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              submit();
+            }
+            if (e.key === 'Escape' && running) {
+              e.preventDefault();
+              aui.thread.cancelRun();
+            }
+          }}
+        >
+          <textarea
+            ref={box}
+            aria-label="Message"
+            rows={1}
+            readOnly={sendingShares}
+            maxLength={MAX_MESSAGE_LENGTH}
+            placeholder={
+              noProvider
+                ? NO_PROVIDER_TEXT
+                : running
+                  ? 'Agent is working. Your message will wait its turn.'
+                  : 'Message the agent'
+            }
+          />
+        </ComposerPrimitive.Input>
+        <div className="st-compose-bar">
+          <span className="st-compose-hint">
+            {running ? 'Esc to stop' : 'Enter to send · Shift+Enter for a new line'}
+          </span>
+          <button
+            type="button"
+            className="st-share-trigger st-icon-btn"
+            aria-label={SHARE_LABEL}
+            aria-haspopup="dialog"
+            disabled={noProvider || sendingShares || shareCount >= MAX_MESSAGE_SHARES}
+            title={SHARE_LABEL}
+            onClick={(event) => {
+              event.currentTarget.focus();
+              setShareError(false);
+              setSharing(true);
             }}
           >
-            <textarea
-              ref={box}
-              aria-label="Message"
-              rows={1}
-              readOnly={sendingShares}
-              maxLength={MAX_MESSAGE_LENGTH}
-              placeholder={
-                noProvider
-                  ? NO_PROVIDER_TEXT
-                  : running
-                    ? 'Agent is working. Your message will wait its turn.'
-                    : 'Message the agent'
-              }
-            />
-          </ComposerPrimitive.Input>
-          <div className="composer-actions">
-            <button
-              type="button"
-              className="st-share-trigger"
-              aria-label={SHARE_LABEL}
-              aria-haspopup="dialog"
-              disabled={noProvider || sendingShares || shareCount >= MAX_MESSAGE_SHARES}
-              title={SHARE_LABEL}
-              onClick={(event) => {
-                event.currentTarget.focus();
-                setShareError(false);
-                setSharing(true);
+            <Icon name="clip" />
+          </button>
+          {running ? (
+            <ComposerPrimitive.Cancel className="btn-stop" aria-label="Stop" title="Stop (Esc)">
+              <Icon name="stop" />
+            </ComposerPrimitive.Cancel>
+          ) : (
+            <ComposerPrimitive.Send
+              className="btn-send"
+              aria-label="Send"
+              title="Send (Enter)"
+              disabled={sendingShares}
+              onClick={(e) => {
+                e.preventDefault();
+                submit();
               }}
             >
-              <ShareIcon kind="share" />
-            </button>
-            {running && (
-              <>
-                <ComposerPrimitive.Cancel className="btn-stop" title="Stop (Esc)">
-                  Stop
-                </ComposerPrimitive.Cancel>
-              </>
-            )}
-            {!running && (
-              <ComposerPrimitive.Send
-                className="btn-send"
-                aria-label="Send"
-                disabled={sendingShares}
-                onClick={(e) => {
-                  e.preventDefault();
-                  submit();
-                }}
-              >
-                <span aria-hidden>↑</span>
-              </ComposerPrimitive.Send>
-            )}
-          </div>
+              <Icon name="up" />
+            </ComposerPrimitive.Send>
+          )}
         </div>
       </ComposerPrimitive.Root>
       {sharing && <ShareDialog onShare={addShare} onClose={() => setSharing(false)} />}
@@ -500,7 +542,6 @@ function StudioComposer({
           {sendError}
         </p>
       )}
-      <p className="st-hint">Enter to send · Shift+Enter for a new line · Esc to stop</p>
     </div>
   );
 }

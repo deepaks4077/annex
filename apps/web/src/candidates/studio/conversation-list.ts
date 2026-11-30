@@ -1,6 +1,10 @@
 type SearchableConversation = { title: string; preview: string | null };
-type ActiveConversation = { lastActiveAt: string };
-export type ConversationGroupLabel = 'Today' | 'Yesterday' | 'This week' | 'Older';
+type GroupedConversation = {
+  lastActiveAt: string;
+  needsApproval?: boolean | undefined;
+  status: 'idle' | 'working' | 'cant-open';
+};
+export type ConversationGroupLabel = 'Needs you' | 'Working' | 'Recent';
 export type ConversationGroup<T> = { label: ConversationGroupLabel; conversations: T[] };
 
 /** Literal, case-insensitive title/preview search; preserves server ordering. */
@@ -15,33 +19,34 @@ export function filterConversations<T extends SearchableConversation>(
   );
 }
 
-/** Local calendar groups, Monday-start week; Yesterday takes priority over week. */
-export function groupConversations<T extends ActiveConversation>(
+/** Which group a conversation is in. An approval waiting wins over a running answer. */
+export function conversationGroup(conversation: GroupedConversation): ConversationGroupLabel {
+  if (conversation.needsApproval) return 'Needs you';
+  return conversation.status === 'working' ? 'Working' : 'Recent';
+}
+
+/**
+ * Groups by what needs attention (IN3): Needs you, then Working, then Recent. Each
+ * group is newest first; equal or invalid times keep their input order. Empty groups are left out.
+ */
+export function groupConversations<T extends GroupedConversation>(
   conversations: readonly T[],
-  now: Date = new Date(),
 ): ConversationGroup<T>[] {
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const week = new Date(today);
-  week.setDate(week.getDate() - ((week.getDay() + 6) % 7));
-  const groups: [
-    ConversationGroup<T>,
-    ConversationGroup<T>,
-    ConversationGroup<T>,
-    ConversationGroup<T>,
-  ] = [
-    { label: 'Today', conversations: [] },
-    { label: 'Yesterday', conversations: [] },
-    { label: 'This week', conversations: [] },
-    { label: 'Older', conversations: [] },
+  const time = (conversation: T) => {
+    const value = Date.parse(conversation.lastActiveAt);
+    return Number.isNaN(value) ? -Infinity : value;
+  };
+  const groups: ConversationGroup<T>[] = [
+    { label: 'Needs you', conversations: [] },
+    { label: 'Working', conversations: [] },
+    { label: 'Recent', conversations: [] },
   ];
-  for (const conversation of conversations) {
-    const time = new Date(conversation.lastActiveAt).getTime();
-    // Future activity (clock skew) belongs to Today; invalid timestamps to Older.
-    const index = time >= +today ? 0 : time >= +yesterday ? 1 : time >= +week ? 2 : 3;
-    groups[index].conversations.push(conversation);
-  }
+  for (const conversation of conversations)
+    groups
+      .find((group) => group.label === conversationGroup(conversation))
+      ?.conversations.push(conversation);
+  for (const group of groups)
+    group.conversations.sort((a, b) => (time(a) === time(b) ? 0 : time(b) > time(a) ? 1 : -1));
   return groups.filter((group) => group.conversations.length > 0);
 }
 
