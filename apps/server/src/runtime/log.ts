@@ -8,7 +8,7 @@ export function redactedJson(value: unknown): string {
     return (
       item
         .replace(/([?&]launch=)[^\s&#"']*/gi, '$1[redacted]')
-        .replace(/(alexagent_session=)[^\s;"']*/gi, '$1[redacted]')
+        .replace(/(alexagent_session(?:_\d+)?=)[^\s;"']*/gi, '$1[redacted]')
         // AI service keys: OpenRouter `sk-or-v1-…`, Anthropic `sk-ant-…`,
         // OpenAI `sk-proj-…` / `sk-…`, and a bearer value in a copied header.
         .replace(/\bsk-(?:or-v1-|ant-[a-z0-9]*-?|proj-|svcacct-)?[A-Za-z0-9_-]{16,}/g, '[redacted]')

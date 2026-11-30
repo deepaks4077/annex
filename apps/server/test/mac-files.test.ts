@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from '
 import * as files from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHttpApp } from '../src/http/app.ts';
-import { SESSION_COOKIE } from '../src/http/auth.ts';
+import { sessionCookieName } from '../src/http/auth.ts';
 import { MacFiles, MacPermissionDenied, MacPrivateFolder } from '../src/runtime/mac-files.ts';
 import { startAgent, tempDir } from './helpers.ts';
 
@@ -287,7 +287,7 @@ test('file routes check session and origin, parse inputs, and expose the service
     const auth = agent.auth;
     if (!auth) throw new Error('The test app needs session auth');
     const app = createHttpApp({ ...agent, auth, macFiles, sandbox: agent.sandboxFeed, port: 4450 });
-    const cookie = `${SESSION_COOKIE}=${auth.exchange(auth.secret) ?? ''}`;
+    const cookie = `${sessionCookieName(4450)}=${auth.exchange(auth.secret) ?? ''}`;
     const headers = { host: '127.0.0.1:4450', cookie };
     expect((await app.request('/api/files/list', { headers: { host: headers.host } })).status).toBe(
       401,

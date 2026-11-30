@@ -10,7 +10,7 @@ import { createAlexAgent } from '../src/app.ts';
 import { budgetMessage } from '../src/conversations/budget.ts';
 import { NO_PRIVATE_HOST, OPENROUTER_ROUTING } from '../src/harness/index.ts';
 import { KEY_REFUSED } from '../src/harness/models.ts';
-import { LaunchAuth, SESSION_COOKIE } from '../src/http/auth.ts';
+import { LaunchAuth } from '../src/http/auth.ts';
 import { KeyStore, Secret, type AppSecrets } from '../src/runtime/secrets.ts';
 import {
   createWebSearchTool,
@@ -495,7 +495,7 @@ test('launch secret: no cookie → 401; one-time link → cookie → OK; friendl
   expect(setCookie).toContain('SameSite=Strict');
   expect(setCookie).toContain('Path=/');
   const cookie = setCookie.split(';')[0] ?? '';
-  expect(cookie.startsWith(`${SESSION_COOKIE}=`)).toBe(true);
+  expect(cookie).toStartWith('alexagent_session_4317=');
   expect(cookie).not.toContain(auth.secret);
 
   expect((await agent.request('GET', '/api/conversations', undefined, { cookie })).status).toBe(
@@ -527,9 +527,17 @@ test('launch secret in dev: Vite proxy exchanges a single-use link', async () =>
     `http://localhost:5174/api/session?launch=${'x'.repeat(43)}`,
   );
   const headers = { host: 'localhost:5174' };
-  const a = await agent.app.request(`/api/session?launch=${auth.secret}`, { headers });
-  const b = await agent.app.request(`/api/session?launch=${auth.secret}`, { headers });
+  const url = auth.link('http://localhost:5174', true);
+  const a = await agent.app.request(url, { headers });
+  const b = await agent.app.request(url, { headers });
   expect([a.status, b.status]).toEqual([302, 401]);
+  const cookie = a.headers.get('set-cookie')?.split(';')[0] ?? '';
+  expect(cookie).toStartWith('alexagent_session_4317=');
+  const settings = await agent.app.request('http://localhost:5174/api/settings', {
+    headers: { ...headers, cookie },
+  });
+  expect(settings.status).toBe(200);
+  expect(settings.headers.get('set-cookie')).toStartWith(cookie);
 });
 
 // ---------- web_search ----------

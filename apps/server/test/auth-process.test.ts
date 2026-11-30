@@ -75,7 +75,7 @@ test('CLI: fresh links without restart, second launch opens existing UI, cookie 
     const first = await fetch(link, { redirect: 'manual' });
     expect(first.status).toBe(302);
     const cookie = first.headers.get('set-cookie')?.split(';')[0] ?? '';
-    expect(cookie).toStartWith('alexagent_session=');
+    expect(cookie).toStartWith(`alexagent_session_${port}=`);
     expect((await fetch(link, { redirect: 'manual' })).status).toBe(401);
     const secondLaunch = await linkFrom(['bun', cli]);
     expect(new URL(secondLaunch).origin).toBe(base);

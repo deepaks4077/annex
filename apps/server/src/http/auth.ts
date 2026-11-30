@@ -3,7 +3,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 import { openDatabase } from '../runtime/sqlite.ts';
 
-export const SESSION_COOKIE = 'alexagent_session';
 export const LAUNCH_PARAM = 'launch';
 export const SESSION_IDLE_MS = 30 * 24 * 60 * 60_000;
 
@@ -134,8 +133,10 @@ export function cookieOf(header: string | undefined, name: string): string | und
   }
   return undefined;
 }
-export const sessionCookie = (token: string, idleMs = SESSION_IDLE_MS) =>
-  `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.ceil(idleMs / 1000)}`;
-export const clearSessionCookie = `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+export const sessionCookieName = (port: number) => `alexagent_session_${port}`;
+export const sessionCookie = (name: string, token: string, idleMs = SESSION_IDLE_MS) =>
+  `${name}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.ceil(idleMs / 1000)}`;
+export const clearSessionCookie = (name: string) =>
+  `${name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
 export const OPEN_AGAIN =
-  "Annex is running. To open it, run bun run open in Terminal, in Annex's folder.";
+  "This Annex link has expired or was already used, or this browser isn't signed in yet. To open Annex, run bun run open in Terminal, in Annex's folder.";

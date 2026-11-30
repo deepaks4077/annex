@@ -27,8 +27,8 @@ import {
   cookieOf,
   LAUNCH_PARAM,
   OPEN_AGAIN,
-  SESSION_COOKIE,
   sessionCookie,
+  sessionCookieName,
   type LaunchAuth,
 } from './auth.ts';
 import { Conflict, NotFound, type ConversationService } from '../conversations/service.ts';
@@ -90,6 +90,8 @@ export function createHttpApp(deps: HttpDeps): Hono {
   const { service, pool, approvals, sharedFiles, macFiles, sandbox } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
+  // Browsers share cookies across ports. Use the server port even through the dev proxy.
+  const cookieName = sessionCookieName(deps.port);
   const app = new Hono();
 
   // nothing from the agent can run as script; no third-party content.
@@ -122,19 +124,19 @@ export function createHttpApp(deps: HttpDeps): Hono {
     if (!deps.auth) return next();
     const url = new URL(c.req.url);
     const offered = url.searchParams.get(LAUNCH_PARAM);
+    const token = cookieOf(c.req.header('cookie'), cookieName);
     if (offered !== null && c.req.method === 'GET') {
       const host = c.req.header('host');
       if (!host || !hosts.has(host)) return fail(403, 'forbidden', 'Unexpected Host header');
-      const token = deps.auth.exchange(offered);
-      const existing = cookieOf(c.req.header('cookie'), SESSION_COOKIE);
+      const exchanged = deps.auth.exchange(offered);
       c.header('Cache-Control', 'no-store');
-      if (token) c.header('Set-Cookie', sessionCookie(token, deps.auth.sessionIdleMs));
-      else if (existing && deps.auth.isSession(existing, true))
-        c.header('Set-Cookie', sessionCookie(existing, deps.auth.sessionIdleMs));
+      if (exchanged)
+        c.header('Set-Cookie', sessionCookie(cookieName, exchanged, deps.auth.sessionIdleMs));
+      else if (token && deps.auth.isSession(token, true))
+        c.header('Set-Cookie', sessionCookie(cookieName, token, deps.auth.sessionIdleMs));
       else return c.text(OPEN_AGAIN, 401);
       return c.redirect('/', 302);
     }
-    const token = cookieOf(c.req.header('cookie'), SESSION_COOKIE);
     const stream =
       url.pathname === '/api/events' || /^\/api\/conversations\/[^/]+\/events$/.test(url.pathname);
     // Static assets and SSE reconnects must not keep an unattended tab signed in.
@@ -144,7 +146,8 @@ export function createHttpApp(deps: HttpDeps): Hono {
         (c.req.method === 'GET' && !url.pathname.startsWith('/assets/')));
     c.header('Cache-Control', 'no-store');
     if (deps.auth.isSession(token, counted)) {
-      if (counted && token) c.header('Set-Cookie', sessionCookie(token, deps.auth.sessionIdleMs));
+      if (counted && token)
+        c.header('Set-Cookie', sessionCookie(cookieName, token, deps.auth.sessionIdleMs));
       return next();
     }
     if (url.pathname.startsWith('/api/')) return fail(401, 'unauthorized', OPEN_AGAIN);
@@ -177,7 +180,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
 
   app.post('/api/sessions/revoke-all', (c) => {
     deps.auth?.revokeAll();
-    c.header('Set-Cookie', clearSessionCookie);
+    c.header('Set-Cookie', clearSessionCookie(cookieName));
     return c.body(null, 204);
   });
 
@@ -308,7 +311,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
       const send = (data: unknown) =>
         void stream.writeSSE({ data: JSON.stringify(data) }).catch(close);
       const heartbeat = setInterval(() => {
-        if (deps.auth && !deps.auth.isSession(cookieOf(c.req.header('cookie'), SESSION_COOKIE))) {
+        if (deps.auth && !deps.auth.isSession(cookieOf(c.req.header('cookie'), cookieName))) {
           close();
           return;
         }

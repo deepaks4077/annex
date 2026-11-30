@@ -18,7 +18,7 @@ import { controlSocketPath, listenControl, requestLaunchLink } from '../src/runt
 import { redactedJson } from '../src/runtime/log.ts';
 import { validLaunchUrl } from '../src/cli/open.ts';
 import { createHttpApp } from '../src/http/app.ts';
-import { startAgent, tempDir } from './helpers.ts';
+import { startAgent, tempDir, type TestAgent } from './helpers.ts';
 
 test('durable sessions: only hashes on disk; restart preserves cookie and drops pending links', () => {
   const dir = tempDir();
@@ -182,14 +182,23 @@ test('HTTP: old links redirect with valid cookie; friendly screen otherwise; log
     expect(first.headers.get('set-cookie')).toContain('Max-Age=2592000');
     expect(first.headers.get('cache-control')).toBe('no-store');
     expect(first.headers.get('referrer-policy')).toBe('no-referrer');
+    const signInMessage =
+      "This Annex link has expired or was already used, or this browser isn't signed in yet. To open Annex, run bun run open in Terminal, in Annex's folder.";
     for (const secret of [auth.secret, 'unknown']) {
       const repeat = await open(secret, cookie);
       expect(repeat.status).toBe(302);
       expect(repeat.headers.get('location')).toBe('/');
       const friendly = await open(secret);
       expect(friendly.status).toBe(401);
-      expect(await friendly.text()).toContain('To open it, run bun run open in Terminal');
+      expect(friendly.headers.get('content-type')).toStartWith('text/plain');
+      expect(await friendly.text()).toBe(signInMessage);
     }
+    const page = await agent.app.request('/', { headers: { host } });
+    expect(page.status).toBe(401);
+    expect(await page.text()).toBe(signInMessage);
+    const api = await agent.request('GET', '/api/settings');
+    expect(api.status).toBe(401);
+    expect(await api.json()).toEqual({ error: { code: 'unauthorized', message: signInMessage } });
     const second = await open(auth.mint());
     const other = second.headers.get('set-cookie')?.split(';')[0] ?? '';
     expect(
@@ -226,6 +235,61 @@ test('HTTP: old links redirect with valid cookie; friendly screen otherwise; log
   }
 });
 
+test('two Annex ports share a browser cookie jar without interfering with sign-in or sign-out', async () => {
+  const firstPort = 4462;
+  const secondPort = 4470;
+  const first = await startAgent(undefined, { port: firstPort }, { auth: true });
+  let second: TestAgent | undefined;
+  try {
+    second = await startAgent(undefined, { port: secondPort }, { auth: true });
+    if (!first.auth || !second.auth) throw new Error('Missing auth');
+
+    // These apps use the same host and path, so the browser keys the jar by cookie name.
+    const jar = new Map<string, string>();
+    const browserFor = (app: TestAgent['app'], port: number) => {
+      const host = `127.0.0.1:${port}`;
+      const origin = `http://${host}`;
+      return async (path: string, method = 'GET') => {
+        const cookie = [...jar.values()].join('; ');
+        const response = await app.request(`${origin}${path}`, {
+          method,
+          headers: { host, origin, cookie },
+        });
+        for (const setCookie of response.headers.getSetCookie()) {
+          const [pair = '', ...attributes] = setCookie.split('; ');
+          const name = pair.split('=')[0] ?? '';
+          if (attributes.includes('Max-Age=0')) jar.delete(name);
+          else jar.set(name, pair);
+        }
+        return response;
+      };
+    };
+    const firstBrowser = browserFor(first.app, firstPort);
+    const secondBrowser = browserFor(second.app, secondPort);
+    const firstLink = `/?launch=${first.auth.secret}`;
+    expect((await firstBrowser(firstLink)).status).toBe(302);
+    expect((await secondBrowser(`/?launch=${second.auth.secret}`)).status).toBe(302);
+    expect((await firstBrowser('/api/settings')).status).toBe(200);
+    expect((await secondBrowser('/api/settings')).status).toBe(200);
+
+    const replay = await firstBrowser(firstLink);
+    expect(replay.status).toBe(302);
+    expect(replay.headers.get('location')).toBe('/');
+    expect(replay.headers.get('set-cookie')).toStartWith(`alexagent_session_${firstPort}=`);
+
+    const signOut = await firstBrowser('/api/sessions/revoke-all', 'POST');
+    expect(signOut.status).toBe(204);
+    expect(signOut.headers.getSetCookie()).toEqual([
+      `alexagent_session_${firstPort}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+    ]);
+    expect((await firstBrowser('/api/settings')).status).toBe(401);
+    expect((await firstBrowser(firstLink)).status).toBe(401);
+    expect((await secondBrowser('/api/settings')).status).toBe(200);
+  } finally {
+    await Promise.all([first.dispose(), second?.dispose()]);
+  }
+});
+
 test('SSE initial connect, reconnect, and heartbeats never refresh expiry or renew the cookie', async () => {
   const db = openDatabase(':memory:');
   let now = 0;
@@ -243,7 +307,7 @@ test('SSE initial connect, reconnect, and heartbeats never refresh expiry or ren
     now = SESSION_IDLE_MS - 1;
     for (let i = 0; i < 2; i++) {
       const res = await http.request('/api/events', {
-        headers: { host: '127.0.0.1:4317', cookie: `alexagent_session=${token ?? ''}` },
+        headers: { host: '127.0.0.1:4317', cookie: `alexagent_session_4317=${token ?? ''}` },
       });
       expect(res.status).toBe(200);
       expect(res.headers.get('set-cookie')).toBeNull();
@@ -257,7 +321,7 @@ test('SSE initial connect, reconnect, and heartbeats never refresh expiry or ren
     expect(
       (
         await agent.request('GET', '/api/settings', undefined, {
-          cookie: `alexagent_session=${token ?? ''}`,
+          cookie: `alexagent_session_4317=${token ?? ''}`,
         })
       ).status,
     ).toBe(401);
@@ -300,7 +364,7 @@ test('control socket: 0600 in 0700 folder, only POST /launch-link; no TCP launch
     expect(
       (
         await agent.request('POST', '/launch-link', undefined, {
-          cookie: `alexagent_session=${token ?? ''}`,
+          cookie: `alexagent_session_4317=${token ?? ''}`,
         })
       ).status,
     ).toBe(404);
@@ -336,14 +400,19 @@ test('logs redact launch secrets, tokens, hashes and nested request cookie/autho
     token = 'b'.repeat(43),
     hash = 'c'.repeat(64);
   const text = redactedJson({
-    msg: `request /?launch=${secret} cookie alexagent_session=${token}; hash ${hash}`,
+    msg: `request /?launch=${secret} cookie alexagent_session_4317=${token}; hash ${hash}`,
     token,
     launch: secret,
     token_hash: hash,
-    req: { headers: { cookie: `alexagent_session=${token}`, authorization: 'Bearer sensitive' } },
+    req: {
+      headers: { cookie: `alexagent_session_4317=${token}`, authorization: 'Bearer sensitive' },
+    },
   });
   for (const sensitive of [secret, token, hash, 'sensitive']) expect(text).not.toContain(sensitive);
   expect(text).toContain('[redacted]');
+  expect(redactedJson('alexagent_session_4317=FAKE_TOKEN; alexagent_session=FAKE_OLD')).toBe(
+    '"alexagent_session_4317=[redacted]; alexagent_session=[redacted]"',
+  );
 });
 
 test('browser opener accepts only exact loopback launch links; server cannot import CLI opener', () => {
