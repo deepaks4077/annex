@@ -4,6 +4,7 @@
  * the code stays portable (invariant 10).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { Writable } from 'node:stream';
 
 export interface ProcessResult {
   code: number | null;
@@ -24,7 +25,7 @@ export interface StreamingProcess {
 export function spawnStreaming(
   argv: string[],
   env: Record<string, string>,
-  stdin?: Uint8Array,
+  stdin?: Uint8Array | ReadableStream<Uint8Array>,
 ): StreamingProcess {
   const [cmd, ...args] = argv;
   if (cmd === undefined) throw new Error('empty argv');
@@ -32,7 +33,9 @@ export function spawnStreaming(
   const queue: { stream: 'stdout' | 'stderr'; data: Uint8Array }[] = [];
   let wake: (() => void) | undefined;
   let open = 2;
+  let reading = true;
   const push = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
+    if (!reading) return;
     queue.push({ stream, data: new Uint8Array(chunk) });
     wake?.();
   };
@@ -43,8 +46,15 @@ export function spawnStreaming(
   child.stdout?.on('data', push('stdout')).on('close', close);
   child.stderr?.on('data', push('stderr')).on('close', close);
   if (stdin && child.stdin) {
-    child.stdin.on('error', () => undefined);
-    child.stdin.end(Buffer.from(stdin));
+    const input = child.stdin;
+    input.on('error', () => undefined);
+    if (stdin instanceof Uint8Array) input.end(Buffer.from(stdin));
+    else {
+      const abort = new AbortController();
+      input.once('close', () => abort.abort());
+      const sink = Writable.toWeb(input) as WritableStream<Uint8Array>;
+      void stdin.pipeTo(sink, { signal: abort.signal }).catch(() => input.destroy());
+    }
   }
   const exited = new Promise<number | null>((resolve) => {
     child.on('error', () => {
@@ -57,15 +67,20 @@ export function spawnStreaming(
     });
   });
   const output = (async function* () {
-    for (;;) {
-      const next = queue.shift();
-      if (next) {
-        yield next;
-        continue;
+    try {
+      for (;;) {
+        const next = queue.shift();
+        if (next) {
+          yield next;
+          continue;
+        }
+        if (open <= 0) return;
+        await new Promise<void>((r) => (wake = r));
+        wake = undefined;
       }
-      if (open <= 0) return;
-      await new Promise<void>((r) => (wake = r));
-      wake = undefined;
+    } finally {
+      reading = false;
+      queue.length = 0;
     }
   })();
   return {

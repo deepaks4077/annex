@@ -58,6 +58,8 @@ const DISK_FILES = [
   'storage.seed',
 ];
 
+type CleanupMode = 'cgroup' | 'uid';
+
 export interface SmolvmOptions {
   /** The `smolvm` wrapper script from the unpacked tarball. */
   cliPath: string;
@@ -68,6 +70,8 @@ export interface SmolvmOptions {
   image: BaseImage;
   /** The uid the agent's user gets inside the VM. Default: the Mac user's (guest-guards.ts). */
   agentUid?: number;
+  /** Exercise the no-cgroup cleanup path on the pinned guest (tests only). */
+  forceUidCleanupForTest?: boolean;
 }
 
 /** Where the prepared ("packed") base image lives for a runtime folder. */
@@ -169,7 +173,8 @@ export async function createSmolvmRuntime(
   // G1: the user, its home and the step cgroup, made by root. At every boot, and once per app run
   // before the first agent command (a VM paused or running from before this app started).
   const uid = String(opts.agentUid ?? agentUid());
-  const ready = new Map<string, Promise<void>>();
+  const ready = new Map<string, Promise<CleanupMode>>();
+  const uidExecs = new Map<string, Promise<void>>();
   const setUp = async (name: string) => {
     const r = await cli([
       'machine',
@@ -183,13 +188,15 @@ export async function createSmolvmRuntime(
       'sh',
       uid,
     ]);
-    if (r.code !== 0 || !new TextDecoder().decode(r.stdout).includes('ready'))
+    const mode = new TextDecoder().decode(r.stdout).trim().split('\n').at(-1);
+    if (r.code !== 0 || (mode !== 'cgroup' && mode !== 'uid'))
       throw new SandboxError(
         'runtime',
         `preparing the sandbox failed: ${(r.stderr || new TextDecoder().decode(r.stdout)).trim().slice(0, 400)}`,
       );
+    return opts.forceUidCleanupForTest ? 'uid' : mode;
   };
-  const ensureGuest = (name: string): Promise<void> => {
+  const ensureGuest = (name: string): Promise<CleanupMode> => {
     let p = ready.get(name);
     if (!p) {
       p = setUp(name).catch((err: unknown) => {
@@ -297,13 +304,37 @@ export async function createSmolvmRuntime(
       }
       // G1 + G6: as `alex`, in its own step group, emptied when the command ends.
       const step = stepId();
-      argv.push('sh', '-c', STEP_WRAPPER, 'sh', step, uid, ...command);
       const cut = { killed: false };
       let p: ReturnType<typeof spawnStreaming> | undefined;
-      const started = ensureGuest(name).then(() => {
-        if (!cut.killed) p = spawnStreaming(argv, env, req.stdin);
-        return p;
+      let releaseUid: (() => void) | undefined;
+      let endWait!: () => void;
+      const cancelled = new Promise<undefined>((resolve) => {
+        endWait = () => resolve(undefined);
       });
+      const started = (async () => {
+        const mode = await Promise.race([ensureGuest(name), cancelled]);
+        if (!mode) return undefined;
+        if (mode === 'uid') {
+          // UID cleanup kills every alex process. Hold the slot through host-side cleanup too.
+          const previous = uidExecs.get(name);
+          const done = new Promise<void>((resolve) => {
+            releaseUid = resolve;
+          });
+          const tail = Promise.resolve(previous).then(() => done);
+          uidExecs.set(name, tail);
+          void tail.then(() => {
+            if (uidExecs.get(name) === tail) uidExecs.delete(name);
+          });
+          await Promise.race([previous, cancelled]);
+        }
+        if (cut.killed) return undefined;
+        p = spawnStreaming(
+          [...argv, 'sh', '-c', STEP_WRAPPER, 'sh', step, uid, mode, ...command],
+          env,
+          req.stdin,
+        );
+        return { output: p.output, exited: p.exited, mode };
+      })();
       const output = (async function* () {
         const proc = await started.catch((err: unknown) => {
           const text = `The sandbox isn't ready: ${err instanceof Error ? err.message : String(err)}\n`;
@@ -312,21 +343,40 @@ export async function createSmolvmRuntime(
         if (proc) yield* proc.output;
       })();
       const exited = (async () => {
-        const proc = await started.catch(() => undefined);
-        const code = proc ? await proc.exited : cut.killed ? null : 125;
-        // Cut off from the Mac side: the wrapper may not have cleaned up, so do it here.
-        if (code === null || cut.killed)
-          await cli(
-            ['machine', 'exec', '--name', name, '--', 'sh', '-c', STEP_CLEANUP, 'sh', step, uid],
-            10_000,
-          ).catch(() => undefined);
-        return code;
+        try {
+          const proc = await started.catch(() => undefined);
+          if (!proc) return cut.killed ? null : 125;
+          const code = await proc.exited;
+          // Cut off from the Mac side: the wrapper may not have cleaned up, so do it here.
+          if (code === null || cut.killed)
+            await cli(
+              [
+                'machine',
+                'exec',
+                '--name',
+                name,
+                '--',
+                'sh',
+                '-c',
+                STEP_CLEANUP,
+                'sh',
+                step,
+                uid,
+                proc.mode,
+              ],
+              10_000,
+            ).catch(() => undefined);
+          return code;
+        } finally {
+          releaseUid?.();
+        }
       })();
       return {
         output,
         exited,
         kill: () => {
           cut.killed = true;
+          endWait();
           p?.kill(1000);
         },
       };
@@ -402,7 +452,10 @@ export async function createSmolvmRuntime(
       const dir = await dataDir(name);
       if (!dir) return 0;
       const r = await runProcess(['/usr/bin/du', '-sk', dir], { PATH });
-      return Number(new TextDecoder().decode(r.stdout).split('\t')[0] ?? 0) * 1024;
+      const kib = Number.parseInt(new TextDecoder().decode(r.stdout), 10);
+      if (r.code !== 0 || !Number.isSafeInteger(kib) || kib < 0)
+        throw new SandboxError('runtime', "Couldn't measure the sandbox disk on the Mac");
+      return kib * 1024;
     },
 
     async addAllowedHosts(name, hosts) {

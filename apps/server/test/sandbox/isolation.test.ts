@@ -9,11 +9,13 @@ import {
   defaultRuntimeDir,
   sandboxOwnerId,
 } from '../../src/runtime/sandbox-paths.ts';
+import { openDatabase } from '../../src/runtime/sqlite.ts';
 import { asAgentId, DEFAULT_SANDBOX_CONFIG } from '../../src/tools/sandbox/contract.ts';
 import {
   createRealSandboxManager,
   type RealSandboxManager,
 } from '../../src/tools/sandbox/manager.ts';
+import { clearedNotice } from '../../src/tools/sandbox/notices.ts';
 import { SandboxRecords, type SandboxRecord } from '../../src/tools/sandbox/records.ts';
 import {
   ownsVm,
@@ -120,15 +122,154 @@ function record(runtimeName: string, state: SandboxRecord['state']): SandboxReco
     activity: 'active',
     lastActiveAt: 0,
     lastUsedAt: null,
+    pausedAt: null,
     awaitingUserUntil: null,
     lastToolCallId: null,
     notice: null,
+    clearNoticePending: false,
+    clearFailed: false,
     diskBytes: 100,
     error: null,
     pausedProcesses: [],
     runningToolCalls: [],
   };
 }
+
+test('upgrading records gives existing sandboxes without a reported use a fresh clear-away period', async () => {
+  const dataDir = await temp();
+  const path = join(dataDir, 'sandboxes.sqlite');
+  const now = Date.now();
+  const { unusedClearAfterMs } = DEFAULT_SANDBOX_CONFIG;
+  const inactiveSince = now - unusedClearAfterMs - 1_000;
+  const reportedAt = now - 60_000;
+  const old = new SandboxRecords(path);
+  old.save({ ...record('old', 'stopped'), lastActiveAt: inactiveSince });
+  old.save({ ...record('recent', 'stopped'), lastActiveAt: now });
+  old.save({
+    ...record('reported', 'stopped'),
+    lastActiveAt: inactiveSince,
+    lastUsedAt: reportedAt,
+  });
+  old.save(record('deleting', 'deleting'));
+  old.save(record('deleted', 'deleted'));
+  old.close();
+
+  // Recreate the version 3 schema so the next open follows the upgrade path from mvp.
+  const oldDb = openDatabase(path);
+  oldDb.run(`
+    ALTER TABLE sandboxes DROP COLUMN paused_at;
+    ALTER TABLE sandboxes DROP COLUMN clear_notice_pending;
+    ALTER TABLE sandboxes DROP COLUMN clear_failed;
+    PRAGMA user_version = 3;
+  `);
+  oldDb.close();
+
+  const beforeUpgrade = Math.floor(Date.now() / 1_000) * 1_000;
+  const upgraded = new SandboxRecords(path);
+  let upgradeTime: number;
+  try {
+    const lastUse = Object.fromEntries(upgraded.all().map((r) => [r.agentId, r.lastUsedAt]));
+    upgradeTime = lastUse.old ?? 0;
+    expect(upgradeTime).toBeGreaterThanOrEqual(beforeUpgrade);
+    expect(upgradeTime).toBeLessThanOrEqual(Date.now());
+    expect(lastUse).toEqual({
+      old: upgradeTime,
+      recent: upgradeTime,
+      reported: reportedAt,
+      deleting: null,
+      deleted: null,
+    });
+  } finally {
+    upgraded.close();
+  }
+  const f = fakeRuntime();
+  for (const name of ['old', 'recent', 'reported', 'deleting']) f.vms.set(name, 'stopped');
+  const m = await createRealSandboxManager(
+    {
+      dataDir,
+      runtimeDir: join(dataDir, 'rt'),
+      config: DEFAULT_SANDBOX_CONFIG,
+      forbiddenMounts: [],
+    },
+    { runtime: f.runtime, log: () => undefined },
+  );
+  managers.push(m);
+  await m.reconcileOnBoot();
+  expect(m.status(asAgentId('old'))).toMatchObject({
+    state: 'stopped',
+    lastUsedAt: upgradeTime,
+    clearsAt: upgradeTime + unusedClearAfterMs,
+  });
+  expect(f.vms.has('old')).toBe(true);
+  expect(m.status(asAgentId('recent'))?.state).toBe('stopped');
+  expect(m.status(asAgentId('reported'))?.state).toBe('stopped');
+});
+
+test('clear-away backs off after remove errors and persists a broken state after four failures', async () => {
+  const dataDir = await temp();
+  const path = join(dataDir, 'sandboxes.sqlite');
+  const agent = asAgentId('stuck');
+  const f = fakeRuntime();
+  f.vms.set(agent, 'stopped');
+  const records = new SandboxRecords(path);
+  // Simulate a restart while an automatic removal was in progress.
+  records.save({
+    ...record(agent, 'deleting'),
+    lastUsedAt: 0,
+    notice: clearedNotice(),
+  });
+  records.close();
+  const attempts: number[] = [];
+  const error = 'Could not remove the test VM';
+  f.runtime.remove = () => {
+    attempts.push(Date.now());
+    return Promise.reject(new Error(error));
+  };
+  const open = async () => {
+    const m = await createRealSandboxManager(
+      {
+        dataDir,
+        runtimeDir: join(dataDir, 'rt'),
+        config: DEFAULT_SANDBOX_CONFIG,
+        forbiddenMounts: [],
+      },
+      { runtime: f.runtime, log: () => undefined },
+    );
+    managers.push(m);
+    return m;
+  };
+  const first = await open();
+  const broken = Promise.withResolvers<undefined>();
+  const unsubscribe = first.onStatusChange((status) => {
+    if (status.state === 'broken') broken.resolve(undefined);
+  });
+  try {
+    await first.reconcileOnBoot();
+    expect(attempts).toHaveLength(1);
+    expect(first.status(agent)?.state).toBe('deleting');
+    await broken.promise;
+  } finally {
+    unsubscribe();
+  }
+  expect(attempts).toHaveLength(4);
+  const [firstAt, secondAt, thirdAt, fourthAt] = attempts as [number, number, number, number];
+  expect(secondAt - firstAt).toBeGreaterThanOrEqual(1_000);
+  expect(thirdAt - secondAt).toBeGreaterThanOrEqual(2_000);
+  expect(fourthAt - thirdAt).toBeGreaterThanOrEqual(4_000);
+  expect(first.status(agent)).toMatchObject({ state: 'broken', lastUsedAt: 0, clearsAt: null });
+  expect(first.status(agent)?.notice).toBeUndefined();
+  await first.close();
+  const saved = new SandboxRecords(path);
+  try {
+    expect(saved.all()).toMatchObject([{ state: 'broken', error, clearFailed: true }]);
+  } finally {
+    saved.close();
+  }
+  const second = await open();
+  expect((await second.reconcileOnBoot()).broken).toEqual([agent]);
+  expect(attempts).toHaveLength(4);
+  expect(f.vms.has(agent)).toBe(true);
+}, 20_000);
 
 test('boot leaves foreign and unknown VMs untouched, adopts recorded legacy VMs and completes our deleting rows', async () => {
   const dataDir = await temp();

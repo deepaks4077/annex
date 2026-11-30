@@ -38,12 +38,7 @@ export type SandboxState =
  * - `awaiting-user`: kept awake for `awaitingUserKeepAliveMs`, then may pause.
  * - `idle`: paused after `idlePauseAfterMs`.
  */
-export type AgentActivity =
-  | 'active'
-  | 'awaiting-user'
-  | 'idle'
-  /** @deprecated Treated like idle. Removed in step 2 of folder sharing. */
-  | 'finished';
+export type AgentActivity = 'active' | 'awaiting-user' | 'idle';
 
 /** One folder to attach. Built by the ConversationService from its folder grants. */
 export interface MountSpec {
@@ -310,8 +305,7 @@ export interface SandboxManager {
    * After automatic clear-away, status returns a tombstone with state `deleted`,
    * a `cleared` notice and null `lastUsedAt` and `clearsAt`. The tombstone remains until
    * ensureRunning creates a fresh sandbox or an explicit destroy removes the entry.
-   * The real manager must save the tombstone and its notice in its records so they
-   * survive an app restart (step 2).
+   * The tombstone and its notice survive an app restart.
    */
   status(agentId: AgentId): SandboxStatus | undefined;
   list(): SandboxStatus[];

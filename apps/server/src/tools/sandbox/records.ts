@@ -5,7 +5,7 @@
 import { openDatabase, type SqlDatabase } from '../../runtime/sqlite.ts';
 import type { AgentActivity, MountSpec, NetworkPolicy, SandboxNotice } from './contract.ts';
 
-/** States that are stored. `none` = no row; `deleted` = row removed. */
+/** `deleted` is a clear-away tombstone. An absent row represents `none`. */
 export type StoredState =
   | 'starting'
   | 'running'
@@ -15,6 +15,7 @@ export type StoredState =
   | 'stopping'
   | 'stopped'
   | 'deleting'
+  | 'deleted'
   | 'broken';
 
 export interface SandboxRecord {
@@ -32,9 +33,14 @@ export interface SandboxRecord {
   activity: AgentActivity;
   lastActiveAt: number;
   lastUsedAt: number | null;
+  pausedAt: number | null;
   awaitingUserUntil: number | null;
   lastToolCallId: string | null;
   notice: SandboxNotice | null;
+  /** A replacement sandbox still owes its first handle the cleared notice. */
+  clearNoticePending: boolean;
+  /** Automatic removal failed repeatedly. Leave the disk for manual recovery. */
+  clearFailed: boolean;
   diskBytes: number;
   error: string | null;
   /** Commands seen running at the last pause, for the cold-start notice (SR7). */
@@ -67,6 +73,13 @@ const MIGRATIONS: string[] = [
    )`,
   `ALTER TABLE sandboxes ADD COLUMN running_tool_calls_json TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE sandboxes ADD COLUMN last_used_at INTEGER`,
+  `ALTER TABLE sandboxes ADD COLUMN paused_at INTEGER;
+   ALTER TABLE sandboxes ADD COLUMN clear_notice_pending INTEGER NOT NULL DEFAULT 0;
+   UPDATE sandboxes SET paused_at = state_changed_at WHERE state = 'paused';
+   UPDATE sandboxes SET activity = 'idle' WHERE activity = 'finished'`,
+  `ALTER TABLE sandboxes ADD COLUMN clear_failed INTEGER NOT NULL DEFAULT 0;
+   UPDATE sandboxes SET last_used_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+     WHERE last_used_at IS NULL AND state NOT IN ('deleting', 'deleted')`,
 ];
 
 interface Row {
@@ -83,9 +96,12 @@ interface Row {
   activity: AgentActivity;
   last_active_at: number;
   last_used_at: number | null;
+  paused_at: number | null;
   awaiting_user_until: number | null;
   last_tool_call_id: string | null;
   notice_json: string | null;
+  clear_notice_pending: number;
+  clear_failed: number;
   disk_bytes: number;
   error: string | null;
   paused_processes_json: string;
@@ -106,9 +122,12 @@ const fromRow = (r: Row): SandboxRecord => ({
   activity: r.activity,
   lastActiveAt: r.last_active_at,
   lastUsedAt: r.last_used_at,
+  pausedAt: r.paused_at,
   awaitingUserUntil: r.awaiting_user_until,
   lastToolCallId: r.last_tool_call_id,
   notice: r.notice_json ? (JSON.parse(r.notice_json) as SandboxNotice) : null,
+  clearNoticePending: r.clear_notice_pending === 1,
+  clearFailed: r.clear_failed === 1,
   diskBytes: r.disk_bytes,
   error: r.error,
   pausedProcesses: JSON.parse(r.paused_processes_json) as string[],
@@ -129,9 +148,12 @@ const toRow = (s: SandboxRecord): Row => ({
   activity: s.activity,
   last_active_at: s.lastActiveAt,
   last_used_at: s.lastUsedAt,
+  paused_at: s.pausedAt,
   awaiting_user_until: s.awaitingUserUntil,
   last_tool_call_id: s.lastToolCallId,
   notice_json: s.notice ? JSON.stringify(s.notice) : null,
+  clear_notice_pending: Number(s.clearNoticePending),
+  clear_failed: Number(s.clearFailed),
   disk_bytes: s.diskBytes,
   error: s.error,
   paused_processes_json: JSON.stringify(s.pausedProcesses),

@@ -15,11 +15,15 @@ import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
 import {
+  MAX_DOWNLOAD_BYTES,
   SandboxError,
   type AgentActivity,
   type AgentId,
   type CreateSandboxManager,
+  type ExecBytesRequest,
+  type ExecBytesResult,
   type ExecEvent,
+  type ExecExit,
   type ExecRequest,
   type MountSpec,
   type NetworkPolicy,
@@ -38,7 +42,7 @@ import { sandboxOwnerId } from '../../runtime/sandbox-paths.ts';
 import { FETCH_IMAGE_HINT, type BaseImage } from './image.ts';
 import { createSmolvmRuntime } from './smolvm.ts';
 import { AGENT_GUEST_PATH, AGENT_HOME } from './guest-guards.ts';
-import { resetNotice, unresponsiveNotice } from './notices.ts';
+import { clearedNotice, resetNotice, unresponsiveNotice } from './notices.ts';
 
 /** The Locked list. The caller passes it in deps; this is the default it should use. */
 export const lockedForbiddenMounts = (home = homedir()): string[] => [
@@ -73,6 +77,10 @@ const ROOT_ENV: Record<string, string> = {
 /** the health probe's time limit, and the steps after which it runs. */
 const HEALTH_TIMEOUT_MS = 5_000;
 const LONG_STEP_MS = 10_000;
+const DISK_PROBE_TIMEOUT_MS = 5_000;
+const BUSY_TIMER_RETRY_MS = 100;
+const FAILED_TIMER_RETRY_MS = 1_000;
+const CLEAR_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
@@ -86,6 +94,7 @@ interface Box {
   running: Map<number, { kill: (reason: KillReason) => void }>;
   drained: (() => void)[];
   timer: ReturnType<typeof setTimeout> | undefined;
+  clearRetry: { failures: number; at: number } | undefined;
   generation: number;
   noticeUndelivered: boolean;
   /** Set by reconciliation when the record says stopped but the VM is gone. */
@@ -105,6 +114,8 @@ export interface RealSandboxOptions {
   baseImage?: BaseImage;
   /** Free bytes on the runtime folder's disk; replaceable to test the low-disk path. */
   freeDiskBytes?: (dir: string) => Promise<number>;
+  /** Use a smaller stdout limit without transferring 1 GB (tests only). */
+  maxDownloadBytesForTest?: number;
   /** Structured log line (the app's logger). Default: a JSON line on stdout. */
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
@@ -202,6 +213,7 @@ export async function createRealSandboxManager(
       image: opts.baseImage ?? defaultBaseImage(),
     }));
   const freeDisk = opts.freeDiskBytes ?? statfsFree;
+  const maxDownloadBytes = opts.maxDownloadBytesForTest ?? MAX_DOWNLOAD_BYTES;
   const log =
     opts.log ??
     ((msg: string, extra: Record<string, unknown> = {}) => {
@@ -260,6 +272,7 @@ export async function createRealSandboxManager(
       running: new Map(),
       drained: [],
       timer: undefined,
+      clearRetry: undefined,
       generation: 0,
       noticeUndelivered: false,
       vmMissing: false,
@@ -272,14 +285,17 @@ export async function createRealSandboxManager(
     state: box.rec.state,
     lastActiveAt: box.rec.lastActiveAt,
     lastUsedAt: box.rec.lastUsedAt,
-    clearsAt: box.rec.lastUsedAt === null ? null : box.rec.lastUsedAt + config.unusedClearAfterMs,
+    clearsAt:
+      box.rec.lastUsedAt === null || box.rec.clearFailed
+        ? null
+        : box.rec.lastUsedAt + config.unusedClearAfterMs,
     activity: box.rec.activity,
     diskBytes: box.rec.diskBytes,
     pendingRestart: {
       mounts: sortedMounts(box.rec.mounts) !== sortedMounts(box.desired.mounts),
       network: !sameNetwork(box.rec.network, box.desired.network),
     },
-    ...(box.rec.notice ? { notice: box.rec.notice } : {}),
+    ...(box.rec.notice && box.rec.state !== 'deleting' ? { notice: box.rec.notice } : {}),
     ...(box.failedChecks >= 2 ? { unresponsive: true } : {}),
   });
 
@@ -296,8 +312,11 @@ export async function createRealSandboxManager(
   /** Writes the state (before the runtime is called) and tells listeners. */
   const setState = (box: Box, state: StoredState) => {
     if (box.rec.state === 'running' && state !== 'running') box.generation++;
+    const now = Date.now();
+    if (state === 'paused') box.rec.pausedAt ??= now;
+    else if (state !== 'resuming' && state !== 'stopping') box.rec.pausedAt = null;
     box.rec.state = state;
-    box.rec.stateChangedAt = Date.now();
+    box.rec.stateChangedAt = now;
     records.save(box.rec);
     emit(statusOf(box));
   };
@@ -309,15 +328,21 @@ export async function createRealSandboxManager(
   const markBroken = (box: Box, err: unknown) => {
     box.rec.error = errText(err);
     setState(box, 'broken');
+    schedule(box);
   };
 
-  const refreshDisk = async (box: Box) => {
-    try {
-      box.rec.diskBytes = await runtime.diskUsage(box.rec.runtimeName);
-      save(box);
-    } catch {
-      // best effort
+  const refreshDisk = async (box: Box, trim = false) => {
+    if (trim) {
+      // The Mac keeps the allocation for deleted files until the guest sends a discard.
+      await rawExec(box, ['timeout', '-k', '1s', '3s', 'fstrim', '-a'], {
+        user: 'root',
+        timeoutMs: DISK_PROBE_TIMEOUT_MS,
+      }).catch(() => undefined);
     }
+    const bytes = await runtime.diskUsage(box.rec.runtimeName);
+    box.rec.diskBytes = bytes;
+    save(box);
+    return bytes;
   };
 
   // ---- Per-agent queue and the global capacity lock --------------------------------
@@ -434,31 +459,50 @@ export async function createRealSandboxManager(
     if (box.timer) clearTimeout(box.timer);
     box.timer = undefined;
   };
-  const arm = (box: Box, ms: number, fn: () => Promise<unknown>) => {
+  const clearNoticeOf = (box: Box) =>
+    box.rec.notice?.kind === 'cleared' ? box.rec.notice : undefined;
+
+  const clearDueAt = (box: Box) => {
+    const { state, stateChangedAt, lastUsedAt } = box.rec;
+    if (box.rec.clearFailed) return Infinity;
+    if (state === 'deleting' && clearNoticeOf(box))
+      return Math.max(stateChangedAt, box.clearRetry?.at ?? stateChangedAt);
+    if (!['running', 'paused', 'stopped', 'broken'].includes(state) || lastUsedAt === null)
+      return Infinity;
+    return lastUsedAt + config.unusedClearAfterMs;
+  };
+
+  const stopDueAt = (box: Box) =>
+    box.rec.state === 'paused' && box.rec.pausedAt !== null
+      ? box.rec.pausedAt + config.pausedToStoppedAfterMs
+      : Infinity;
+
+  const idleDueAt = (box: Box) => {
+    const { state, activity, lastActiveAt } = box.rec;
+    if (state !== 'running' || activity === 'active') return Infinity;
+    return (
+      lastActiveAt +
+      (activity === 'awaiting-user' ? config.awaitingUserKeepAliveMs : config.idlePauseAfterMs)
+    );
+  };
+
+  const schedule = (box: Box, retryMs = 0) => {
     clearTimer(box);
     if (closed) return;
+    const deadline = Math.min(clearDueAt(box), stopDueAt(box), idleDueAt(box));
+    if (!Number.isFinite(deadline)) return;
+    const delay = deadline - Date.now();
+    const busyRetry = delay <= 0 && box.running.size > 0 ? BUSY_TIMER_RETRY_MS : 0;
     box.timer = setTimeout(
       () => {
         box.timer = undefined;
-        void fn().catch(() => undefined);
+        void serial(box.agentId, () => runTimers(box)).catch((err: unknown) => {
+          log('sandbox: lifecycle timer failed', { agentId: box.agentId, error: errText(err) });
+        });
       },
-      Math.min(ms, 2 ** 31 - 1),
+      Math.min(2 ** 31 - 1, Math.max(delay, retryMs, busyRetry)),
     );
     box.timer.unref();
-  };
-
-  const schedule = (box: Box) => {
-    clearTimer(box);
-    const { state, activity } = box.rec;
-    if (state === 'paused') {
-      arm(box, config.pausedToStoppedAfterMs, () => manager.stop(box.agentId, 'paused too long'));
-      return;
-    }
-    if (state !== 'running') return;
-    if (activity === 'idle' || activity === 'finished')
-      arm(box, config.idlePauseAfterMs, () => manager.pause(box.agentId, 'idle'));
-    if (activity === 'awaiting-user')
-      arm(box, config.awaitingUserKeepAliveMs, () => manager.pause(box.agentId, 'idle'));
   };
 
   // ---- Commands ----------------------------------------------------------------------
@@ -471,11 +515,16 @@ export async function createRealSandboxManager(
   const track = (box: Box, kill: (reason: KillReason) => void) => {
     const id = nextExecId++;
     box.running.set(id, { kill });
-    box.rec.lastActiveAt = Date.now();
+    const updateActivity = () => {
+      box.rec.lastActiveAt = Date.now();
+      save(box);
+      schedule(box);
+    };
+    updateActivity();
     return () => {
       box.running.delete(id);
-      box.rec.lastActiveAt = Date.now();
       if (box.running.size === 0) for (const r of box.drained.splice(0)) r();
+      updateActivity();
     };
   };
 
@@ -553,12 +602,97 @@ export async function createRealSandboxManager(
     }
   }
 
+  const runBytes = (box: Box, req: ExecBytesRequest): ExecBytesResult => {
+    const proc = runtime.exec(box.rec.runtimeName, {
+      argv: req.argv,
+      cwd: AGENT_HOME,
+      env: DEFAULT_GUEST_ENV,
+      user: 'agent',
+      ...(req.stdin ? { stdin: req.stdin } : {}),
+    });
+    let reason: KillReason | undefined;
+    let done = false;
+    const kill = (why: KillReason) => {
+      if (done || reason) return;
+      reason = why;
+      proc.kill();
+    };
+    const untrack = track(box, kill);
+    const timer = setTimeout(() => kill('timeout'), req.timeoutMs);
+    const onAbort = () => kill('aborted');
+    req.signal?.addEventListener('abort', onAbort);
+    if (req.signal?.aborted) onAbort();
+
+    let output!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled = false;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) {
+        output = controller;
+      },
+      cancel() {
+        cancelled = true;
+        kill('aborted');
+      },
+    });
+    const collect = async (): Promise<{ exit: ExecExit; stderr: string }> => {
+      let stderr = '';
+      let size = 0;
+      let failed = false;
+      const dec = new TextDecoder();
+      try {
+        for await (const chunk of proc.output) {
+          if (reason) break;
+          if (chunk.stream === 'stderr') {
+            stderr += dec.decode(chunk.data, { stream: true });
+            continue;
+          }
+          size += chunk.data.byteLength;
+          if (size > maxDownloadBytes)
+            throw new SandboxError(
+              'runtime',
+              'This item is too big to download for now (1 GB limit)',
+            );
+          // Without backpressure, the stdout queue is unbounded below the 1 GB cap.
+          output.enqueue(chunk.data);
+        }
+      } catch (err) {
+        failed = true;
+        if (!cancelled) output.error(err);
+        kill('killed');
+      }
+      try {
+        const code = await proc.exited;
+        return {
+          exit: reason ? { code: null, signal: reason } : { code },
+          stderr: stderr + dec.decode(),
+        };
+      } finally {
+        done = true;
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', onAbort);
+        // If the command was cancelled before starting, no child took ownership of stdin.
+        if (req.stdin && !req.stdin.locked) void req.stdin.cancel().catch(() => undefined);
+        if (!cancelled && !failed) output.close();
+        untrack();
+      }
+    };
+    const result = collect();
+    return { stdout, exited: result.then((r) => r.exit), stderr: result.then((r) => r.stderr) };
+  };
+
   /** An internal command with raw output, counted as in flight. */
   const rawExec = async (
     box: Box,
     argv: string[],
-    stdin?: Uint8Array,
-    user: 'agent' | 'root' = 'agent',
+    {
+      stdin,
+      user = 'agent',
+      timeoutMs,
+    }: {
+      stdin?: Uint8Array;
+      user?: 'agent' | 'root';
+      timeoutMs?: number;
+    } = {},
   ) => {
     const proc = runtime.exec(box.rec.runtimeName, {
       argv,
@@ -570,6 +704,7 @@ export async function createRealSandboxManager(
     const untrack = track(box, () => {
       proc.kill();
     });
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => proc.kill(), timeoutMs);
     try {
       const out: Uint8Array[] = [];
       let err = '';
@@ -580,6 +715,7 @@ export async function createRealSandboxManager(
       }
       return { code: await proc.exited, stdout: Buffer.concat(out), stderr: err.trim() };
     } finally {
+      clearTimeout(timer);
       untrack();
     }
   };
@@ -643,18 +779,19 @@ export async function createRealSandboxManager(
         throw new SandboxError('busy', `Sandbox is ${box.rec.state}`);
       return box;
     };
-    const notice = box.noticeUndelivered && box.rec.notice ? box.rec.notice : undefined;
+    const notice = box.noticeUndelivered || box.rec.clearNoticePending ? box.rec.notice : null;
     box.noticeUndelivered = false;
+    if (box.rec.clearNoticePending) {
+      box.rec.clearNoticePending = false;
+      save(box);
+    }
     return {
       agentId: box.agentId,
       ...(notice ? { notice } : {}),
       exec: async function* (req: ExecRequest) {
         yield* run(check(), req);
       },
-      execBytes: () => {
-        check();
-        throw new SandboxError('runtime', 'not built yet');
-      },
+      execBytes: (req) => runBytes(check(), req),
       readFile: async (p) => {
         const r = await rawExec(check(), ['sh', '-c', READ, 'sh', guestPath(p)]);
         if (r.code === 44) throw new SandboxError('no_such_file', `No such file: ${p}`);
@@ -663,7 +800,7 @@ export async function createRealSandboxManager(
         return new Uint8Array(r.stdout);
       },
       writeFile: async (p, data) => {
-        const r = await rawExec(check(), ['sh', '-c', WRITE, 'sh', guestPath(p)], data);
+        const r = await rawExec(check(), ['sh', '-c', WRITE, 'sh', guestPath(p)], { stdin: data });
         if (r.code !== 0) throw new SandboxError('runtime', `Couldn't write ${p}: ${r.stderr}`);
       },
     };
@@ -673,7 +810,7 @@ export async function createRealSandboxManager(
   const guestProcesses = async (box: Box): Promise<string[]> => {
     try {
       const r = await Promise.race([
-        rawExec(box, GUEST_PS_ARGV, undefined, 'root'),
+        rawExec(box, GUEST_PS_ARGV, { user: 'root' }),
         sleep(3000).then(() => undefined),
       ]);
       if (r?.code !== 0) return [];
@@ -721,6 +858,7 @@ export async function createRealSandboxManager(
     box.rec.memoryMb = spec.memoryMb;
     box.rec.cpus = spec.cpus;
     box.rec.error = null;
+    box.rec.clearFailed = false;
     box.vmMissing = false;
     if (notice) {
       box.rec.notice = notice;
@@ -749,9 +887,11 @@ export async function createRealSandboxManager(
     checkNetwork(needs.network);
     let box = boxes.get(agentId);
     // Anything that boots from the image checks it first, before any record changes.
-    if (!box || ['stopped', 'broken'].includes(box.rec.state)) await runtime.checkImage();
+    if (!box || ['stopped', 'broken', 'deleted'].includes(box.rec.state))
+      await runtime.checkImage();
 
-    if (!box) {
+    if (!box || box.rec.state === 'deleted') {
+      const notice = box ? clearNoticeOf(box) : undefined;
       const now = Date.now();
       const created: Box = newBox(agentId, {
         agentId,
@@ -767,9 +907,12 @@ export async function createRealSandboxManager(
         activity: 'active',
         lastActiveAt: now,
         lastUsedAt: null,
+        pausedAt: null,
         awaitingUserUntil: null,
         lastToolCallId: null,
-        notice: null,
+        notice: notice ?? null,
+        clearNoticePending: notice !== undefined,
+        clearFailed: false,
         diskBytes: 0,
         error: null,
         pausedProcesses: [],
@@ -786,7 +929,8 @@ export async function createRealSandboxManager(
       try {
         await runtime.create(box.rec.runtimeName, await specOf(box, needs));
       } catch (err) {
-        markBroken(box, err);
+        if (notice) await doDestroy(box, notice).catch(() => undefined);
+        else markBroken(box, err);
         throw new SandboxError('runtime', `The sandbox couldn't be created: ${errText(err)}`);
       }
       setState(box, 'running');
@@ -851,9 +995,12 @@ export async function createRealSandboxManager(
   };
 
   const doStop = async (box: Box, notice?: SandboxNotice) => {
+    const wasRunning = box.rec.state === 'running';
     clearTimer(box);
     setState(box, 'stopping');
     await waitForDrain(box);
+    // A paused VM was already trimmed before its snapshot.
+    if (wasRunning) await refreshDisk(box, true).catch(() => undefined);
     try {
       await runtime.stop(box.rec.runtimeName);
     } catch (err) {
@@ -865,9 +1012,105 @@ export async function createRealSandboxManager(
       box.noticeUndelivered = true;
     }
     box.rec.pausedProcesses = [];
-    await refreshDisk(box); // before the state change, so listeners see the size
+    await refreshDisk(box).catch(() => undefined); // report the size after dropping live state
     setState(box, 'stopped');
     schedule(box);
+  };
+
+  const doPause = async (box: Box, reason: PauseReason) => {
+    if (box.running.size > 0 && (reason === 'idle' || reason === 'capacity')) {
+      if (reason === 'idle') schedule(box);
+      return;
+    }
+    clearTimer(box);
+    setState(box, 'pausing');
+    await waitForDrain(box);
+    await refreshDisk(box, true).catch(() => undefined);
+    // SR8: a pause writes up to the VM's memory to disk. If that won't fit, stop instead.
+    const need = box.rec.memoryMb * MIB * 1.2 + config.minFreeHostDiskGb * GIB;
+    const free = await freeDisk(runtimeDir).catch(() => Number.POSITIVE_INFINITY);
+    if (free < need) {
+      await doStop(box, lowDiskNotice());
+      return;
+    }
+    box.rec.pausedProcesses = await guestProcesses(box);
+    try {
+      await runtime.pause(box.rec.runtimeName);
+    } catch (err) {
+      const now = (await runtime.list()).find((v) => v.name === box.rec.runtimeName)?.state;
+      if (now === 'running') {
+        setState(box, 'running');
+        schedule(box, FAILED_TIMER_RETRY_MS);
+      } else markBroken(box, err);
+      if (reason === 'user' || reason === 'shutdown')
+        throw new SandboxError('runtime', `The sandbox couldn't be paused: ${errText(err)}`);
+      return;
+    }
+    await refreshDisk(box).catch(() => undefined); // include the snapshot
+    setState(box, 'paused');
+    schedule(box);
+  };
+
+  const doDestroy = async (box: Box, notice?: SandboxNotice) => {
+    clearTimer(box);
+    if (box.rec.state !== 'deleted') {
+      // Keep the reason in the deleting row so reboot can finish an interrupted clear-away.
+      box.rec.notice = notice ?? null;
+      setState(box, 'deleting');
+      killAll(box, 'killed');
+      await waitForDrain(box);
+      try {
+        await runtime.remove(box.rec.runtimeName);
+      } catch (err) {
+        if (notice) retryClear(box, err);
+        throw err;
+      }
+    }
+    box.rec.diskBytes = 0;
+    box.rec.lastUsedAt = null;
+    box.rec.notice = notice ?? null;
+    box.rec.clearNoticePending = false;
+    box.rec.clearFailed = false;
+    box.clearRetry = undefined;
+    box.failedChecks = 0;
+    if (notice) {
+      box.rec.mounts = [];
+      box.rec.network = { allow: [] };
+      box.desired = { mounts: box.rec.mounts, network: box.rec.network };
+      box.rec.pausedProcesses = [];
+      box.rec.error = null;
+      setState(box, 'deleted');
+    } else {
+      records.remove(box.agentId);
+      boxes.delete(box.agentId);
+      emit({ ...statusOf(box), state: 'deleted' });
+    }
+  };
+
+  const retryClear = (box: Box, err: unknown) => {
+    const failures = box.clearRetry?.failures ?? 0;
+    const delay = CLEAR_RETRY_DELAYS_MS[failures];
+    if (delay === undefined) {
+      // Persist the failure so the next boot does not start another round of retries.
+      box.rec.clearFailed = true;
+      box.rec.notice = null;
+      box.rec.clearNoticePending = false;
+      box.clearRetry = undefined;
+      markBroken(box, err);
+      return;
+    }
+    box.clearRetry = { failures: failures + 1, at: Date.now() + delay };
+    schedule(box);
+  };
+
+  const runTimers = async (box: Box) => {
+    if (closed || boxes.get(box.agentId) !== box) return;
+    const now = Date.now();
+    if (box.running.size > 0) schedule(box);
+    else if (clearDueAt(box) <= now) await doDestroy(box, clearedNotice());
+    else if (stopDueAt(box) <= now) await doStop(box);
+    else if (idleDueAt(box) <= now) await doPause(box, 'idle');
+    else schedule(box);
   };
 
   const settle = async (name: string) => {
@@ -881,16 +1124,20 @@ export async function createRealSandboxManager(
 
   const manager: RealSandboxManager = {
     runtime,
-    runtimeNameOf: (agentId) => boxes.get(agentId)?.rec.runtimeName,
+    runtimeNameOf: (agentId) => {
+      const box = boxes.get(agentId);
+      if (box?.rec.state !== 'deleted') return box?.rec.runtimeName;
+    },
     interruptedAtBoot: () => [...interrupted],
     hostWarnings: () => [...warnings],
 
     ensureRunning: (agentId, needs) => serial(agentId, () => doEnsure(agentId, needs)),
 
     noteActivity(agentId, activity: AgentActivity) {
+      if (closed) return;
       try {
         const box = boxes.get(agentId);
-        if (!box || box.rec.state === 'deleting') return;
+        if (!box || box.rec.state === 'deleting' || box.rec.state === 'deleted') return;
         const now = Date.now();
         box.rec.activity = activity;
         box.rec.lastActiveAt = now;
@@ -907,66 +1154,51 @@ export async function createRealSandboxManager(
       if (closed || !Number.isFinite(at)) return;
       try {
         const box = boxes.get(agentId);
-        if (!box || box.rec.state === 'deleting') {
+        if (!box || box.rec.state === 'deleting' || box.rec.state === 'deleted') {
           pendingUse.set(agentId, Math.max(at, pendingUse.get(agentId) ?? at));
           return;
         }
         box.rec.lastUsedAt = Math.max(at, box.rec.lastUsedAt ?? at);
         save(box);
+        schedule(box);
         emit(statusOf(box));
       } catch {
         // never throws
       }
     },
 
-    diskHeadroom(agentId) {
-      if (boxes.get(agentId)?.rec.state !== 'running')
-        return Promise.reject(new SandboxError('busy', 'The sandbox is not running'));
-      const used = [...boxes.values()].reduce((total, box) => total + box.rec.diskBytes, 0);
-      // Step 2 also caps this by free space inside the guest.
-      return Promise.resolve(Math.max(0, config.totalDiskLimitGb * GIB - used));
-    },
+    diskHeadroom: (agentId) =>
+      serial(agentId, async () => {
+        const box = boxes.get(agentId);
+        if (box?.rec.state !== 'running')
+          throw new SandboxError('busy', 'The sandbox is not running');
+        const ownBytes = await refreshDisk(box, true);
+        const others = [...boxes.values()].filter((b) => b !== box && b.rec.state !== 'deleted');
+        // Other running sandboxes may have grown since the last time we saved their sizes.
+        const [df, otherBytes] = await Promise.all([
+          rawExec(box, ['df', '-B1', '--output=avail', AGENT_HOME], {
+            user: 'root',
+            timeoutMs: DISK_PROBE_TIMEOUT_MS,
+          }),
+          Promise.all(others.map((b) => runtime.diskUsage(b.rec.runtimeName))),
+        ]);
+        const guestFree = Number(new TextDecoder().decode(df.stdout).trim().split('\n')[1]);
+        if (df.code !== 0 || !Number.isSafeInteger(guestFree) || guestFree < 0)
+          throw new SandboxError('runtime', "Couldn't measure free space inside Alex's computer");
+        const used = otherBytes.reduce((total, bytes) => total + bytes, ownBytes);
+        return Math.max(0, Math.min(config.totalDiskLimitGb * GIB - used, guestFree));
+      }),
 
     pause: (agentId, reason: PauseReason) =>
       serial(agentId, async () => {
         const box = boxes.get(agentId);
-        if (box?.rec.state !== 'running') return;
-        if (box.running.size > 0 && (reason === 'idle' || reason === 'capacity')) {
-          if (reason === 'idle') schedule(box);
-          return;
-        }
-        clearTimer(box);
-        setState(box, 'pausing');
-        await waitForDrain(box);
-        // SR8: a pause writes up to the VM's memory to disk. If that won't fit, stop instead.
-        const need = box.rec.memoryMb * MIB * 1.2 + config.minFreeHostDiskGb * GIB;
-        const free = await freeDisk(runtimeDir).catch(() => Number.POSITIVE_INFINITY);
-        if (free < need) {
-          await doStop(box, lowDiskNotice());
-          return;
-        }
-        box.rec.pausedProcesses = await guestProcesses(box);
-        try {
-          await runtime.pause(box.rec.runtimeName);
-        } catch (err) {
-          const now = (await runtime.list()).find((v) => v.name === box.rec.runtimeName)?.state;
-          if (now === 'running') {
-            setState(box, 'running');
-            schedule(box);
-          } else markBroken(box, err);
-          if (reason === 'user' || reason === 'shutdown')
-            throw new SandboxError('runtime', `The sandbox couldn't be paused: ${errText(err)}`);
-          return;
-        }
-        await refreshDisk(box);
-        setState(box, 'paused');
-        schedule(box);
+        if (box?.rec.state === 'running') await doPause(box, reason);
       }),
 
     stop: (agentId) =>
       serial(agentId, async () => {
         const box = boxes.get(agentId);
-        if (!box || box.rec.state === 'stopped' || box.rec.state === 'deleting') return;
+        if (!box || ['stopped', 'deleting', 'deleted'].includes(box.rec.state)) return;
         await doStop(box);
       }),
 
@@ -974,38 +1206,29 @@ export async function createRealSandboxManager(
       serial(agentId, async () => {
         const box = boxes.get(agentId);
         pendingUse.delete(agentId);
-        if (!box) return;
-        clearTimer(box);
-        setState(box, 'deleting');
-        killAll(box, 'killed');
-        await waitForDrain(box);
-        await runtime.remove(box.rec.runtimeName);
-        records.remove(agentId);
-        boxes.delete(agentId);
-        box.generation++;
-        emit({ ...statusOf(box), state: 'deleted' });
+        if (box) await doDestroy(box);
       }),
 
     // (G5): only on your click; never while a step runs.
     reset: (agentId) => {
       const now = boxes.get(agentId);
-      if (!now || now.rec.state === 'deleting')
+      if (!now || now.rec.state === 'deleting' || now.rec.state === 'deleted')
         return Promise.reject(new SandboxError('not_found', 'No sandbox for this agent'));
       if (now.running.size > 0)
         return Promise.reject(new SandboxError('busy', 'Stop the running step first'));
       return serial(agentId, async () => {
         if (closed) throw new SandboxError('runtime', 'The sandbox manager is shutting down');
         const box = boxes.get(agentId);
-        if (!box || box.rec.state === 'deleting')
+        if (!box || box.rec.state === 'deleting' || box.rec.state === 'deleted')
           throw new SandboxError('not_found', 'No sandbox for this agent');
         if (box.running.size > 0) throw new SandboxError('busy', 'Stop the running step first');
-        clearTimer(box);
         await runtime.checkImage();
-        if (box.rec.state === 'running') setState(box, 'starting');
-        else
-          await withSlot(agentId, () => {
-            setState(box, 'starting');
-          });
+        const start = () => {
+          clearTimer(box);
+          setState(box, 'starting');
+        };
+        if (box.rec.state === 'running') start();
+        else await withSlot(agentId, start);
         // The latest folders and sites: a reset is a fresh start.
         const needs: SandboxNeeds = {
           mounts: box.desired.mounts,
@@ -1023,6 +1246,7 @@ export async function createRealSandboxManager(
         box.rec.mounts = needs.mounts;
         box.rec.network = needs.network;
         box.rec.error = null;
+        box.rec.clearFailed = false;
         box.rec.pausedProcesses = [];
         box.vmMissing = false;
         box.failedChecks = 0;
@@ -1056,24 +1280,24 @@ export async function createRealSandboxManager(
       const ownership = { ownerId, recordedNames: records.all().map((r) => r.runtimeName) };
       const vms = new Map((await runtime.list()).map((v) => [v.name, v.state]));
       for (const box of [...boxes.values()]) {
+        if (box.rec.state === 'deleted') continue;
         for (const toolCallId of box.rec.runningToolCalls)
           interrupted.push({ agentId: box.agentId, toolCallId });
         box.rec.runningToolCalls = [];
         save(box);
         const name = box.rec.runtimeName;
         let vm = vms.get(name);
-        if (vm === 'other') vm = await settle(name);
         vms.delete(name);
         const to = (state: StoredState) => {
           if (box.rec.state !== state) setState(box, state);
         };
         try {
+          if (box.rec.state === 'deleting') {
+            await doDestroy(box, clearNoticeOf(box));
+            continue;
+          }
+          if (vm === 'other') vm = await settle(name);
           switch (box.rec.state) {
-            case 'deleting':
-              await runtime.remove(name);
-              records.remove(box.agentId);
-              boxes.delete(box.agentId);
-              continue;
             case 'starting':
             case 'resuming':
             case 'running':
@@ -1085,12 +1309,18 @@ export async function createRealSandboxManager(
                 // Commands from before the crash may still run: kill them (not re-run).
                 await runtime.killStrayCommands(name);
                 to('running');
-              } else if (vm === 'paused') to('paused');
-              else if (vm === 'stopped') to('stopped');
+              } else if (vm === 'paused') {
+                // A crash during a pause can leave only the transition's timestamp.
+                box.rec.pausedAt ??= box.rec.stateChangedAt;
+                to('paused');
+              } else if (vm === 'stopped') to('stopped');
               else if (vm === undefined) {
                 if (box.rec.state === 'starting' && box.rec.diskBytes === 0) {
-                  records.remove(box.agentId);
-                  boxes.delete(box.agentId);
+                  if (box.rec.clearNoticePending) await doDestroy(box, clearNoticeOf(box));
+                  else {
+                    records.remove(box.agentId);
+                    boxes.delete(box.agentId);
+                  }
                   continue;
                 }
                 box.vmMissing = true;
@@ -1106,9 +1336,8 @@ export async function createRealSandboxManager(
               continue;
           }
           report.adopted.push(box.agentId);
-          schedule(box);
         } catch (err) {
-          markBroken(box, err);
+          if (box.rec.state !== 'deleting') markBroken(box, err);
           report.broken.push(box.agentId);
         }
       }
@@ -1122,6 +1351,16 @@ export async function createRealSandboxManager(
         report.removedOrphans.push(name);
       }
       await runtime.sweepLeftovers(ownership).catch(() => []);
+      // Catch up before the caller can resume any conversation. The same deadlines drive live timers.
+      for (const box of boxes.values()) {
+        try {
+          await serial(box.agentId, () => runTimers(box));
+        } catch (err) {
+          log('sandbox: lifecycle timer failed', { agentId: box.agentId, error: errText(err) });
+          if (!report.broken.includes(box.agentId)) report.broken.push(box.agentId);
+        }
+      }
+      report.adopted = report.adopted.filter((id) => boxes.get(id)?.rec.state !== 'deleted');
       log('sandbox: runtime reconciled', { runtimeDir, unownedVms });
       return report;
     },

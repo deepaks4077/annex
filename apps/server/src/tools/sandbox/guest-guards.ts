@@ -30,6 +30,7 @@ export const OPEN_FILES_CAP = 4096;
 /** Memory kept back from `alex` for root's clean-up and the health probe. */
 const ROOT_RESERVE_KB = 128 * 1024;
 const CG = '/sys/fs/cgroup/alex';
+const AS_AGENT = `setpriv --reuid=${AGENT_USER} --regid=${AGENT_USER} --clear-groups --no-new-privs --`;
 
 /** The uid `alex` gets: the Mac user's own (never root). */
 export const agentUid = (hostUid = process.getuid?.()) =>
@@ -37,7 +38,7 @@ export const agentUid = (hostUid = process.getuid?.()) =>
 
 /**
  * Root, at every boot and before the first command in each app run (idempotent): `/tmp`, `/work`,
- * the user, its home, and the cgroup with the caps. `$1` is the uid. Prints `ready`.
+ * the user, its home, and the cgroup with the caps. `$1` is the uid. Prints the cleanup mode.
  */
 export const GUEST_SETUP = [
   "grep -q ' /tmp tmpfs ' /proc/mounts || mount -t tmpfs -o mode=1777 tmpfs /tmp",
@@ -46,6 +47,8 @@ export const GUEST_SETUP = [
   `if ! id -u ${AGENT_USER} >/dev/null 2>&1; then useradd -o -u "$1" -g ${AGENT_USER} -M -d ${AGENT_HOME} -s /bin/bash ${AGENT_USER} || exit 1;`,
   `elif [ "$(id -u ${AGENT_USER})" != "$1" ]; then usermod -o -u "$1" ${AGENT_USER} || exit 1; fi`,
   `mkdir -p ${AGENT_HOME} && chown ${AGENT_USER}:${AGENT_USER} ${AGENT_HOME} && chmod 755 ${AGENT_HOME}`,
+  // Drop root before checking the path. A full disk must still let Alex run a cleanup command.
+  `${AS_AGENT} sh -c 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then mkdir -p -- "$1"; fi' sh ${AGENT_HOME}/shared || true`,
   `if [ -f /sys/fs/cgroup/cgroup.controllers ] && { [ -d ${CG} ] || mkdir ${CG} 2>/dev/null; }; then`,
   "  echo '+pids +memory' > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null",
   `  echo '+pids +memory' > ${CG}/cgroup.subtree_control 2>/dev/null`,
@@ -53,44 +56,45 @@ export const GUEST_SETUP = [
   '  while read -r k v _; do [ "$k" = MemTotal: ] && m=$v; done < /proc/meminfo',
   `  [ -n "$m" ] && echo $(( (m - ${String(ROOT_RESERVE_KB)}) * 1024 )) > ${CG}/memory.max 2>/dev/null`,
   'fi',
-  'echo ready',
+  `if [ -w ${CG}/cgroup.kill ]; then echo cgroup; else echo uid; fi`,
 ].join('\n');
 
-const DROP = `prlimit --nofile=${String(OPEN_FILES_CAP)}:${String(OPEN_FILES_CAP)} -- setpriv --reuid=${AGENT_USER} --regid=${AGENT_USER} --clear-groups --no-new-privs --`;
+const DROP = `prlimit --nofile=${String(OPEN_FILES_CAP)}:${String(OPEN_FILES_CAP)} -- ${AS_AGENT}`;
 
-/** Kills every process of `alex` in group `$1`, or (no cgroup) every process of uid `$2`. */
+/** Kills the step group `$1` or, in serialized uid mode, every process of uid `$2`. */
 const KILL_STEP = [
   'kill_step() {',
-  '  if [ -d "$1" ]; then',
+  '  if [ "$3" = uid ]; then',
+  '    for d in /proc/[0-9]*; do [ "$(stat -c %u "$d" 2>/dev/null)" = "$2" ] && kill -9 "${d#/proc/}" 2>/dev/null; done',
+  '  elif [ -d "$1" ]; then',
   '    echo 1 > "$1/cgroup.kill" 2>/dev/null',
   '    i=0; while [ -s "$1/cgroup.procs" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done',
   '    rmdir "$1" 2>/dev/null',
-  '  elif [ ! -d ' + CG + ' ]; then',
-  '    for d in /proc/[0-9]*; do [ "$(stat -c %u "$d" 2>/dev/null)" = "$2" ] && kill -9 "${d#/proc/}" 2>/dev/null; done',
   '  fi',
   '  true',
   '}',
 ].join('\n');
 
 /**
- * Root: runs `$3…` as `alex` in step group `$1` (uid `$2`), then cleans up, and exits with the
- * command's code. Without cgroup v2, the process cap is `prlimit --nproc`.
+ * Root: runs `$4…` as `alex` in step group `$1` (uid `$2`), then cleans up, and exits with the
+ * command's code. In uid mode (`$3`), the process cap is `prlimit --nproc`.
  */
 export const STEP_WRAPPER = [
   KILL_STEP,
-  `g=${CG}/$1; u=$2; shift 2`,
-  `if [ -d ${CG} ] && mkdir "$g" 2>/dev/null; then`,
-  `  sh -c 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"' sh "$g" ${DROP} "$@"`,
-  'else',
+  `g=${CG}/$1; u=$2; mode=$3; shift 3`,
+  'if [ "$mode" = uid ]; then',
   `  prlimit --nproc=${String(PROCESS_CAP)}:${String(PROCESS_CAP)} -- ${DROP} "$@"`,
+  'else',
+  '  mkdir "$g" || exit 125',
+  `  sh -c 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"' sh "$g" ${DROP} "$@"`,
   'fi',
   'rc=$?',
-  'kill_step "$g" "$u"',
+  'kill_step "$g" "$u" "$mode"',
   'exit $rc',
 ].join('\n');
 
-/** Root: the same clean-up, for a step cut off from the Mac side. `$1` step id, `$2` uid. */
-export const STEP_CLEANUP = [KILL_STEP, `kill_step ${CG}/"$1" "$2"`].join('\n');
+/** Root: the same clean-up, for a step cut off from the Mac side. */
+export const STEP_CLEANUP = [KILL_STEP, `kill_step ${CG}/"$1" "$2" "$3"`].join('\n');
 
 /** Root: the health probe. `$1` is the uid. Prints `key=value` lines. */
 export const HEALTH_PROBE = [

@@ -6,7 +6,7 @@
  *   can't catch it, and each must fail; afterwards Python and a write in `/work` still work.
  * - G6: a fork bomb hits the 256-process cap and the computer keeps responding; a background
  *   program doesn't survive its step; the health check passes afterwards.
- * - G5: Reset computer keeps `/work`, empties the home folder, and hands over a `reset` notice.
+ * - G5: Reset computer keeps `/work`, clears the guest's files, and hands over a `reset` notice.
  * Opt-in: ALEXAGENT_REAL_VM=1 and the dev smolvm (fetch-smolvm.ts). Skips otherwise.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -252,7 +252,7 @@ if (!realVmEnabled()) {
       expect(report.freeBytes).toBeGreaterThan(16 * 1024 * 1024);
     });
 
-    test('G5: Reset computer keeps /work, empties home and /tmp, and says so once', async () => {
+    test('G5: Reset computer keeps /work, rebuilds home with an empty shared folder, and says so once', async () => {
       await bash(
         h,
         'echo mine > ~/notes.txt && head -c 50000000 /dev/zero > ~/big && echo t > /tmp/t',
@@ -266,9 +266,11 @@ if (!realVmEnabled()) {
       expect(fresh.notice?.kind).toBe('reset');
       const r = await bash(
         fresh,
-        'ls -A ~ | wc -l; ls /tmp | wc -l; cat /work/Receipts/made.txt; id -un',
+        'ls -A ~; ls -A ~/shared | wc -l; ls /tmp | wc -l; cat /work/Receipts/made.txt; id -un',
       );
-      expect(r.stdout.trim().split('\n')).toEqual(['0', '0', 'made', 'alex']);
+      expect(r.stderr).toBe('');
+      expect(r.stdout.trim().split('\n')).toEqual(['shared', '0', '0', 'made', 'alex']);
+      expect((await manager.ensureRunning(agent, needs)).notice).toBeUndefined();
       expect(await readFile(join(host, 'made.txt'), 'utf8')).toBe('made\n');
       h = fresh;
     }, 300_000);

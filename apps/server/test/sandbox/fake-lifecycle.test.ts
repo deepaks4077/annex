@@ -94,13 +94,13 @@ test('fake disk headroom counts the bytes in all sandboxes, including stopped on
   expect(await m.diskHeadroom(a)).toBe(1024 ** 3 - 8);
 });
 
-test('finished follows the idle pause timer', async () => {
+test('idle can pause without scheduling clear-away', async () => {
   const config = { ...DEFAULT_SANDBOX_CONFIG, idlePauseAfterMs: 60_000 };
   let time = 1_000;
   const m = make({ config, now: () => time });
-  const agent = asAgentId('finished');
+  const agent = asAgentId('idle');
   await m.ensureRunning(agent, NO_NET);
-  m.noteActivity(agent, 'finished');
+  m.noteActivity(agent, 'idle');
   await m.reconcileOnBoot();
   expect(m.status(agent)?.state).toBe('running');
   time += config.idlePauseAfterMs;

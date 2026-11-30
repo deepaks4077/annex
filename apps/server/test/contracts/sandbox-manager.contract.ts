@@ -71,7 +71,7 @@ async function expectCode(p: Promise<unknown>, codes: SandboxErrorCode[]) {
 export function sandboxManagerContract(
   name: string,
   make: MakeManager,
-  opts: { timeoutMs: number; skipStep2?: boolean } = { timeoutMs: 30_000 },
+  opts: { timeoutMs: number } = { timeoutMs: 30_000 },
 ) {
   describe(`SandboxManager contract: ${name}`, () => {
     const cleanups: (() => Promise<void>)[] = [];
@@ -90,10 +90,6 @@ export function sandboxManagerContract(
     };
     const t = (title: string, fn: () => Promise<void>) => {
       test(title, fn, opts.timeoutMs);
-    };
-    const step2 = (title: string, fn: () => Promise<void>) => {
-      if (opts.skipStep2) test.skip(title, fn);
-      else t(title, fn);
     };
 
     t('starts a sandbox for a new agent and runs a command', async () => {
@@ -115,7 +111,7 @@ export function sandboxManagerContract(
       expect(home.stdout).toBe('from home');
     });
 
-    step2('execBytes streams binary stdout and a user pause waits for it', async () => {
+    t('execBytes streams binary stdout and a user pause waits for it', async () => {
       const { manager: m } = await setup();
       const agent = newAgent();
       const h = await m.ensureRunning(agent, NO_NET);
@@ -204,7 +200,7 @@ export function sandboxManagerContract(
       await expectCode(m.diskHeadroom(agent), ['busy']);
     });
 
-    step2(
+    t(
       'clear-away empties ~/shared and reports cleared in status and on the next handle',
       async () => {
         const { manager: m } = await setup({ unusedClearAfterMs: 100 });
@@ -237,7 +233,7 @@ export function sandboxManagerContract(
       },
     );
 
-    step2('clear-away waits for a command in flight and then runs', async () => {
+    t('clear-away waits for a command in flight and then runs', async () => {
       const { manager: m } = await setup({ unusedClearAfterMs: 100 });
       const agent = newAgent();
       const h = await m.ensureRunning(agent, NO_NET);

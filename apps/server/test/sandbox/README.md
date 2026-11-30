@@ -46,6 +46,11 @@ no Gatekeeper or xattr change. Finer overrides: `ALEXAGENT_SMOLVM_DIR` (the smol
    ```
 
    - `real-contract.test.ts`: the shared SandboxManager contract suite against the real manager.
+   - `real-shared.test.ts` checks binary stdin and stdout, the download cap and cancellation,
+     pauses during downloads, and cleanup when the guest cannot isolate each command in its
+     own cgroup. It also checks timer catch-up and cleared notices across restarts, `~/shared`
+     ownership and lifetime, disk headroom and space reclaimed by trim, and the read-only
+     hand-over mount and its handling of symbolic links and hard links.
    - `real-done.test.ts`: the stage 2 "Done" checks 3, 4, 5, 12 and 14.
    - `real-recovery.test.ts`: Done 7 (capacity), 8 (quit and reopen), 9 (failed wake-up),
      10 (low disk) and 11 (crash tidy-up, with `crash-worker.ts` as the app that gets

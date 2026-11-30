@@ -18,7 +18,7 @@ export interface RuntimeExecRequest {
   cwd: string;
   /** The command gets exactly these variables. */
   env: Record<string, string>;
-  stdin?: Uint8Array;
+  stdin?: Uint8Array | ReadableStream<Uint8Array>;
   /**
    * Who runs it. `agent` (the default): the ordinary user `alex`, in its
    * own step group, cleaned up when it ends. `root`: only the manager's own maintenance commands.

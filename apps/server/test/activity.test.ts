@@ -6,10 +6,9 @@ test('agentActivity passes one conversation through, and picks the most active o
   expect(agentActivity([{ working: true, awaitingUser: false }])).toBe('active');
   expect(agentActivity([{ working: false, awaitingUser: true }])).toBe('awaiting-user');
   expect(agentActivity([{ working: false, awaitingUser: false }])).toBe('idle');
-  expect(agentActivity([{ working: false, awaitingUser: false, finished: true }])).toBe('finished');
   expect(
     agentActivity([
-      { working: false, awaitingUser: false, finished: true },
+      { working: false, awaitingUser: false },
       { working: false, awaitingUser: true },
       { working: true, awaitingUser: false },
     ]),

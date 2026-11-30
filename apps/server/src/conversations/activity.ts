@@ -9,10 +9,9 @@ export type ConversationActivity = {
   working: boolean;
   /** At least one approval is waiting for you. */
   awaitingUser: boolean;
-  finished?: boolean;
 };
 
-const ORDER: readonly AgentActivity[] = ['active', 'awaiting-user', 'idle', 'finished'];
+const ORDER: readonly AgentActivity[] = ['active', 'awaiting-user', 'idle'];
 
 /**
  * The one function that maps conversation states to the agent's activity. While each agent has one
@@ -24,13 +23,7 @@ export function agentActivity(conversations: readonly ConversationActivity[]): A
   for (const c of conversations) {
     // A waiting approval wins over the end of the run that asked for it: with block-then-retry the
     // run stops right after asking, so "active" there would only flap (awaiting-user, active, …).
-    const a: AgentActivity = c.awaitingUser
-      ? 'awaiting-user'
-      : c.working
-        ? 'active'
-        : c.finished
-          ? 'finished'
-          : 'idle';
+    const a: AgentActivity = c.awaitingUser ? 'awaiting-user' : c.working ? 'active' : 'idle';
     if (first || ORDER.indexOf(a) < ORDER.indexOf(best)) best = a;
     first = false;
   }
