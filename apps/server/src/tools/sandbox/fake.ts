@@ -37,6 +37,14 @@ import {
   type SandboxState,
   type SandboxStatus,
 } from './contract.ts';
+import {
+  noteSharedWrite,
+  preserveSharedNameBytes,
+  removeDiskTree,
+  runSharedBytes,
+  runSharedText,
+  type FakeSharedState,
+} from './fake-shared.ts';
 import { AGENT_HOME } from './guest-guards.ts';
 import { clearedNotice, resetNotice, unresponsiveNotice } from './notices.ts';
 
@@ -65,6 +73,8 @@ export interface FakeSandboxOptions extends Partial<SandboxManagerDeps> {
   commands?: Record<string, FakeCommand>;
   /** Restore the disks and records from a previous fake instance. */
   savedState?: FakeSandboxSnapshot[];
+  /** Free space in each empty guest disk. Defaults to 8 GiB. */
+  guestFreeBytes?: number;
   now?: () => number;
 }
 
@@ -94,12 +104,14 @@ interface FakeSandboxSnapshot {
   files: Map<string, Uint8Array>;
   /** Folders made with `mkdir` outside the mounts. */
   dirs: Set<string>;
+  shared?: FakeSharedState;
   notice: SandboxNotice | undefined;
   noticeUndelivered: boolean;
   unresponsive: boolean;
 }
 
 interface FakeSandbox extends FakeSandboxSnapshot {
+  shared: FakeSharedState;
   running: Map<number, (reason: KillReason) => void>;
   drained: (() => void)[];
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -128,7 +140,10 @@ const sleep = (ms: number, signal: AbortSignal) =>
     });
   });
 
-const absolute = (cwd: string, p: string) => normalize(p.startsWith('/') ? p : join(cwd, p));
+const absolute = (cwd: string, p: string) =>
+  p.startsWith('/')
+    ? preserveSharedNameBytes(p, normalize(p))
+    : preserveSharedNameBytes(`${cwd}/${p}`, normalize(join(cwd, p)));
 
 const BUILTINS: Record<string, FakeCommand> = {
   /** `test -e|-f|-d PATH`. */
@@ -274,6 +289,7 @@ const isMissing = (err: unknown) =>
 export function createFakeSandboxManager(options: FakeSandboxOptions = {}): FakeSandboxManager {
   const config = options.config ?? DEFAULT_SANDBOX_CONFIG;
   const now = options.now ?? Date.now;
+  const guestFreeBytes = options.guestFreeBytes ?? 8 * GIB;
   const commands: Record<string, FakeCommand> = { ...BUILTINS, ...options.commands };
   if (!('bash' in commands)) commands.bash = fakeBash(commands);
   if (!('sh' in commands)) commands.sh = fakeBash(commands, 'sh');
@@ -291,6 +307,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
 
   const loadBox = (saved: FakeSandboxSnapshot): FakeSandbox => ({
     ...saved,
+    shared: saved.shared ?? { entries: new Map(), nextInode: 1 },
     running: new Map(),
     drained: [],
     timer: undefined,
@@ -305,6 +322,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     for (const v of box.files.values()) diskBytes += v.byteLength;
     return diskBytes;
   };
+  const guestHeadroom = (box: FakeSandbox) => Math.max(0, guestFreeBytes - diskBytesOf(box));
 
   const clearsAt = (box: FakeSandbox) =>
     box.state === 'deleted' || box.lastUsedAt === null
@@ -388,6 +406,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         return;
       }
       box.files.set(loc.key, data);
+      noteSharedWrite(box, loc.key, 'file', now);
     },
     list: async (path: string): Promise<string[]> => {
       const loc = locate(box, path, cwd);
@@ -428,7 +447,10 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     mkdir: async (path: string): Promise<void> => {
       const loc = locate(box, path, cwd);
       if (loc.mount) await mkdir(loc.host, { recursive: true });
-      else box.dirs.add(loc.key);
+      else if (!box.dirs.has(loc.key)) {
+        box.dirs.add(loc.key);
+        noteSharedWrite(box, loc.key, 'dir', now);
+      }
     },
     remove: async (path: string): Promise<void> => {
       const loc = locate(box, path, cwd);
@@ -436,10 +458,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         await rm(loc.host, { recursive: true, force: true });
         return;
       }
-      const prefix = `${loc.key}/`;
-      for (const k of [...box.files.keys()])
-        if (k === loc.key || k.startsWith(prefix)) box.files.delete(k);
-      for (const d of [...box.dirs]) if (d === loc.key || d.startsWith(prefix)) box.dirs.delete(d);
+      removeDiskTree(box, loc.key);
     },
     cwd,
   });
@@ -531,15 +550,22 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       }
       const [name, ...args] = req.argv;
       const cmd = name === undefined ? undefined : commands[name];
-      if (!cmd) {
-        yield { type: 'stderr', data: `${name ?? ''}: command not found\n` };
-        finished = true;
-        yield { type: 'exit', code: 127 };
-        return;
-      }
       let exitCode = 0;
       try {
-        const out = cmd(args, { ...fileOps(box, req.cwd), signal: step.signal });
+        const out =
+          runSharedText(
+            req,
+            box,
+            (path) => locate(box, path, '/').host,
+            () => guestHeadroom(box),
+            step.signal,
+          ) ?? cmd?.(args, { ...fileOps(box, req.cwd), signal: step.signal });
+        if (!out) {
+          yield { type: 'stderr', data: `${name ?? ''}: command not found\n` };
+          finished = true;
+          yield { type: 'exit', code: 127 };
+          return;
+        }
         const events: AsyncIterable<ExecEvent> | Iterable<ExecEvent> =
           Symbol.asyncIterator in out ? out : await out;
         for await (const ev of events) {
@@ -608,7 +634,10 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       try {
         if (!step.reason()) {
           const [name, ...args] = req.argv;
-          if (name !== 'cat') {
+          const sharedExit = runSharedBytes(req.argv, box, send);
+          if (sharedExit !== undefined) {
+            code = sharedExit;
+          } else if (name !== 'cat') {
             code = 127;
             stderr = `${name ?? ''}: the fake only supports cat for binary execs\n`;
           } else {
@@ -754,6 +783,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     await waitForDrain(box);
     box.files.clear();
     box.dirs.clear();
+    box.shared.entries.clear();
     box.generation++;
     box.lastUsedAt = null;
     box.notice = notice;
@@ -862,11 +892,13 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     },
 
     diskHeadroom(agentId) {
-      if (boxes.get(agentId)?.state !== 'running')
+      const box = boxes.get(agentId);
+      if (box?.state !== 'running')
         return Promise.reject(new SandboxError('busy', 'The sandbox is not running'));
-      // The fake has no separate guest disk limit.
       const used = [...boxes.values()].reduce((total, box) => total + diskBytesOf(box), 0);
-      return Promise.resolve(Math.max(0, config.totalDiskLimitGb * GIB - used));
+      return Promise.resolve(
+        Math.max(0, Math.min(config.totalDiskLimitGb * GIB - used, guestHeadroom(box))),
+      );
     },
 
     pause: (agentId, reason: PauseReason) =>
@@ -912,6 +944,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         clearTimer(box);
         box.files.clear(); // everything outside the mounts
         box.dirs.clear();
+        box.shared.entries.clear();
         box.dirs.add(AGENT_HOME).add(SHARED);
         box.generation++;
         box.coldStartNext = false;
