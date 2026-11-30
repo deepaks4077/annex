@@ -5,12 +5,16 @@
  */
 import {
   CompleteStepRequest,
+  INSTRUCTIONS_SECRET_MESSAGE,
+  instructionsCharCount,
+  instructionsTooLongMessage,
   ProviderId,
   RemoveAllDataRequest,
   SaveKeyRequest,
   SetupStep,
   TestKeyRequest,
   UpdateSettingsRequest,
+  type ApiError,
   type AppSettings,
   type ProvidersResponse,
   type RemoveAllDataResponse,
@@ -18,8 +22,9 @@ import {
 } from '@alexagent/protocol';
 import type { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import { NotFound } from '../conversations/errors.ts';
+import { NotFound, Refused } from '../conversations/errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
+import { looksLikeSecret } from '../runtime/secret-patterns.ts';
 import type { KeyStore } from '../runtime/secrets.ts';
 import type { SetupService } from '../setup/service.ts';
 
@@ -52,7 +57,22 @@ export function addReleaseRoutes(app: Hono, deps: ReleaseDeps): void {
   // ----- settings -----
 
   app.put('/api/settings', async (c) => {
-    const body = UpdateSettingsRequest.parse(await c.req.json());
+    const parsed = UpdateSettingsRequest.safeParse(await c.req.json());
+    if (!parsed.success)
+      return c.json(
+        { error: { code: 'bad_request', message: 'Invalid settings update.' } } satisfies ApiError,
+        400,
+      );
+    const body = parsed.data;
+    if (body.aboutYou || body.howToWork) {
+      const { instructionsMaxChars } = deps.settings().memoryLimits;
+      for (const text of [body.aboutYou, body.howToWork]) {
+        if (!text) continue;
+        if (instructionsCharCount(text) > instructionsMaxChars)
+          throw new Refused(instructionsTooLongMessage(instructionsMaxChars));
+        if (looksLikeSecret(text)) throw new Refused(INSTRUCTIONS_SECRET_MESSAGE);
+      }
+    }
     return c.json(await deps.updateSettings(body));
   });
 

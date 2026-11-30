@@ -378,6 +378,282 @@ const sendBody = (i: number) => sends()[i]?.body as SendMessageRequest;
 const aborts = () =>
   server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/abort'));
 
+function instructionBox(name: string) {
+  const label = [...document.querySelectorAll('label')].find(
+    (item) => item.firstChild?.textContent === name,
+  );
+  const textarea = label?.querySelector('textarea');
+  const save = textarea?.form?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (!textarea || !save) throw new Error(`Missing instruction box "${name}"`);
+  return { textarea, save };
+}
+
+test('Studio Settings accepts the MEM-C1 settings response on protocol v11', async () => {
+  const existing = server.settings;
+  const legacy = {
+    agentName: existing.agentName,
+    yourName: existing.yourName,
+    defaultModel: existing.defaultModel,
+    models: existing.models,
+    webSearch: existing.webSearch,
+    webSearchReady: existing.webSearchReady,
+    budget: existing.budget,
+    setByEnvironment: existing.setByEnvironment,
+    version: existing.version,
+  };
+  const fetch = server.fetch;
+  const route = spyOn(server, 'fetch').mockImplementation((input, init) => {
+    if (input === '/api/web-search')
+      return Promise.resolve(
+        Response.json({
+          name: 'TinyFish',
+          enabled: legacy.webSearch,
+          ready: legacy.webSearchReady,
+          key: { set: true, last4: 'FAKE', setByEnvironment: false, problem: null, testedAt: null },
+        }),
+      );
+    if (input !== '/api/settings') return fetch(input, init);
+    if (init?.method === 'PUT') {
+      const body =
+        typeof init.body === 'string' ? (JSON.parse(init.body) as { webSearch?: boolean }) : {};
+      server.requests.push({ method: 'PUT', path: '/api/settings', body });
+      if (body.webSearch === undefined)
+        return Promise.resolve(
+          Response.json(
+            { error: { code: 'bad_request', message: 'Nothing to change' } },
+            { status: 400 },
+          ),
+        );
+      legacy.webSearch = body.webSearch;
+      legacy.webSearchReady = body.webSearch;
+    }
+    return Promise.resolve(Response.json(legacy));
+  });
+
+  try {
+    await openChat();
+    await click(button('Settings'));
+    const about = instructionBox('About you');
+    const work = instructionBox('How Alex should work for you');
+    for (const { textarea } of [about, work]) {
+      expect(textarea.value).toBe('');
+      expect(textarea.readOnly).toBe(false);
+      const counter = document.getElementById(textarea.getAttribute('aria-describedby') ?? '');
+      expect(counter?.textContent).toBe('0 of 1,500');
+    }
+
+    const webSearch = document.querySelector<HTMLInputElement>(
+      '#settings-web input[type="checkbox"]',
+    );
+    if (!webSearch) throw new Error('Missing Web search switch');
+    expect(webSearch.disabled).toBe(false);
+    await act(async () => webSearch.click());
+    await settle();
+    expect(webSearch.checked).toBe(true);
+    expect(server.sent('PUT', '/api/settings').at(-1)?.body).toEqual({ webSearch: true });
+
+    const draft = 'I work in a library.';
+    await type(about.textarea, draft);
+    await click(about.save);
+    expect(server.sent('PUT', '/api/settings').at(-1)?.body).toEqual({ aboutYou: draft });
+    expect(about.textarea.value).toBe(draft);
+    expect(about.save.disabled).toBe(false);
+    expect(about.textarea.form?.querySelector('[role="alert"]')?.textContent).toContain(
+      'Couldn’t save',
+    );
+    expect(webSearch.checked).toBe(true);
+  } finally {
+    route.mockRestore();
+  }
+});
+
+test.each([200, 503])(
+  'Studio keeps the confirmed instruction when the settings refresh returns %i',
+  async (status) => {
+    const previous = 'Use short paragraphs.';
+    server.settings.howToWork = previous;
+    let failNextRead = false;
+    let failedReads = 0;
+    const fetch = server.fetch;
+    const route = spyOn(server, 'fetch').mockImplementation((input, init) => {
+      if (input !== '/api/settings') return fetch(input, init);
+      if (failNextRead && (init?.method ?? 'GET') === 'GET') {
+        failNextRead = false;
+        failedReads++;
+        server.requests.push({ method: 'GET', path: '/api/settings', body: undefined });
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      if (init?.method !== 'PUT') return fetch(input, init);
+      const body =
+        typeof init.body === 'string' ? (JSON.parse(init.body) as { howToWork?: string }) : {};
+      server.requests.push({ method: 'PUT', path: '/api/settings', body });
+      server.settings.howToWork = body.howToWork ?? null;
+      failNextRead = status === 503;
+      return Promise.resolve(Response.json(server.settings));
+    });
+    try {
+      await openChat();
+      await click(button('Settings'));
+      const { textarea, save } = instructionBox('How Alex should work for you');
+      expect(textarea.value).toBe(previous);
+      const text = 'Use headings for longer replies.';
+      const before = server.sent('GET', '/api/settings').length;
+      await type(textarea, text);
+      await click(save);
+      expect(server.sent('PUT', '/api/settings').map((request) => request.body)).toEqual([
+        { howToWork: text },
+      ]);
+      expect(server.sent('GET', '/api/settings').length).toBeGreaterThan(before);
+      expect(failedReads).toBe(status === 503 ? 1 : 0);
+      expect(textarea.value).toBe(text);
+      expect(save.disabled).toBe(true);
+      expect(textarea.form?.querySelector('[role="alert"]')).toBeNull();
+      await click(button('Done'));
+      await click(button('Settings'));
+      expect(instructionBox('How Alex should work for you').textarea.value).toBe(text);
+    } finally {
+      route.mockRestore();
+    }
+  },
+);
+
+test.each([200, 422])(
+  'Studio queues the second save until the first PUT returns %i',
+  async (status) => {
+    server.settings.aboutYou = 'I work from home.';
+    server.settings.howToWork = 'Use short paragraphs.';
+    const about = 'I work in a library.';
+    const work = 'Use headings for longer replies.';
+    const firstReply = Promise.withResolvers<Response>();
+    let firstPutReceived = false;
+    let failedReads = 0;
+    const fetch = server.fetch;
+    const route = spyOn(server, 'fetch').mockImplementation((input, init) => {
+      if (input !== '/api/settings') return fetch(input, init);
+      if (init?.method === 'PUT') {
+        const body =
+          typeof init.body === 'string'
+            ? (JSON.parse(init.body) as { aboutYou?: string; howToWork?: string })
+            : {};
+        server.requests.push({ method: 'PUT', path: '/api/settings', body });
+        if (body.aboutYou !== undefined) {
+          firstPutReceived = true;
+          return firstReply.promise;
+        }
+        if (body.howToWork !== undefined) server.settings.howToWork = body.howToWork;
+        return Promise.resolve(Response.json(server.settings));
+      }
+      if (firstPutReceived) {
+        failedReads++;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetch(input, init);
+    });
+
+    try {
+      await openChat();
+      await click(button('Settings'));
+      const aboutField = instructionBox('About you');
+      const workField = instructionBox('How Alex should work for you');
+      await type(aboutField.textarea, about);
+      await click(aboutField.save);
+      expect(firstPutReceived).toBe(true);
+      expect(failedReads).toBe(0);
+
+      await type(workField.textarea, work);
+      await click(workField.save);
+      expect(workField.save.disabled).toBe(true);
+      expect(workField.textarea.readOnly).toBe(true);
+      expect(server.sent('PUT', '/api/settings').map((request) => request.body)).toEqual([
+        { aboutYou: about },
+      ]);
+      expect(server.settings.howToWork).toBe('Use short paragraphs.');
+
+      if (status === 200) server.settings.aboutYou = about;
+      const reply =
+        status === 200
+          ? Response.json(server.settings)
+          : Response.json({ error: { code: 'refused', message: 'Test save refusal' } }, { status });
+      await act(async () => firstReply.resolve(reply));
+      await settle();
+      expect(server.sent('PUT', '/api/settings').map((request) => request.body)).toEqual([
+        { aboutYou: about },
+        { howToWork: work },
+      ]);
+      expect(failedReads).toBe(status === 200 ? 2 : 1);
+      expect(server.settings.aboutYou).toBe(status === 200 ? about : 'I work from home.');
+      expect(server.settings.howToWork).toBe(work);
+      expect(aboutField.textarea.value).toBe(about);
+      expect(workField.textarea.value).toBe(work);
+      expect(workField.save.disabled).toBe(true);
+      expect(workField.textarea.form?.querySelector('[role="alert"]')).toBeNull();
+      expect(aboutField.save.disabled).toBe(status === 200);
+      expect(Boolean(aboutField.textarea.form?.querySelector('[role="alert"]'))).toBe(
+        status !== 200,
+      );
+    } finally {
+      firstReply.resolve(new Response(null, { status: 503 }));
+      route.mockRestore();
+    }
+  },
+);
+
+test('Studio drops a stale GET that returns while a save is in flight', async () => {
+  const previous = 'I work from home.';
+  server.settings.aboutYou = previous;
+  server.settings.howToWork = 'Use headings.';
+  const saved = 'I work in a library.';
+  const pending = Promise.withResolvers<Response>();
+  let writing = false;
+  let staleReads = 0;
+  const fetch = server.fetch;
+  const route = spyOn(server, 'fetch').mockImplementation((input, init) => {
+    if (input !== '/api/settings') return fetch(input, init);
+    if (init?.method === 'PUT') {
+      writing = true;
+      return pending.promise;
+    }
+    if (writing) {
+      staleReads++;
+      return Promise.resolve(
+        Response.json({
+          ...server.settings,
+          aboutYou: previous,
+          howToWork: 'This is an older setting.',
+        }),
+      );
+    }
+    return fetch(input, init);
+  });
+
+  try {
+    const { settingsStore } = await import('../src/state/stores.ts');
+    await openChat();
+    await click(button('Settings'));
+    const about = instructionBox('About you');
+    const work = instructionBox('How Alex should work for you');
+    await type(about.textarea, saved);
+    await click(about.save);
+    expect(writing).toBe(true);
+    const before = settingsStore.get();
+    await act(() => settingsStore.refresh());
+    expect(staleReads).toBe(1);
+    expect(settingsStore.get()).toBe(before);
+    expect(work.textarea.value).toBe('Use headings.');
+
+    writing = false;
+    server.settings.aboutYou = saved;
+    await act(async () => pending.resolve(Response.json(server.settings)));
+    await settle();
+    expect(about.textarea.value).toBe(saved);
+    expect(about.save.disabled).toBe(true);
+    expect(about.textarea.form?.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    pending.resolve(new Response(null, { status: 503 }));
+    route.mockRestore();
+  }
+});
+
 // ---------- the Share window ----------
 
 const shareLabel = 'Share a folder or file';

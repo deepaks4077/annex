@@ -1,8 +1,15 @@
 import { versionLabel } from '../../version.ts';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { AppSettings } from '@alexagent/protocol';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import {
+  DEFAULT_MEMORY_LIMITS,
+  INSTRUCTIONS_SECRET_MESSAGE,
+  instructionsCharCount,
+  instructionsTooLongMessage,
+} from '@alexagent/protocol';
+import { ApiFailure } from '../../api.ts';
 import { money } from '../../shared/format.ts';
 import { requestSetup } from '../../state/setup-intent.ts';
+import type { SettingsResponse } from '../../state/stores.ts';
 import {
   keyError,
   maskedKey,
@@ -21,6 +28,8 @@ import { Icon, type IconName } from './Icon.tsx';
 export type SettingsChange = {
   agentName?: string;
   yourName?: string;
+  aboutYou?: string;
+  howToWork?: string;
   defaultModel?: string;
   webSearch?: boolean;
   budget?: { conversationCapUsd?: number; dailyCapUsd?: number };
@@ -29,7 +38,7 @@ export type SettingsModel = { id: string; label: string; tested: boolean; priceH
 export type SettingsScreenProps = {
   section: SettingsSection;
   modelSelection?: { selected: string; onSelect: (id: string) => Promise<void> };
-  settings: AppSettings | undefined;
+  settings: SettingsResponse | undefined;
   userName: string;
   models: SettingsModel[];
   openrouter: KeyCard;
@@ -58,12 +67,15 @@ const sections: [SettingsSection, string, IconName][] = [
   ['ai', 'AI service', 'sparkle'],
   ['web', 'Web search', 'globe'],
   ['spending', 'Spending', 'coin'],
-  ['assistant', 'Your assistant', 'chat'],
+  ['assistant', 'Alex and you', 'chat'],
   ['computer', 'Alex’s computer', 'laptop'],
   ['appearance', 'Appearance', 'sun'],
   ['about', 'About', 'info'],
 ];
 export function SettingsScreen(props: SettingsScreenProps) {
+  const instructionsMaxChars =
+    props.settings?.memoryLimits?.instructionsMaxChars ??
+    DEFAULT_MEMORY_LIMITS.instructionsMaxChars;
   const root = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
@@ -334,7 +346,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               </div>
             )}
           </Section>
-          <Section id="assistant" title="Your assistant">
+          <Section id="assistant" title="Alex and you">
             <div className="st-settings-card">
               <SavedField
                 key={props.settings?.agentName}
@@ -367,6 +379,33 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 Your name is shown only in Annex on this Mac. It isn’t sent to the AI.
               </p>
             </div>
+            {props.settings && (
+              <div className="st-settings-card">
+                <InstructionsField
+                  label="About you"
+                  value={props.settings.aboutYou ?? ''}
+                  maxChars={instructionsMaxChars}
+                  onSave={(aboutYou) => props.onSave({ aboutYou })}
+                />
+                <InstructionsField
+                  label="How Alex should work for you"
+                  value={props.settings.howToWork ?? ''}
+                  maxChars={instructionsMaxChars}
+                  onSave={(howToWork) => props.onSave({ howToWork })}
+                />
+                {props.settings.memoryLimitsSetByEnvironment?.includes('instructionsMaxChars') && (
+                  <p className="st-account-muted">Set when Annex was started</p>
+                )}
+                <p className="st-account-muted">
+                  Alex reads these in every conversation, from your next message. They can't switch
+                  off its safety rules.
+                </p>
+                <p className="st-account-muted">
+                  Changes apply from your next message. Earlier messages in a conversation aren't
+                  rewritten.
+                </p>
+              </div>
+            )}
           </Section>
           <Section id="computer" title="Alex’s computer">
             <div className="st-settings-card">
@@ -538,6 +577,105 @@ function SavedField({
         <button className="st-ghost st-sm" type="submit" disabled={busy || draft === value}>
           Save
         </button>
+      )}
+    </form>
+  );
+}
+function InstructionsField({
+  label,
+  value,
+  maxChars,
+  onSave,
+}: {
+  label: string;
+  value: string;
+  maxChars: number;
+  onSave: (value: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const counterId = useId();
+  const text = draft ?? value;
+  const trimmed = text.trim();
+  const count = instructionsCharCount(trimmed);
+  const tooLong = count > maxChars;
+  const tooLongMessage = instructionsTooLongMessage(maxChars);
+
+  const save = async () => {
+    if (saving || tooLong || trimmed === value) return;
+    // Move focus before Save is disabled and keep the textarea mounted on refresh.
+    textarea.current?.focus();
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(trimmed);
+      setDraft(undefined);
+    } catch (cause) {
+      setError(
+        cause instanceof ApiFailure &&
+          cause.status === 422 &&
+          cause.code === 'refused' &&
+          (cause.message === INSTRUCTIONS_SECRET_MESSAGE || cause.message === tooLongMessage)
+          ? cause.message
+          : 'Couldn’t save that change. Check the value and try again.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      className="st-settings-field"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+    >
+      <label style={{ flexBasis: '100%' }}>
+        {label}
+        <textarea
+          ref={textarea}
+          rows={4}
+          value={text}
+          readOnly={saving}
+          aria-invalid={tooLong || Boolean(error)}
+          aria-describedby={counterId}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setError('');
+          }}
+          style={{
+            width: '100%',
+            resize: 'vertical',
+            padding: '8px 10px',
+            border: '1px solid var(--line-strong)',
+            borderRadius: '8px',
+            background: 'var(--card)',
+            color: 'var(--text)',
+            font: 'inherit',
+            fontSize: '13.5px',
+            fontWeight: 400,
+          }}
+        />
+      </label>
+      <small id={counterId} className={tooLong ? 'st-account-danger' : 'st-account-muted'}>
+        {count.toLocaleString('en-US')} of {maxChars.toLocaleString('en-US')}
+      </small>
+      <button
+        className="st-ghost st-sm"
+        type="submit"
+        disabled={saving || trimmed === value}
+        style={{ marginInlineStart: 'auto' }}
+      >
+        Save
+      </button>
+      {(tooLong || error) && (
+        <small className="st-account-danger" role="alert" style={{ flexBasis: '100%' }}>
+          {tooLong ? tooLongMessage : error}
+        </small>
       )}
     </form>
   );

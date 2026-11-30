@@ -232,15 +232,20 @@ export async function createAlexAgent(
     ...(webSearchReady() ? ['web_search'] : []),
   ];
   const instructionsInputOf = (id: string): InstructionsInput => {
+    const { agentName, aboutYou, howToWork } = userSettings.values();
     return {
       policy: config.policy,
-      agentName: userSettings.values().agentName,
+      agentName,
       date: overrides.now?.() ?? new Date(),
       // No conversation turns network presets on yet (DEFAULT_NEEDS: network off).
       network: { presets: [] },
       ...overrides.sandboxPolicyOf?.(id),
       webSearch: webSearchReady(),
       tools: toolNames(),
+      custom: {
+        ...(aboutYou ? { aboutYou } : {}),
+        ...(howToWork ? { howToWork } : {}),
+      },
     };
   };
   const budget = new Budget({
@@ -260,6 +265,11 @@ export async function createAlexAgent(
     return {
       agentName: v.agentName,
       yourName: v.yourName,
+      aboutYou: v.aboutYou,
+      howToWork: v.howToWork,
+      memory: { enabled: v.memoryEnabled, askFirst: v.memoryAskFirst },
+      memoryLimits: config.memoryLimits,
+      memoryLimitsSetByEnvironment: config.memoryLimitsSetByEnvironment,
       defaultModel: registry.defaultModel(),
       models: registry.available(),
       webSearch: v.webSearch,

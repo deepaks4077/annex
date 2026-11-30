@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { act, useState, type ReactNode } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
-import type { AppSettings } from '@alexagent/protocol';
+import { DEFAULT_MEMORY_LIMITS, type AppSettings } from '@alexagent/protocol';
 import { AccountMenu, type AccountMenuProps } from '../src/candidates/studio/AccountMenu.tsx';
 import { ModelDialog } from '../src/candidates/studio/ModelDialog.tsx';
 import { KeyDialog } from '../src/candidates/studio/KeyDialog.tsx';
@@ -117,6 +117,11 @@ async function type(input: HTMLInputElement, value: string) {
 const noop = () => {};
 const settings: AppSettings = {
   yourName: 'Ada',
+  aboutYou: null,
+  howToWork: null,
+  memory: { enabled: true, askFirst: true },
+  memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
+  memoryLimitsSetByEnvironment: [],
   webSearchReady: true,
   setByEnvironment: [],
   version: '0.1.0',

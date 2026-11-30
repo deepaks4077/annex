@@ -99,12 +99,54 @@ export const SettingField = z.enum([
 ]);
 export type SettingField = z.infer<typeof SettingField>;
 
+export type MemoryLimits = {
+  itemMinChars: number;
+  itemMaxChars: number;
+  maxTokens: number;
+  contextPercent: number;
+  charsPerToken: number;
+  maxTopics: number;
+  maxOpenCards: number;
+  undoSeconds: number;
+  instructionsMaxChars: number;
+};
+
+export const DEFAULT_MEMORY_LIMITS: Readonly<MemoryLimits> = {
+  itemMinChars: 10,
+  itemMaxChars: 300,
+  maxTokens: 5000,
+  contextPercent: 5,
+  charsPerToken: 3.5,
+  maxTopics: 3,
+  maxOpenCards: 3,
+  undoSeconds: 30,
+  instructionsMaxChars: 1500,
+};
+
+export const INSTRUCTIONS_SECRET_MESSAGE =
+  "This looks like a password or key. Annex doesn't send those to the AI.";
+
+/** The instruction limit is measured in Unicode code points. */
+export function instructionsCharCount(text: string): number {
+  return Array.from(text).length;
+}
+
+export function instructionsTooLongMessage(maxChars: number): string {
+  return `Too long: ${maxChars.toLocaleString('en-US')} characters at most.`;
+}
+
 /** GET /api/settings, and the reply to PUT /api/settings. Never includes a key. */
 export type AppSettings = {
   /** What the agent calls itself (`agentName`). */
   agentName: string;
   /** Your name: a label in the account menu only, never sent to the model. Null when not set ("You"). */
   yourName: string | null;
+  aboutYou: string | null;
+  howToWork: string | null;
+  memory: { enabled: boolean; askFirst: boolean };
+  memoryLimits: MemoryLimits;
+  /** Names from MemoryLimits fixed by environment variables, separate from user-field locks. */
+  memoryLimitsSetByEnvironment: string[];
   /** The model new conversations use. */
   defaultModel: ModelId;
   /** The models a conversation can switch to now (the picker shows when there's more than one). */
@@ -121,13 +163,19 @@ export type AppSettings = {
 };
 
 /**
- * PUT /api/settings. Send only what changes. `yourName: null` (or "") clears it. A field in
- * `setByEnvironment` is refused (422 `refused`). Replies with the new AppSettings.
+ * PUT /api/settings. Send only what changes. An empty string clears either instruction box.
+ * `yourName: null` (or "") clears the name. A field in `setByEnvironment` is refused (422
+ * `refused`). Replies with the new AppSettings.
  */
 export const UpdateSettingsRequest = z
   .object({
     agentName: Name.optional(),
     yourName: z.union([Name, z.literal(''), z.null()]).optional(),
+    aboutYou: z.string().trim().optional(),
+    howToWork: z.string().trim().optional(),
+    memory: z
+      .object({ enabled: z.boolean().optional(), askFirst: z.boolean().optional() })
+      .optional(),
     defaultModel: ModelId.optional(),
     webSearch: z.boolean().optional(),
     budget: z

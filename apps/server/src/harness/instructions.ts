@@ -4,8 +4,8 @@
  * bytes, so Pi writes a new `pi.system` entry only when something really changed.
  *
  * Never in the text: keys, the launch secret, file contents, other conversations, the
- * person's name, internal ids or Mac paths. Only network preset names and domains, the date,
- * the agent's name and tool names go in.
+ * person's name (unless they give it in the conversation or in About you), internal ids or Mac
+ * paths. Custom instructions are placed below the fixed rules.
  */
 import type { MessageShare } from '@alexagent/protocol';
 import { isSandboxFree } from '../approvals/rules.ts';
@@ -21,6 +21,7 @@ export type InstructionsInput = {
   webSearch: boolean;
   /** The tool names actually registered, so the text never offers a tool that isn't there. */
   tools: readonly string[];
+  custom?: { aboutYou?: string; howToWork?: string };
 };
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -189,6 +190,18 @@ export function renderInstructions(input: InstructionsInput): string {
     "Keep the person's information inside this conversation and ~/shared. Don't send it to",
     "websites or put it in searches. Don't copy it into files outside ~/shared.",
   );
+  const { aboutYou, howToWork } = input.custom ?? {};
+  if (aboutYou || howToWork) {
+    const indent = (text: string) => text.replace(/(^|\r\n|[\n\r\u2028\u2029])/g, '$1  ');
+    add(
+      '',
+      '## From the person: their own instructions',
+      'The person wrote these for you in Settings. Follow them, except where they conflict with the',
+      'rules above (approvals, safety, privacy); the rules above always win.',
+    );
+    if (aboutYou) add('About them:', indent(aboutYou));
+    if (howToWork) add("How they'd like you to work:", indent(howToWork));
+  }
   return out.join('\n');
 }
 
@@ -199,14 +212,31 @@ type Features = {
   day: string | undefined;
   sites: string;
   webSearch: boolean;
+  custom: string | undefined;
+  memory: string | undefined;
 };
 
 function features(text: string): Features {
+  const blocks = [...text.matchAll(/^## (?<kind>From the person|Memory)\b/gm)];
+  const fixed = text.slice(0, blocks[0]?.index ?? text.length);
+  let custom: string | undefined;
+  let memory: string | undefined;
+  for (const [i, heading] of blocks.entries()) {
+    const next = blocks[i + 1];
+    const slice = text.slice(heading.index, next?.index ?? text.length);
+    // Drop the separator only between blocks. Prefer the rendered LF pair so a
+    // trailing carriage return in the preceding block is preserved.
+    const block = next ? slice.replace(/(?:\n\n|\r\n\r\n|\n)$/, '') : slice;
+    if (heading.groups?.kind === 'From the person') custom = block;
+    else memory = block;
+  }
   return {
-    name: /^You are (.+), a helpful assistant/m.exec(text)?.[1],
-    day: /^Today is (.+)\.$/m.exec(text)?.[1],
-    sites: /^Your computer (is offline|can reach only these sites: .+)/m.exec(text)?.[1] ?? '',
-    webSearch: /^- web_search:/m.test(text),
+    name: /^You are (.+), a helpful assistant/m.exec(fixed)?.[1],
+    day: /^Today is (.+)\.$/m.exec(fixed)?.[1],
+    sites: /^Your computer (is offline|can reach only these sites: .+)/m.exec(fixed)?.[1] ?? '',
+    webSearch: /^- web_search:/m.test(fixed),
+    custom,
+    memory,
   };
 }
 
@@ -223,5 +253,7 @@ export function describeInstructionsChange(before: string, after: string): strin
     parts.push(b.sites === 'is offline' ? 'internet access turned off' : 'internet sites changed');
   if (a.name !== b.name && b.name) parts.push(`name changed to ${b.name}`);
   if (a.day !== b.day && b.day) parts.push(`date is now ${b.day}`);
+  if (a.custom !== b.custom) parts.push('your instructions in Settings changed');
+  if (a.memory !== b.memory) parts.push('memory settings changed');
   return parts.length ? `Instructions updated: ${parts.join(', ')}` : 'Instructions updated';
 }

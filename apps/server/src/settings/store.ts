@@ -1,6 +1,6 @@
 /**
  * Stored settings: a `settings` table in app.sqlite, one JSON value per
- * key. Never holds a key: only names, limits, the default model, the web-search switch, setup
+ * key. It holds names, custom instructions, switches, limits, the default model, setup
  * progress and when a key last passed Test.
  *
  * Environment variables (`ALEXAGENT_AGENT_NAME`, `ALEXAGENT_CONVERSATION_CAP_USD`,
@@ -29,6 +29,10 @@ export function migrateSettings(db: SqlDatabase): void {
 export type UserSettings = {
   agentName: string;
   yourName: string | null;
+  aboutYou: string | null;
+  howToWork: string | null;
+  memoryEnabled: boolean;
+  memoryAskFirst: boolean;
   /** The real default model (used when an AI service key is set). */
   defaultModel: ModelId;
   webSearch: boolean;
@@ -93,6 +97,10 @@ export class SettingsStore {
     return {
       agentName: stored('agentName', this.config.agentName),
       yourName: stored<string | null>('yourName', null),
+      aboutYou: this.get<string | null>('user.aboutYou') ?? null,
+      howToWork: this.get<string | null>('user.howToWork') ?? null,
+      memoryEnabled: this.get<boolean>('user.memoryEnabled') ?? true,
+      memoryAskFirst: this.get<boolean>('user.memoryAskFirst') ?? true,
       defaultModel: stored('defaultModel', DEFAULT_OPENROUTER_MODEL),
       webSearch: stored('webSearch', true),
       conversationCapUsd: stored('conversationCapUsd', this.config.budget.conversationCapUsd),
@@ -105,7 +113,7 @@ export class SettingsStore {
    * written. `defaultModel` is checked by the caller (it must be an offered model).
    */
   update(change: UpdateSettingsRequest): UserSettings {
-    const flat: Partial<Record<SettingField, unknown>> = {
+    const flat: Partial<Pick<UserSettings, SettingField>> = {
       ...(change.agentName !== undefined ? { agentName: change.agentName } : {}),
       ...(change.yourName !== undefined ? { yourName: change.yourName || null } : {}),
       ...(change.defaultModel !== undefined ? { defaultModel: change.defaultModel } : {}),
@@ -123,9 +131,16 @@ export class SettingsStore {
       throw new Refused(
         `Set when Annex was started (by the environment), so it can't be changed here: ${locked.join(', ')}.`,
       );
+    const next: Partial<UserSettings> = {
+      ...flat,
+      ...(change.aboutYou !== undefined ? { aboutYou: change.aboutYou || null } : {}),
+      ...(change.howToWork !== undefined ? { howToWork: change.howToWork || null } : {}),
+      ...(change.memory?.enabled !== undefined ? { memoryEnabled: change.memory.enabled } : {}),
+      ...(change.memory?.askFirst !== undefined ? { memoryAskFirst: change.memory.askFirst } : {}),
+    };
     const before = this.values();
     this.db.transaction(() => {
-      for (const f of fields) this.set(`user.${f}`, flat[f]);
+      for (const [key, value] of Object.entries(next)) this.set(`user.${key}`, value);
     })();
     const after = this.values();
     const changed = (Object.keys(after) as (keyof UserSettings)[]).filter(

@@ -8,7 +8,7 @@
  * environment variable or other Keychain item is read.
  */
 import { join } from 'node:path';
-import { loadConfig } from '../src/config.ts';
+import { loadConfig, type Config } from '../src/config.ts';
 import { openAlexAgent } from '../src/cli/open.ts';
 import { findLocalRuntime } from '../src/tools/sandbox/local-runtime.ts';
 
@@ -35,6 +35,13 @@ export const LINK_LINE = /^\s*Open Annex: http/;
 
 if (import.meta.main) {
   const env = previewEnv(process.env);
+  let config: Config;
+  try {
+    config = loadConfig(env);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Could not open Annex.');
+    process.exit(1);
+  }
   // `--print`: print the sign-in link instead of opening the default browser (testing).
   const printOnly = process.argv.includes('--print');
   if (printOnly) env.ALEXAGENT_OPEN_PRINT = '1';
@@ -72,7 +79,6 @@ if (import.meta.main) {
   let opened = false;
   const decoder = new TextDecoder();
   let pending = '';
-  const config = loadConfig(env);
   for await (const chunk of server.stdout) {
     pending += decoder.decode(chunk, { stream: true });
     const lines = pending.split('\n');

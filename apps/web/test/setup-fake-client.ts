@@ -1,6 +1,6 @@
 /** A scripted SetupClient for the setup tests, on the protocol's types. Keys here are made up. */
 /* eslint-disable @typescript-eslint/require-await -- the fake answers like the real, async client */
-import { DEFAULT_OPENROUTER_MODEL, SETUP_STEPS } from '@alexagent/protocol';
+import { DEFAULT_MEMORY_LIMITS, DEFAULT_OPENROUTER_MODEL, SETUP_STEPS } from '@alexagent/protocol';
 import type { SetupClient } from '../src/setup/client.ts';
 import type {
   AppSettings,
@@ -105,6 +105,11 @@ export function fakeClient(options: FakeOptions = {}) {
   let settings: AppSettings = {
     agentName: 'Alex',
     yourName: null,
+    aboutYou: null,
+    howToWork: null,
+    memory: { enabled: true, askFirst: true },
+    memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
+    memoryLimitsSetByEnvironment: [],
     defaultModel: DEFAULT_OPENROUTER_MODEL,
     models: [DEFAULT_OPENROUTER_MODEL],
     webSearch: false,

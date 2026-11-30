@@ -4,6 +4,7 @@
  */
 import {
   ConversationEvent,
+  DEFAULT_MEMORY_LIMITS,
   ListEvent,
   PROTOCOL_VERSION,
   type AppSettings,
@@ -46,20 +47,65 @@ class Emitter<S> {
   }
 }
 
-// ---------- conversation list ----------
+// ---------- settings ----------
+
+type MemorySetting =
+  'aboutYou' | 'howToWork' | 'memory' | 'memoryLimits' | 'memoryLimitsSetByEnvironment';
+/** Older v11 servers omit the fields added by custom instructions. */
+export type SettingsResponse = Omit<AppSettings, MemorySetting> &
+  Partial<Pick<AppSettings, MemorySetting>>;
+
+function hasMemorySettings(settings: SettingsResponse): settings is AppSettings {
+  return (
+    settings.aboutYou !== undefined &&
+    settings.howToWork !== undefined &&
+    settings.memory !== undefined &&
+    settings.memoryLimits !== undefined &&
+    settings.memoryLimitsSetByEnvironment !== undefined
+  );
+}
+
+function completeSettings(settings: SettingsResponse): AppSettings {
+  if (hasMemorySettings(settings)) return settings;
+  return {
+    ...settings,
+    aboutYou: settings.aboutYou ?? null,
+    howToWork: settings.howToWork ?? null,
+    memory: settings.memory ?? { enabled: true, askFirst: true },
+    memoryLimits: settings.memoryLimits ?? { ...DEFAULT_MEMORY_LIMITS },
+    memoryLimitsSetByEnvironment: settings.memoryLimitsSetByEnvironment ?? [],
+  };
+}
 
 export class SettingsStore extends Emitter<AppSettings | undefined> {
-  private request = 0;
-  private readonly read: () => Promise<AppSettings>;
-  constructor(read = api.settings) {
+  private readRequest = 0;
+  private appliedRead = 0;
+  private writeGeneration = 0;
+  private pendingWrites = 0;
+  private readonly read: () => Promise<SettingsResponse>;
+  constructor(read: () => Promise<SettingsResponse> = api.settings) {
     super(undefined);
     this.read = read;
   }
+  /** Register a save as soon as it is queued. Its finish callback runs once. */
+  beginWrite(): (saved?: SettingsResponse) => void {
+    this.pendingWrites++;
+    this.writeGeneration++;
+    return (saved) => {
+      this.pendingWrites--;
+      if (saved) this.set(completeSettings(saved));
+    };
+  }
   async refresh(): Promise<void> {
-    const request = ++this.request;
+    const request = ++this.readRequest;
+    const generation = this.writeGeneration;
+    const overlapsWrite = this.pendingWrites > 0;
     try {
       const settings = await this.read();
-      if (request === this.request) this.set(settings);
+      if (!overlapsWrite && generation === this.writeGeneration && request > this.appliedRead) {
+        this.appliedRead = request;
+        this.set(completeSettings(settings));
+      }
     } catch {
       /* Keep the last settings while reconnecting. */
     }

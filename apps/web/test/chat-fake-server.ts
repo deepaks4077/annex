@@ -4,6 +4,7 @@
  * no model, no network and no keys. Every request the page makes is recorded for the test to check.
  */
 import {
+  DEFAULT_MEMORY_LIMITS,
   IDLE_LIVE,
   PROTOCOL_VERSION,
   SCRIPTED_MODEL,
@@ -129,6 +130,11 @@ export class FakeServer {
   readonly settings: AppSettings = {
     agentName: 'Alex',
     yourName: null,
+    aboutYou: null,
+    howToWork: null,
+    memory: { enabled: true, askFirst: true },
+    memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
+    memoryLimitsSetByEnvironment: [],
     defaultModel: SCRIPTED_MODEL,
     models: [SCRIPTED_MODEL],
     webSearch: false,

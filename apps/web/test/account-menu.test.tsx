@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { renderToStaticMarkup as render } from 'react-dom/server';
-import type { AppSettings } from '@alexagent/protocol';
+import { DEFAULT_MEMORY_LIMITS, type AppSettings } from '@alexagent/protocol';
 import {
   AccountMenu,
   AccountMenuContent,
@@ -24,6 +24,11 @@ import {
 const noop = () => {};
 const settings: AppSettings = {
   yourName: 'Ada',
+  aboutYou: null,
+  howToWork: null,
+  memory: { enabled: true, askFirst: true },
+  memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
+  memoryLimitsSetByEnvironment: [],
   webSearchReady: true,
   setByEnvironment: [],
   version: '0.1.0',

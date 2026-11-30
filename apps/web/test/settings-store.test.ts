@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import type { AppSettings } from '@alexagent/protocol';
+import { DEFAULT_MEMORY_LIMITS, type AppSettings } from '@alexagent/protocol';
 import { ListStore, SettingsStore } from '../src/state/stores.ts';
 
 const settings = (limit: number): AppSettings => ({
@@ -9,6 +9,11 @@ const settings = (limit: number): AppSettings => ({
   webSearchReady: false,
   agentName: 'Alex',
   yourName: null,
+  aboutYou: null,
+  howToWork: null,
+  memory: { enabled: true, askFirst: true },
+  memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
+  memoryLimitsSetByEnvironment: [],
   budget: { conversationCapUsd: limit, dailyCapUsd: 5, todayUsd: 0 },
   setByEnvironment: [],
   version: '0.1.0',
@@ -58,4 +63,55 @@ test('a slow settings response from the old connection cannot replace the new la
   finish(settings(2));
   await old;
   expect(store.get()?.budget.conversationCapUsd).toBe(0.01);
+});
+
+test('an older settings GET cannot replace a confirmed save', async () => {
+  const old = Promise.withResolvers<AppSettings>();
+  const saved = { ...settings(2), howToWork: 'Use headings.' };
+  const newer = { ...saved, budget: { ...saved.budget, todayUsd: 1 } };
+  let calls = 0;
+  const store = new SettingsStore(() => (++calls === 1 ? old.promise : Promise.resolve(newer)));
+
+  const priorRefresh = store.refresh();
+  store.beginWrite()(saved);
+  expect(store.get()).toBe(saved);
+  old.resolve(settings(2));
+  await priorRefresh;
+  expect(store.get()).toBe(saved);
+  await store.refresh();
+  expect(store.get()).toBe(newer);
+});
+
+test('an overlapping read is dropped even when the queued write fails first', async () => {
+  const first = Promise.withResolvers<AppSettings>();
+  const before = settings(2);
+  const store = new SettingsStore(() => first.promise);
+
+  const finish = store.beginWrite();
+  const read = store.refresh();
+  finish();
+  first.resolve(before);
+  await read;
+  expect(store.get()).toBeUndefined();
+});
+
+test('Settings supplies missing memory fields on both reads and saves', async () => {
+  const {
+    aboutYou: _about,
+    howToWork: _work,
+    memory: _memory,
+    memoryLimits: _limits,
+    memoryLimitsSetByEnvironment: _locks,
+    ...legacy
+  } = settings(2);
+  const store = new SettingsStore(() => Promise.resolve(legacy));
+  await store.refresh();
+  expect(store.get()).toEqual(settings(2));
+
+  store.beginWrite()({ ...legacy, webSearch: true, memoryLimitsSetByEnvironment: ['maxTokens'] });
+  expect(store.get()).toEqual({
+    ...settings(2),
+    webSearch: true,
+    memoryLimitsSetByEnvironment: ['maxTokens'],
+  });
 });

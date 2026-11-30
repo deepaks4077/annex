@@ -1,4 +1,5 @@
 import type {
+  AppSettings,
   KeyStatus,
   KeyTestResult,
   ModelListResponse,
@@ -11,12 +12,14 @@ import type {
   UpdateSettingsRequest,
   WebSearchStatus,
 } from '@alexagent/protocol';
-import { call, api } from '../../api.ts';
+import { call } from '../../api.ts';
 import { settingsStore } from '../../state/stores.ts';
 import type { KeyActions, KeyCard, KeyService } from './account-types.ts';
 
 const pathFor = (service: KeyService) =>
   service === 'openrouter' ? '/api/providers/openrouter' : '/api/web-search';
+let settingsWrites: Promise<void> = Promise.resolve();
+
 /** All secrets travel only in a same-origin JSON request body, never a URL or browser store. */
 export const accountApi = {
   providers: () => call<ProvidersResponse>('GET', '/api/providers'),
@@ -37,7 +40,18 @@ export const accountApi = {
     await call<undefined>('DELETE', `${pathFor(service)}/key`);
   },
   update: async (change: UpdateSettingsRequest) => {
-    await call<Awaited<ReturnType<typeof api.settings>>>('PUT', '/api/settings', change);
+    const finish = settingsStore.beginWrite();
+    const write = settingsWrites.then(async () => {
+      let saved: AppSettings | undefined;
+      try {
+        saved = await call<AppSettings>('PUT', '/api/settings', change);
+      } finally {
+        finish(saved);
+      }
+    });
+    // Only PUTs wait for one another. A failed save releases the next one.
+    settingsWrites = write.catch(() => undefined);
+    await write;
     await settingsStore.refresh();
   },
 };
