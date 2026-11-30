@@ -4,23 +4,19 @@ import { toolExtension } from '../src/harness/tool-bridge.ts';
 import { startAgent, type TestAgent } from './helpers.ts';
 import { assistantText, spiedSandbox, stepItem } from './tool-helpers.ts';
 
-let agent: TestAgent | undefined;
+let activeAgent: TestAgent | undefined;
 afterEach(async () => {
-  await agent?.dispose();
-  agent = undefined;
+  await activeAgent?.dispose();
+  activeAgent = undefined;
 });
 
 async function open() {
   const spy = spiedSandbox();
-  agent = await startAgent(undefined, { policy: 'balanced' }, spy.parts);
+  const agent = await startAgent(undefined, { policy: 'balanced' }, spy.parts);
+  activeAgent = agent;
   const conv = await agent.create();
   const events = agent.events(conv.id);
   await events.until((e) => e.type === 'snapshot');
-  return { agent, conv, events, spy };
-}
-
-test("(b) Pi's read, write, edit and bash run through SandboxExecutionEnv; bash gets the 10-minute default", async () => {
-  const { agent, conv, events, spy } = await open();
   const step = async (message: string) => {
     const before = events.events.length;
     await agent.send(conv.id, message);
@@ -32,6 +28,11 @@ test("(b) Pi's read, write, edit and bash run through SandboxExecutionEnv; bash 
     );
     return stepItem(e);
   };
+  return { agent, conv, spy, step };
+}
+
+test("(b) Pi's read, write, edit and bash run through SandboxExecutionEnv; bash gets the 10-minute default", async () => {
+  const { agent, conv, spy, step } = await open();
 
   // write and edit inside Shared run without asking (Balanced rules); read anywhere.
   expect(await step('write shared/notes/todo.txt: buy stamps')).toMatchObject({
@@ -53,6 +54,15 @@ test("(b) Pi's read, write, edit and bash run through SandboxExecutionEnv; bash 
   // No step left a tracked process behind.
   expect(agent.db.query('SELECT COUNT(*) AS n FROM tool_processes').get()).toEqual({ n: 0 });
 
+  expect(agent.approvals.list(conv.id)).toEqual([]);
+});
+
+test('file tools expand a home-relative path before checking permissions and opening the file', async () => {
+  const { agent, conv, step } = await open();
+  expect(await step('write ~/shared/todo.txt: buy stamps')).toMatchObject({ status: 'ok' });
+  expect(await step('edit ~/shared/todo.txt: stamps -> envelopes')).toMatchObject({ status: 'ok' });
+  expect(await step('read ~/shared/todo.txt')).toMatchObject({ status: 'ok' });
+  expect((await step('read /home/alex/shared/todo.txt'))?.output).toContain('buy envelopes');
   expect(agent.approvals.list(conv.id)).toEqual([]);
 });
 

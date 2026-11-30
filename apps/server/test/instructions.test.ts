@@ -293,7 +293,9 @@ for (const policy of ['sandbox-free', 'balanced'] as const)
     expect(system).toContain('You are Alex, a helpful assistant');
     expect(system).toContain('Files the person shares are copies in `~/shared`');
     const user = JSON.stringify(body.messages.filter((m) => m.role === 'user'));
-    expect(user).toContain('The person shared: `~/shared/Receipts` (a copy of their folder).');
+    expect(user).toContain(
+      'The person shared: `/home/alex/shared/Receipts` (a copy of their folder).',
+    );
     expect(user).toContain('hello');
     expect(user).not.toContain(real);
     expect(system).toContain('- web_search: search the web.');

@@ -45,6 +45,8 @@ You can't search the web in this conversation. If a task needs current
 information from the web, say so.
 
 ## Shared files
+Your home folder is \`/home/alex\`. Shared is \`/home/alex/shared\` (\`~/shared\`).
+Use full paths in \`read\`, \`write\`, and \`edit\`. Avoid guesses like \`/home/user\`.
 Files the person shares are copies in \`~/shared\`. Changing them never changes the person’s
 own files. Put anything you make for the person in \`~/shared\` too (a new file or folder,
 not inside their shared folders unless they ask), and tell them its name.
@@ -118,6 +120,8 @@ You can't search the web in this conversation. If a task needs current
 information from the web, say so.
 
 ## Shared files
+Your home folder is \`/home/alex\`. Shared is \`/home/alex/shared\` (\`~/shared\`).
+Use full paths in \`read\`, \`write\`, and \`edit\`. Avoid guesses like \`/home/user\`.
 Files the person shares are copies in \`~/shared\`. Changing them never changes the person’s
 own files. Put anything you make for the person in \`~/shared\` too (a new file or folder,
 not inside their shared folders unless they ask), and tell them its name.
@@ -196,6 +200,8 @@ websites. If a task needs that, say so; only the person can turn on sites for it
   or messages. Search for the general topic instead. Keep searches short.
 
 ## Shared files
+Your home folder is \`/home/alex\`. Shared is \`/home/alex/shared\` (\`~/shared\`).
+Use full paths in \`read\`, \`write\`, and \`edit\`. Avoid guesses like \`/home/user\`.
 Files the person shares are copies in \`~/shared\`. Changing them never changes the person’s
 own files. Put anything you make for the person in \`~/shared\` too (a new file or folder,
 not inside their shared folders unless they ask), and tell them its name.

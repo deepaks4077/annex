@@ -236,7 +236,7 @@ test('a 10-page PDF comes back as text with page markers; the "Part II" divider 
 });
 
 test('every step is an argv array in the sandbox, never a shell; the scratch folder is removed', async () => {
-  const r = await read({ path: 'scanned-5.pdf' }, { files: PDF('scanned-5.pdf') });
+  const r = await read({ path: '~/scanned-5.pdf' }, { files: PDF('scanned-5.pdf') });
   const scratch = r.scratch;
   expect(r.argvs).toEqual([
     ['head', '-c', '5', '--', '/home/alex/scanned-5.pdf'],

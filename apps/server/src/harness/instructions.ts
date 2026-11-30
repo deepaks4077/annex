@@ -48,7 +48,7 @@ export function shareNote(shares: readonly MessageShare[]): string | undefined {
   if (!shares.length) return;
   const paths = shares.map(
     ({ name, kind }) =>
-      `\`~/shared/${name}\`${kind === 'folder' ? ' (a copy of their folder)' : ''}`,
+      `\`/home/alex/shared/${name}\`${kind === 'folder' ? ' (a copy of their folder)' : ''}`,
   );
   return `The person shared: ${paths.join(', ')}.`;
 }
@@ -154,6 +154,8 @@ export function renderInstructions(input: InstructionsInput): string {
   add(
     '',
     '## Shared files',
+    'Your home folder is `/home/alex`. Shared is `/home/alex/shared` (`~/shared`).',
+    'Use full paths in `read`, `write`, and `edit`. Avoid guesses like `/home/user`.',
     'Files the person shares are copies in `~/shared`. Changing them never changes the person’s',
     'own files. Put anything you make for the person in `~/shared` too (a new file or folder,',
     'not inside their shared folders unless they ask), and tell them its name.',

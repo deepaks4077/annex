@@ -20,6 +20,7 @@ import {
   defineTool,
   hook,
   ToolTask,
+  type JsonObject,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
@@ -36,7 +37,7 @@ import {
 import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
 import { posix } from 'node:path';
 import type { Context } from '@earendil-works/chord/context';
-import type { JsonValue } from '@earendil-works/chord/json';
+import { copyJson, type JsonValue } from '@earendil-works/chord/json';
 import { z } from 'zod';
 import type { AllowedCall, PermissionGate } from '../approvals/gate.ts';
 import { resultText } from '../tools/result-text.ts';
@@ -142,6 +143,7 @@ export type StoredHostResult = {
 /** "Limits": 32 KB, the end of the output. */
 export const BASH_OUTPUT_BYTES = 32 * 1024;
 const BASH_MAX_TIMEOUT_S = 60 * 60;
+const SANDBOX_HOME = '/home/alex';
 
 function jsonSchema(def: { parameters: z.ZodType<never> }): object {
   const { $schema: _ignored, ...schema } = z.toJSONSchema(def.parameters as z.ZodType) as Record<
@@ -321,7 +323,7 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
             const args = isBash ? { ...(rawArgs as object), timeout: seconds } : rawArgs;
             const env = new SandboxExecutionEnv(box, {
               agentId: deps.agentOf?.(conversationId) ?? conversationId,
-              cwd: deps.workdirOf?.(conversationId) ?? '/home/alex',
+              cwd: deps.workdirOf?.(conversationId) ?? SANDBOX_HOME,
             });
             try {
               // a PDF (by its content) is read here; anything else by Pi.
@@ -419,16 +421,29 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
           const where = runsIn.get(call.name);
           // HA5: every tool passes the check; one we don't know is never let through.
           if (!where) return { block: `There is no tool called ${call.name}.` };
+          const path = call.arguments.path;
+          let expanded: JsonObject | undefined;
+          // Check the same guest path that Pi will pass to the tool.
+          if (
+            (call.name === 'read' || call.name === 'write' || call.name === 'edit') &&
+            typeof path === 'string' &&
+            (path === '~' || path.startsWith('~/'))
+          ) {
+            expanded = copyJson(
+              { ...call.arguments, path: `${SANDBOX_HOME}${path.slice(1)}` },
+              { omitUndefinedProperties: true },
+            ) as JsonObject;
+          }
           const decision = await deps.gate.check({
             conversationId,
             toolCallId: call.id,
             tool: call.name,
-            args: call.arguments,
+            args: expanded ?? call.arguments,
             runsIn: where,
           });
           if (decision.kind === 'block') return { block: decision.message };
           tickets.set(call.id, decision.ticket);
-          return undefined;
+          return expanded === undefined ? undefined : { arguments: expanded };
         },
       }),
     ],
