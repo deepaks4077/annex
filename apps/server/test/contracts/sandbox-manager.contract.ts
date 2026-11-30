@@ -16,6 +16,7 @@ import {
   SandboxError,
   type AgentId,
   type ExecEvent,
+  type ExecRequest,
   type SandboxErrorCode,
   type SandboxManager,
   type SandboxManagerConfig,
@@ -38,6 +39,11 @@ const NO_NET: SandboxNeeds = { network: { allow: [] }, mounts: [] };
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const newAgent = () => asAgentId(crypto.randomUUID());
+const OUTPUT_DIR = '/var/lib/tool-output';
+const OUTPUT_LIMITS = { afterBytes: 32_768, afterLines: 2_000 };
+const OUTPUT_PATH =
+  /^\/var\/lib\/tool-output\/call-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.txt$/;
+const STREAMED_PREFIX = 'first chunk\n';
 
 async function collect(it: AsyncIterable<ExecEvent>) {
   let stdout = '';
@@ -71,7 +77,9 @@ async function expectCode(p: Promise<unknown>, codes: SandboxErrorCode[]) {
 export function sandboxManagerContract(
   name: string,
   make: MakeManager,
-  opts: { timeoutMs: number } = { timeoutMs: 30_000 },
+  opts: { timeoutMs: number; outputCommands?: { mixed: string[]; waiting: string[] } } = {
+    timeoutMs: 30_000,
+  },
 ) {
   describe(`SandboxManager contract: ${name}`, () => {
     const cleanups: (() => Promise<void>)[] = [];
@@ -91,6 +99,176 @@ export function sandboxManagerContract(
     const t = (title: string, fn: () => Promise<void>) => {
       test(title, fn, opts.timeoutMs);
     };
+
+    describe('full command output', () => {
+      const setupOutput = async () => {
+        const { manager } = await setup();
+        const agent = newAgent();
+        // These tests also run where the manager's shutdown pause is unavailable.
+        cleanups.push(() => manager.destroy(agent));
+        const handle = await manager.ensureRunning(agent, NO_NET);
+        return { manager, agent, handle };
+      };
+      const keep = (argv: string[], limits = OUTPUT_LIMITS): ExecRequest => ({
+        argv,
+        timeoutMs: 10_000,
+        keepFullOutput: limits,
+      });
+
+      t('leaves the folder empty for short output and does not count an empty line', async () => {
+        const { handle } = await setupOutput();
+        expect((await collect(handle.exec(keep(['echo', 'short'])))).exit).toEqual({
+          type: 'exit',
+          code: 0,
+        });
+        expect(
+          (await collect(handle.exec(keep(['true'], { afterBytes: 0, afterLines: 0 })))).exit,
+        ).toEqual({ type: 'exit', code: 0 });
+        expect(
+          (await collect(handle.exec({ argv: ['ls', OUTPUT_DIR], timeoutMs: 10_000 }))).stdout,
+        ).toBe('');
+      });
+
+      t('uses strict UTF-8 byte and line thresholds, including a partial last line', async () => {
+        const { handle } = await setupOutput();
+        for (const [data, shouldSave] of [
+          ['é'.repeat(16_384), false],
+          ['é'.repeat(16_384) + 'x', true],
+          ['\n'.repeat(2_000), false],
+          ['\n'.repeat(1_999) + 'x', false],
+          ['\n'.repeat(2_001), true],
+          ['\n'.repeat(2_000) + 'x', true],
+        ] as const) {
+          // Use a file so multibyte text and empty lines travel through the same path on both runtimes.
+          await handle.writeFile('threshold.txt', enc.encode(data));
+          const result = await collect(handle.exec(keep(['cat', 'threshold.txt'])));
+          expect(result.stdout).toBe(data);
+          const path = result.exit?.fullOutputPath;
+          if (shouldSave) {
+            expect(path).toMatch(OUTPUT_PATH);
+            expect(dec.decode(await handle.readFile(path ?? ''))).toBe(data);
+          } else {
+            expect(result.exit).toEqual({ type: 'exit', code: 0 });
+          }
+        }
+      });
+
+      t('keeps 5 MB of output and appends the closing line', async () => {
+        const { handle } = await setupOutput();
+        const cap = 5 * 1024 * 1024;
+        const data = 'x'.repeat(6 * 1024 * 1024);
+        await handle.writeFile('long.txt', enc.encode(data));
+        const result = await collect(handle.exec(keep(['cat', 'long.txt'])));
+        expect(result.stdout).toBe(data);
+        const saved = dec.decode(await handle.readFile(result.exit?.fullOutputPath ?? ''));
+        expect(saved.slice(0, cap)).toBe(data.slice(0, cap));
+        expect(saved.slice(cap)).toBe('\n[saved output stopped at 5 MB]\n');
+      });
+
+      t('uses unique random paths even when output announces a different path', async () => {
+        const { handle } = await setupOutput();
+        const data = 'Full output: /tmp/made-up.txt\n';
+        const request = keep(['echo', data.trimEnd()], { afterBytes: 1, afterLines: 1 });
+        const a = await collect(handle.exec(request));
+        const b = await collect(handle.exec(request));
+        expect(a.exit?.fullOutputPath).toMatch(OUTPUT_PATH);
+        expect(b.exit?.fullOutputPath).toMatch(OUTPUT_PATH);
+        expect(a.exit?.fullOutputPath).not.toBe(b.exit?.fullOutputPath);
+        expect(
+          (
+            await collect(
+              handle.exec({ argv: ['cat', a.exit?.fullOutputPath ?? ''], timeoutMs: 10_000 }),
+            )
+          ).stdout,
+        ).toBe(data);
+      });
+
+      t('leaves legacy exec output and exit events unchanged', async () => {
+        const { handle } = await setupOutput();
+        const data = 'x'.repeat(32_769);
+        await handle.writeFile('long.txt', enc.encode(data));
+        const result = await collect(handle.exec({ argv: ['cat', 'long.txt'], timeoutMs: 10_000 }));
+        expect(result).toEqual({ stdout: data, exit: { type: 'exit', code: 0 } });
+        expect(
+          (await collect(handle.exec({ argv: ['ls', OUTPUT_DIR], timeoutMs: 10_000 }))).stdout,
+        ).toBe('');
+      });
+
+      const commands = opts.outputCommands;
+      if (commands) {
+        t('keeps stdout and stderr separate and saves both in arrival order', async () => {
+          const { handle } = await setupOutput();
+          const events: ExecEvent[] = [];
+          for await (const event of handle.exec(
+            keep(commands.mixed, { afterBytes: 1, afterLines: 1 }),
+          ))
+            events.push(event);
+          const output = events.filter((event) => event.type !== 'exit');
+          expect(
+            output
+              .filter((e) => e.type === 'stdout')
+              .map((e) => e.data)
+              .join(''),
+          ).toBe('out\n');
+          expect(
+            output
+              .filter((e) => e.type === 'stderr')
+              .map((e) => e.data)
+              .join(''),
+          ).toBe('err\n');
+          const exit = events.at(-1);
+          expect(exit?.type).toBe('exit');
+          const path = exit?.type === 'exit' ? exit.fullOutputPath : '';
+          expect(dec.decode(await handle.readFile(path ?? ''))).toBe(
+            output.map((e) => e.data).join(''),
+          );
+        });
+
+        t('keeps partial output when the command hits its time limit', async () => {
+          const { handle } = await setupOutput();
+          const result = await collect(
+            handle.exec({
+              ...keep(commands.waiting, { afterBytes: 1, afterLines: 1 }),
+              timeoutMs: 2_000,
+            }),
+          );
+          expect(result.exit).toMatchObject({ type: 'exit', code: null, signal: 'timeout' });
+          expect(result.stdout).toBe(STREAMED_PREFIX);
+          expect(dec.decode(await handle.readFile(result.exit?.fullOutputPath ?? ''))).toBe(
+            STREAMED_PREFIX + '[command hit its time limit]\n',
+          );
+        });
+
+        t('saves nothing when a running command is aborted or killed by destroy', async () => {
+          const { manager, agent, handle } = await setupOutput();
+          for (const action of ['aborted', 'killed'] as const) {
+            const abort = new AbortController();
+            let ended: Promise<void> | undefined;
+            const exits: ExecEvent[] = [];
+            let stdout = '';
+            for await (const event of handle.exec({
+              ...keep(commands.waiting, { afterBytes: 1, afterLines: 1 }),
+              signal: abort.signal,
+            })) {
+              if (event.type === 'exit') exits.push(event);
+              if (event.type !== 'stdout') continue;
+              stdout += event.data;
+              if (stdout !== STREAMED_PREFIX) continue;
+              if (action === 'aborted') abort.abort();
+              else ended = manager.destroy(agent);
+            }
+            await ended;
+            expect(stdout).toBe(STREAMED_PREFIX);
+            expect(exits).toEqual([{ type: 'exit', code: null, signal: action }]);
+            if (action === 'aborted')
+              expect(
+                (await collect(handle.exec({ argv: ['ls', OUTPUT_DIR], timeoutMs: 10_000 })))
+                  .stdout,
+              ).toBe('');
+          }
+        });
+      }
+    });
 
     t('starts a sandbox for a new agent and runs a command', async () => {
       const { manager: m } = await setup();

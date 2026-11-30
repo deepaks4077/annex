@@ -20,6 +20,7 @@
  * Guest kernel (smolvm 1.34.1 agent): Linux 6.18 with cgroup v2 and `cgroup.kill` (5.14+); the
  * scripts fall back to `prlimit --nproc` and killing by uid if a kernel lacks them.
  */
+import { TOOL_OUTPUT_CONFIG } from './config.ts';
 
 export const AGENT_USER = 'alex';
 export const AGENT_HOME = '/home/alex';
@@ -43,6 +44,8 @@ export const agentUid = (hostUid = process.getuid?.()) =>
 export const GUEST_SETUP = [
   "grep -q ' /tmp tmpfs ' /proc/mounts || mount -t tmpfs -o mode=1777 tmpfs /tmp",
   'mkdir -p /work /var/tmp && chmod 1777 /var/tmp',
+  `mkdir -p ${TOOL_OUTPUT_CONFIG.dir} && chown root:root ${TOOL_OUTPUT_CONFIG.dir} && chmod 0755 ${TOOL_OUTPUT_CONFIG.dir} || exit 1`,
+  `find ${TOOL_OUTPUT_CONFIG.dir} -maxdepth 1 -type f -name '.call-*' -delete || exit 1`,
   `getent group ${AGENT_USER} >/dev/null || groupadd -g 1000 ${AGENT_USER} 2>/dev/null || groupadd ${AGENT_USER} || exit 1`,
   `if ! id -u ${AGENT_USER} >/dev/null 2>&1; then useradd -o -u "$1" -g ${AGENT_USER} -M -d ${AGENT_HOME} -s /bin/bash ${AGENT_USER} || exit 1;`,
   `elif [ "$(id -u ${AGENT_USER})" != "$1" ]; then usermod -o -u "$1" ${AGENT_USER} || exit 1; fi`,

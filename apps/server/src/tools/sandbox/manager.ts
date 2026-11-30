@@ -14,6 +14,7 @@ import { statfs } from 'node:fs/promises';
 import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
+import { TOOL_OUTPUT_CONFIG } from './config.ts';
 import {
   MAX_DOWNLOAD_BYTES,
   SandboxError,
@@ -36,6 +37,7 @@ import {
   type SandboxNotice,
   type SandboxStatus,
 } from './contract.ts';
+import { FullOutput, saveFullOutput } from './full-output.ts';
 import { SandboxRecords, type SandboxRecord, type StoredState } from './records.ts';
 import { ownsVm, type RuntimeProcess, type SandboxRuntime, type VmSpec } from './runtime.ts';
 import { sandboxOwnerId } from '../../runtime/sandbox-paths.ts';
@@ -116,6 +118,8 @@ export interface RealSandboxOptions {
   freeDiskBytes?: (dir: string) => Promise<number>;
   /** Use a smaller stdout limit without transferring 1 GB (tests only). */
   maxDownloadBytesForTest?: number;
+  /** Shorten the save deadline without changing the command deadline (tests only). */
+  saveToolOutputTimeoutMsForTest?: number;
   /** Structured log line (the app's logger). Default: a JSON line on stdout. */
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
@@ -548,7 +552,14 @@ export async function createRealSandboxManager(
     let exitCode: number | null = null;
     let reason: KillReason | undefined;
     let finished = false;
+    let commandEndedAt: number | undefined;
+    const output = req.keepFullOutput && new FullOutput(req.keepFullOutput);
+    const saveCancel = output && new AbortController();
     const kill = (why: KillReason) => {
+      if (commandEndedAt !== undefined) {
+        saveCancel?.abort('cancelled');
+        return;
+      }
       reason ??= why;
       proc.kill();
     };
@@ -566,25 +577,53 @@ export async function createRealSandboxManager(
     };
     if (req.signal?.aborted) onAbort();
     req.signal?.addEventListener('abort', onAbort);
+    // The process may finish while the consumer is still draining the final output.
+    // Make every kill path save-only as soon as the command and its cleanup end.
+    const exited = output
+      ? proc.exited.then((code) => {
+          commandEndedAt = Date.now();
+          clearTimeout(timer);
+          return code;
+        })
+      : proc.exited;
     try {
       const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
       let notFound = false;
       for await (const c of proc.output) {
         const data = decoders[c.stream].decode(c.data, { stream: true });
         if (c.stream === 'stderr' && data.includes('not found in $PATH')) notFound = true;
-        if (data) yield { type: c.stream, data };
+        if (data) {
+          output?.append(data);
+          yield { type: c.stream, data };
+        }
       }
       for (const s of ['stdout', 'stderr'] as const) {
         const tail = decoders[s].decode();
-        if (tail) yield { type: s, data: tail };
+        if (tail) {
+          output?.append(tail);
+          yield { type: s, data: tail };
+        }
       }
-      const code = await proc.exited;
+      const code = await exited;
       exitCode = code;
       finished = true;
       if (req.toolCallId) box.rec.lastToolCallId = req.toolCallId;
-      if (reason) yield { type: 'exit', code: null, signal: reason };
+      const saved =
+        output?.exceeded &&
+        saveCancel &&
+        !saveCancel.signal.aborted &&
+        !req.signal?.aborted &&
+        (!reason || reason === 'timeout')
+          ? await saveFullOutput(
+              output.contents(reason === 'timeout'),
+              saveCancel,
+              opts.saveToolOutputTimeoutMsForTest ?? TOOL_OUTPUT_CONFIG.saveTimeoutMs,
+              (argv, stdin, signal) => rawExec(box, argv, { stdin, user: 'root', signal }),
+            )
+          : undefined;
+      if (reason) yield { type: 'exit', code: null, signal: reason, ...saved };
       // smolvm reports a missing program as 255; shells use 127.
-      else yield { type: 'exit', code: code === 255 && notFound ? 127 : code };
+      else yield { type: 'exit', code: code === 255 && notFound ? 127 : code, ...saved };
     } finally {
       if (!finished) kill('aborted');
       clearTimeout(timer);
@@ -592,7 +631,7 @@ export async function createRealSandboxManager(
       await Promise.race([proc.exited, sleep(3000)]);
       // G6: after a step that failed, was cut off or ran long, check the computer still
       // responds. Still counted as in flight, so no pause happens in between.
-      if (reason || exitCode !== 0 || Date.now() - startedAt > LONG_STEP_MS)
+      if (reason || exitCode !== 0 || (commandEndedAt ?? Date.now()) - startedAt > LONG_STEP_MS)
         await checkHealth(box).catch(() => undefined);
       if (toolCallId) {
         box.rec.runningToolCalls = box.rec.runningToolCalls.filter((t) => t !== toolCallId);
@@ -688,10 +727,12 @@ export async function createRealSandboxManager(
       stdin,
       user = 'agent',
       timeoutMs,
+      signal,
     }: {
       stdin?: Uint8Array;
       user?: 'agent' | 'root';
       timeoutMs?: number;
+      signal?: AbortSignal;
     } = {},
   ) => {
     const proc = runtime.exec(box.rec.runtimeName, {
@@ -701,10 +742,16 @@ export async function createRealSandboxManager(
       user,
       ...(stdin ? { stdin } : {}),
     });
-    const untrack = track(box, () => {
+    let killed = false;
+    const kill = () => {
+      if (killed) return;
+      killed = true;
       proc.kill();
-    });
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => proc.kill(), timeoutMs);
+    };
+    const untrack = track(box, kill);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(kill, timeoutMs);
+    signal?.addEventListener('abort', kill, { once: true });
+    if (signal?.aborted) kill();
     try {
       const out: Uint8Array[] = [];
       let err = '';
@@ -716,6 +763,7 @@ export async function createRealSandboxManager(
       return { code: await proc.exited, stdout: Buffer.concat(out), stderr: err.trim() };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
       untrack();
     }
   };

@@ -59,6 +59,12 @@ if (!realVmEnabled()) {
         },
       };
     },
-    { timeoutMs: 90_000 },
+    {
+      timeoutMs: 90_000,
+      outputCommands: {
+        mixed: ['sh', '-c', "printf 'out\\n'; printf 'err\\n' >&2"],
+        waiting: ['sh', '-c', "printf 'first chunk\\n'; sleep 30"],
+      },
+    },
   );
 }

@@ -86,6 +86,11 @@ export interface ExecRequest {
   signal?: AbortSignal;
   /** For logs, `sandboxes.last_tool_call_id`, and matching cut-off commands at boot. */
   toolCallId?: string;
+  /**
+   * Keep the full output when the UTF-8 text received is more than afterBytes bytes, or more than
+   * afterLines lines, where lines = newlines, plus one if the output doesn't end with a newline.
+   */
+  keepFullOutput?: { afterBytes: number; afterLines: number };
 }
 
 export interface ExecExit {
@@ -101,7 +106,11 @@ export type ExecEvent =
    * `timeout` (timeoutMs), `aborted` (signal, or the consumer stopped iterating),
    * `killed` (destroy, or `close` after its drain deadline).
    */
-  | ({ type: 'exit' } & ExecExit);
+  | ({
+      type: 'exit';
+      fullOutputPath?: string;
+      fullOutputError?: 'disk_low' | 'timeout' | 'cancelled' | 'failed';
+    } & ExecExit);
 
 export interface ExecBytesRequest {
   argv: string[];

@@ -46,6 +46,15 @@ no Gatekeeper or xattr change. Finer overrides: `ALEXAGENT_SMOLVM_DIR` (the smol
    ```
 
    - `real-contract.test.ts`: the shared SandboxManager contract suite against the real manager.
+   - `real-tool-output.test.ts` checks saved command output in the real VM, including permissions,
+     survival across restarts, Reset, limits, cancellation, and cleanup. Test 6 needs permission
+     to pause a VM. To run the output tests where VM snapshots are unavailable, use:
+
+     ```sh
+     ALEXAGENT_REAL_VM=1 ALEXAGENT_SKIP_VM_PAUSE=1 bun test apps/server/test/sandbox/real-tool-output.test.ts
+     ALEXAGENT_REAL_VM=1 bun test apps/server/test/sandbox/real-contract.test.ts --test-name-pattern 'full command output'
+     ```
+
    - `real-shared.test.ts` checks binary stdin and stdout, the download cap and cancellation,
      pauses during downloads, and cleanup when the guest cannot isolate each command in its
      own cgroup. It also checks timer catch-up and cleared notices across restarts, `~/shared`

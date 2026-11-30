@@ -13,6 +13,7 @@
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, normalize, relative, resolve } from 'node:path';
+import { TOOL_OUTPUT_CONFIG, TOOL_OUTPUT_TEMP_AGE_MS } from './config.ts';
 import {
   DEFAULT_SANDBOX_CONFIG,
   MAX_DOWNLOAD_BYTES,
@@ -46,7 +47,8 @@ import {
   runSharedText,
   type FakeSharedState,
 } from './fake-shared.ts';
-import { AGENT_HOME } from './guest-guards.ts';
+import { FullOutput, fullOutputPath, type FullOutputResult } from './full-output.ts';
+import { AGENT_HOME, MIN_GUEST_FREE_BYTES } from './guest-guards.ts';
 import { clearedNotice, resetNotice, unresponsiveNotice } from './notices.ts';
 
 export interface FakeCommandContext {
@@ -77,6 +79,13 @@ export interface FakeSandboxOptions extends Partial<SandboxManagerDeps> {
   /** Free space in each empty guest disk. Defaults to 8 GiB. */
   guestFreeBytes?: number;
   now?: () => number;
+  toolOutputForTest?: {
+    error?: 'disk_low' | 'failed';
+    uuid?: () => string;
+    delayMs?: number;
+    timeoutMs?: number;
+    onSaveStart?: () => void;
+  };
 }
 
 export interface FakeSandboxManager extends SandboxManager {
@@ -103,6 +112,7 @@ interface FakeSandboxSnapshot {
   network: NetworkPolicy;
   pendingRestart: { mounts: boolean; network: boolean };
   files: Map<string, Uint8Array>;
+  toolOutputMtimes?: Map<string, number>;
   /** Folders made with `mkdir` outside the mounts. */
   dirs: Set<string>;
   shared?: FakeSharedState;
@@ -113,6 +123,7 @@ interface FakeSandboxSnapshot {
 
 interface FakeSandbox extends FakeSandboxSnapshot {
   shared: FakeSharedState;
+  toolOutputMtimes: Map<string, number>;
   running: Map<number, (reason: KillReason) => void>;
   drained: (() => void)[];
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -124,6 +135,11 @@ const dec = new TextDecoder();
 const GIB = 1024 ** 3;
 const SHARED = `${AGENT_HOME}/shared`;
 const TIMER_RETRY_MS = 100;
+const outputDir = TOOL_OUTPUT_CONFIG.dir;
+const inOutputDir = (path: string) => path === outputDir || path.startsWith(`${outputDir}/`);
+const protectOutput = (path: string) => {
+  if (inOutputDir(path)) throw new SandboxError('runtime', `Read-only: ${path}`);
+};
 
 const DEFAULT_FORBIDDEN = [
   join(homedir(), '.ssh'),
@@ -311,6 +327,8 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
   const loadBox = (saved: FakeSandboxSnapshot): FakeSandbox => ({
     ...saved,
     shared: saved.shared ?? { entries: new Map(), nextInode: 1 },
+    dirs: new Set([...saved.dirs, outputDir]),
+    toolOutputMtimes: saved.toolOutputMtimes ?? new Map<string, number>(),
     running: new Map(),
     drained: [],
     timer: undefined,
@@ -398,7 +416,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       }
       const data = box.files.get(loc.key);
       if (!data) throw new SandboxError('no_such_file', `No such file: ${path}`);
-      return data;
+      return inOutputDir(loc.key) ? new Uint8Array(data) : data;
     },
     writeFile: async (path: string, data: Uint8Array): Promise<void> => {
       const loc = locate(box, path, cwd);
@@ -408,6 +426,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         await writeFile(loc.host, data);
         return;
       }
+      protectOutput(loc.key);
       box.files.set(loc.key, data);
       noteSharedWrite(box, loc.key, 'file', now);
     },
@@ -451,6 +470,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       const loc = locate(box, path, cwd);
       if (loc.mount) await mkdir(loc.host, { recursive: true });
       else if (!box.dirs.has(loc.key)) {
+        protectOutput(loc.key);
         box.dirs.add(loc.key);
         noteSharedWrite(box, loc.key, 'dir', now);
       }
@@ -461,6 +481,9 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         await rm(loc.host, { recursive: true, force: true });
         return;
       }
+      protectOutput(loc.key);
+      if (`${outputDir}/`.startsWith(`${loc.key.replace(/\/$/, '')}/`))
+        throw new SandboxError('runtime', `Read-only: ${path}`);
       removeDiskTree(box, loc.key);
     },
     cwd,
@@ -512,9 +535,12 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     const id = nextExecId++;
     const local = new AbortController();
     let reason: KillReason | undefined;
-    const kill = (why: KillReason) => {
+    let onKill = (why: KillReason) => {
       reason ??= why;
       local.abort();
+    };
+    const kill = (why: KillReason) => {
+      onKill(why);
     };
     box.running.set(id, kill);
     box.lastActiveAt = now();
@@ -530,6 +556,10 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       signal: local.signal,
       reason: () => reason,
       kill,
+      fixResult(cancelSave: () => void) {
+        clearTimeout(timer);
+        onKill = cancelSave;
+      },
       done() {
         clearTimeout(timer);
         req.signal?.removeEventListener('abort', onAbort);
@@ -541,8 +571,56 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     };
   };
 
+  const trimOutput = (box: FakeSandbox, latest: string, at: number) => {
+    const entries = [...box.files].filter(([path]) => inOutputDir(path));
+    let size = entries.reduce((total, [, data]) => total + data.byteLength, 0);
+    const modified = (path: string) => box.toolOutputMtimes.get(path) ?? 0;
+    for (const [path, data] of entries.sort(([a], [b]) => modified(a) - modified(b))) {
+      if (size <= TOOL_OUTPUT_CONFIG.maxTotalBytes) break;
+      if (path === latest) continue;
+      if (path.startsWith(`${outputDir}/.call-`) && at - modified(path) < TOOL_OUTPUT_TEMP_AGE_MS)
+        continue;
+      box.files.delete(path);
+      box.toolOutputMtimes.delete(path);
+      size -= data.byteLength;
+    }
+  };
+
+  const saveOutput = async (
+    box: FakeSandbox,
+    data: Uint8Array,
+    cancel: AbortController,
+  ): Promise<FullOutputResult> => {
+    const hooks = options.toolOutputForTest;
+    const timer = setTimeout(
+      () => cancel.abort('timeout'),
+      hooks?.timeoutMs ?? TOOL_OUTPUT_CONFIG.saveTimeoutMs,
+    );
+    try {
+      hooks?.onSaveStart?.();
+      if (hooks?.delayMs && !cancel.signal.aborted) await sleep(hooks.delayMs, cancel.signal);
+      if (cancel.signal.aborted)
+        return { fullOutputError: cancel.signal.reason === 'timeout' ? 'timeout' : 'cancelled' };
+      if (hooks?.error) return { fullOutputError: hooks.error };
+      if (guestHeadroom(box) - data.byteLength < MIN_GUEST_FREE_BYTES)
+        return { fullOutputError: 'disk_low' };
+      const path = fullOutputPath(hooks?.uuid?.());
+      if (box.files.has(path)) return { fullOutputError: 'failed' };
+      const at = now();
+      box.files.set(path, new Uint8Array(data));
+      box.toolOutputMtimes.set(path, at);
+      trimOutput(box, path, at);
+      return { fullOutputPath: path };
+    } catch {
+      return { fullOutputError: 'failed' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   async function* run(box: FakeSandbox, req: ExecRequest): AsyncGenerator<ExecEvent> {
     const step = trackExec(box, req);
+    const output = req.keepFullOutput && new FullOutput(req.keepFullOutput);
     let finished = false;
     try {
       const aborted = step.reason();
@@ -552,30 +630,25 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         return;
       }
       const missing = missingGuestProgram(req.argv, 'text');
-      if (missing) {
-        yield { type: 'stderr', data: missing };
-        finished = true;
-        yield { type: 'exit', code: 127 };
-        return;
-      }
       const [name, ...args] = req.argv;
       const cmd = name === undefined ? undefined : commands[name];
       let exitCode = 0;
       try {
+        const command = missing
+          ? undefined
+          : (runSharedText(
+              req,
+              box,
+              (path) => locate(box, path, '/').host,
+              () => guestHeadroom(box),
+              step.signal,
+            ) ?? cmd?.(args, { ...fileOps(box, req.cwd), signal: step.signal }));
         const out =
-          runSharedText(
-            req,
-            box,
-            (path) => locate(box, path, '/').host,
-            () => guestHeadroom(box),
-            step.signal,
-          ) ?? cmd?.(args, { ...fileOps(box, req.cwd), signal: step.signal });
-        if (!out) {
-          yield { type: 'stderr', data: `${name ?? ''}: command not found\n` };
-          finished = true;
-          yield { type: 'exit', code: 127 };
-          return;
-        }
+          command ??
+          ([
+            { type: 'stderr', data: missing ?? `${name ?? ''}: command not found\n` },
+            { type: 'exit', code: 127 },
+          ] satisfies ExecEvent[]);
         const events: AsyncIterable<ExecEvent> | Iterable<ExecEvent> =
           Symbol.asyncIterator in out ? out : await out;
         for await (const ev of events) {
@@ -584,18 +657,28 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
             exitCode = ev.code ?? 1;
             break;
           }
+          output?.append(ev.data);
           yield ev;
         }
       } catch (err) {
         if (!step.signal.aborted) {
-          yield { type: 'stderr', data: `${err instanceof Error ? err.message : String(err)}\n` };
+          const data = `${err instanceof Error ? err.message : String(err)}\n`;
+          output?.append(data);
+          yield { type: 'stderr', data };
           exitCode = 1;
         }
       }
       finished = true;
       const reason = step.reason();
-      if (reason) yield { type: 'exit', code: null, signal: reason };
-      else yield { type: 'exit', code: exitCode };
+      const cancel = new AbortController();
+      step.fixResult(() => cancel.abort('cancelled'));
+      const saved =
+        output?.exceeded && (!reason || reason === 'timeout') && !req.signal?.aborted
+          ? await saveOutput(box, output.contents(reason === 'timeout'), cancel)
+          : undefined;
+      yield reason
+        ? { type: 'exit', code: null, signal: reason, ...saved }
+        : { type: 'exit', code: exitCode, ...saved };
     } finally {
       // The consumer stopped iterating early: kill the command as if aborted.
       if (!finished) step.kill('aborted');
@@ -796,6 +879,7 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
     killAll(box, 'killed');
     await waitForDrain(box);
     box.files.clear();
+    box.toolOutputMtimes.clear();
     box.dirs.clear();
     box.shared.entries.clear();
     box.generation++;
@@ -957,9 +1041,10 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         if (box.running.size > 0) throw new SandboxError('busy', 'Stop the running step first');
         clearTimer(box);
         box.files.clear(); // everything outside the mounts
+        box.toolOutputMtimes.clear();
         box.dirs.clear();
         box.shared.entries.clear();
-        box.dirs.add(AGENT_HOME).add(SHARED);
+        box.dirs.add(AGENT_HOME).add(SHARED).add(outputDir);
         box.generation++;
         box.coldStartNext = false;
         box.unresponsive = false;
