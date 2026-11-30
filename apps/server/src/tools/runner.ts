@@ -149,6 +149,9 @@ export type ToolRunnerDeps = {
   agentOf(conversationId: string): AgentId | undefined;
   /** What the conversation's sandbox needs: its folders (contract decision 3). Default: none. */
   needsOf?(conversationId: string): SandboxNeeds;
+  startSandbox?(agentId: AgentId, conversationId: string): Promise<SandboxHandle>;
+  stepEnded?(conversationId: string, handle: SandboxHandle): Promise<void>;
+  now?: () => number;
   tools: readonly ToolDefinition<never>[];
   defaultTimeoutMs?: number;
   outputToModelBytes?: number;
@@ -240,9 +243,9 @@ export class ToolRunner {
       this.deps.outputToModelBytes ?? TOOL_RUNNER_DEFAULTS.outputToModelBytes,
     );
     let notice: string | undefined;
+    let handle: SandboxHandle | undefined;
 
     try {
-      let handle: SandboxHandle;
       try {
         handle = await this.ensureRunning(agentId, call.conversationId, controller.signal);
       } catch (error) {
@@ -261,11 +264,12 @@ export class ToolRunner {
         tool.timeoutMs ?? this.deps.defaultTimeoutMs ?? TOOL_RUNNER_DEFAULTS.defaultTimeoutMs,
         TOOL_RUNNER_DEFAULTS.maxTimeoutMs,
       );
+      const sandbox = handle;
       const ctx: ToolContext = {
         signal: controller.signal,
         exec: (argv, opts) =>
           tee(
-            handle.exec({
+            sandbox.exec({
               argv,
               env: { ...GUEST_ENV },
               timeoutMs,
@@ -309,6 +313,7 @@ export class ToolRunner {
         `The step failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     } finally {
+      if (handle) await this.deps.stepEnded?.(call.conversationId, handle);
       io.signal.removeEventListener('abort', onAbort);
       this.deps.db.query('DELETE FROM tool_processes WHERE id = ?').run(rowId);
       calls.delete(call.toolCallId);
@@ -382,6 +387,8 @@ export class ToolRunner {
     try {
       return await fn(box);
     } finally {
+      const sandbox = await handle?.catch(() => undefined);
+      if (sandbox) await this.deps.stepEnded?.(call.conversationId, sandbox);
       signal.removeEventListener('abort', onAbort);
       this.deps.db.query('DELETE FROM tool_processes WHERE id = ?').run(rowId);
       calls.delete(call.toolCallId);
@@ -396,10 +403,13 @@ export class ToolRunner {
     conversationId: string,
     signal: AbortSignal,
   ): Promise<SandboxHandle> {
-    const pending = this.deps.sandboxes.ensureRunning(
-      agentId,
-      this.deps.needsOf?.(conversationId) ?? DEFAULT_NEEDS,
-    );
+    this.deps.sandboxes.noteUse(agentId, this.deps.now?.() ?? Date.now());
+    const pending =
+      this.deps.startSandbox?.(agentId, conversationId) ??
+      this.deps.sandboxes.ensureRunning(
+        agentId,
+        this.deps.needsOf?.(conversationId) ?? DEFAULT_NEEDS,
+      );
     return new Promise((resolve, reject) => {
       const onAbort = () => reject(new Error('stopped'));
       signal.addEventListener('abort', onAbort, { once: true });

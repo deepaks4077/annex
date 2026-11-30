@@ -1,10 +1,7 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { WorkspaceService } from '../src/conversations/workspace.ts';
 import { canBrowse, canShare, type SharePolicy } from '../src/files/share-policy.ts';
-import { createHttpApp } from '../src/http/app.ts';
-import { stagingDirFor, startAgent, tempDir } from './helpers.ts';
+import { tempDir } from './helpers.ts';
 
 function policyFixture(): SharePolicy {
   const root = tempDir('annex-share-policy-');
@@ -63,42 +60,4 @@ test('share preserves the refusal reasons for wide folders and ancestors of Home
   expect(canShare(home, { ...policy, home: join(home, 'alex') })).toBe(
     'it contains your whole home folder',
   );
-});
-
-test('the typed folder grant refuses a real ..-prefixed child of a forbidden folder', async () => {
-  const privateFolder = join(tempDir(), '.ssh');
-  const child = join(privateFolder, '..settings');
-  mkdirSync(child, { recursive: true });
-  const agent = await startAgent();
-  try {
-    const workspace = new WorkspaceService({
-      db: agent.db,
-      dataDir: agent.dataDir,
-      stagingDir: stagingDirFor(agent.dataDir),
-      runtimeDir: join(agent.dataDir, 'rt'),
-      forbidden: [privateFolder],
-      sandboxes: agent.sandboxes,
-      agentOf: () => undefined,
-      isWorking: () => false,
-      onChange: () => undefined,
-    });
-    const { auth: _auth, ...deps } = agent;
-    const app = createHttpApp({ ...deps, workspace, sandbox: agent.sandboxFeed, port: 4450 });
-    const conversation = await agent.create();
-    const reply = await app.request(`/api/conversations/${conversation.id}/folder`, {
-      method: 'POST',
-      headers: { host: '127.0.0.1:4450', origin: 'http://127.0.0.1:4450' },
-      body: JSON.stringify({ path: child }),
-    });
-    expect(reply.status).toBe(422);
-    expect(await reply.json()).toEqual({
-      error: {
-        code: 'refused',
-        message: "That folder can't be shared: it holds passwords, keys or other private settings.",
-      },
-    });
-    expect(workspace.folderOf(conversation.id)).toBeNull();
-  } finally {
-    await agent.dispose();
-  }
 });

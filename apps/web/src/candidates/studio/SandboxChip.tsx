@@ -48,7 +48,13 @@ export function SandboxChip({
     if (confirming) cancelRef.current?.focus();
   }, [confirming]);
   const label = sandbox ? LABELS[sandbox.state] : undefined;
-  if (!sandbox || !label) return null;
+  if (!sandbox) return null;
+  if (!label)
+    return sandbox.notice ? (
+      <span className="st-chip-notice" role="status">
+        {sandbox.notice}
+      </span>
+    ) : null;
   const title = [
     HINTS[sandbox.state],
     sandbox.pendingRestart ? 'A change you made applies at its next fresh start.' : undefined,
@@ -86,7 +92,7 @@ export function SandboxChip({
           title={
             stepRunning
               ? 'A step is running. Stop it first, then reset.'
-              : 'Give the agent a fresh computer. Files in its folder copy are kept.'
+              : 'Give the agent a fresh computer.'
           }
           onClick={() => {
             setError(null);
@@ -106,8 +112,8 @@ export function SandboxChip({
           }}
         >
           <span>
-            Reset? Its folder copy is kept; its home folder, /tmp and anything it installed are
-            lost.
+            Reset Alex’s computer? Its files and anything it installed will be lost. This also
+            empties Shared. Download anything you want to keep first.
           </span>
           <button
             type="button"
@@ -131,8 +137,8 @@ export function SandboxChip({
       {error && <span className="st-tag-error"> {error}</span>}
       {sandbox.unresponsive && !confirming && (
         <span className="st-chip-notice">
-          The agent&rsquo;s computer isn&rsquo;t responding. Reset computer gives it a fresh one;
-          its folder copy is kept.
+          The agent&rsquo;s computer isn&rsquo;t responding. Reset computer gives it a fresh one and
+          empties Shared.
         </span>
       )}
       {sandbox.notice && !sandbox.unresponsive && (

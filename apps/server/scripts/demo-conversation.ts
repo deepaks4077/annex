@@ -217,8 +217,12 @@ for (const step of ['welcome', 'can-and-cant', 'sandbox', 'provider', 'limits', 
   await agent.setup.completeStep(step as Parameters<typeof agent.setup.completeStep>[0]);
 await agent.setup.completeStep('web-search', true);
 const conv = agent.service.create({ title: 'October receipts summary' });
-guestFolder = (await agent.workspace.grant(conv.id, folder)).folder.guestPath;
-await agent.service.send(conv.id, { requestId: crypto.randomUUID(), content: QUESTION });
+guestFolder = '/home/alex/shared/Receipts';
+await agent.service.send(conv.id, {
+  requestId: crypto.randomUUID(),
+  content: QUESTION,
+  shares: [{ path: folder }],
+});
 const started = Date.now();
 for (;;) {
   await Bun.sleep(200);

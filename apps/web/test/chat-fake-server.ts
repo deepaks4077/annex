@@ -16,8 +16,11 @@ import {
   type LiveState,
   type Message,
   type ProvidersResponse,
+  type QueuedMessage,
+  type SandboxView,
   type SetupNeed,
   type SetupState,
+  type SharedListing,
   type Step,
   type WebSearchStatus,
 } from '@alexagent/protocol';
@@ -118,10 +121,11 @@ export const running = (patch: Partial<LiveState> = {}): LiveState => ({
 export class FakeServer {
   readonly requests: RecordedRequest[] = [];
   files?: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>;
+  shared: SharedListing = { entries: [], clearsAt: null };
   /** What setup still needs: `provider` is the "no AI service set up" state. */
   needs: SetupNeed[] = [];
   /** The reply to the next message sends, in order; afterwards every send succeeds. */
-  readonly sendReplies: Reply[] = [];
+  readonly sendReplies: (Reply | Promise<Reply>)[] = [];
   readonly settings: AppSettings = {
     agentName: 'Alex',
     yourName: null,
@@ -156,8 +160,9 @@ export class FakeServer {
     state: {
       items?: Message[];
       live?: LiveState;
-      queued?: { id: string; text: string; requestId?: string }[];
+      queued?: QueuedMessage[];
       approvals?: Approval[];
+      sandbox?: SandboxView;
     } = {},
   ): void {
     this.emit(c.id, {
@@ -169,7 +174,7 @@ export class FakeServer {
       live: state.live ?? IDLE_LIVE,
       queued: state.queued ?? [],
       pendingApprovals: state.approvals ?? [],
-      sandbox: null,
+      sandbox: state.sandbox ?? null,
     });
   }
 
@@ -197,7 +202,7 @@ export class FakeServer {
     };
   }
 
-  private route(method: string, path: string): Reply {
+  private route(method: string, path: string): Reply | Promise<Reply> {
     const connected = !this.needs.includes('provider');
     if (method === 'GET' && path === '/api/settings') return { status: 200, body: this.settings };
     if (method === 'GET' && path === '/api/setup') return { status: 200, body: this.setup() };
@@ -234,6 +239,8 @@ export class FakeServer {
       return this.sendReplies.shift() ?? { status: 200, body: { submissionId: 'submission' } };
     if (method === 'POST' && /^\/api\/conversations\/[\w-]+\/abort$/.test(path))
       return { status: 204 };
+    if (method === 'GET' && /^\/api\/conversations\/[\w-]+\/shared$/.test(path))
+      return { status: 200, body: this.shared };
     if (method === 'POST' && /^\/api\/approvals\/[\w-]+$/.test(path))
       // The decision is recorded; the card leaves only on the server's `approval` event.
       return { status: 200, body: {} };
@@ -249,7 +256,7 @@ export class FakeServer {
     const reply =
       this.files && method === 'GET' && path.startsWith('/api/files/')
         ? await this.files(new URL(path, 'http://localhost'), init?.signal)
-        : this.route(method, path);
+        : await this.route(method, path);
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,
       headers: { 'content-type': 'application/json' },

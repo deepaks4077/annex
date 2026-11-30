@@ -3,7 +3,7 @@ import { answerPlainText } from '@alexagent/protocol';
  * ConversationService, MVP subset: create, list, rename, change model,
  * send, stop, delete, and recovery at startup.
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   LEGACY_MODEL_IDS,
@@ -11,12 +11,22 @@ import {
   SCRIPTED_SLOW_MODEL,
   type ConversationStatus,
   type ConversationSummary,
-  type Folder,
+  SendMessageRequest,
+  type SendMessageResponse,
   type ListEvent,
   type ModelId,
 } from '@alexagent/protocol';
-import { approvalTextForYou, conversationFile, type HarnessPool } from '../harness/index.ts';
+import {
+  approvalTextForYou,
+  shareNote,
+  conversationFile,
+  type HarnessPool,
+} from '../harness/index.ts';
 import type { ConversationHarness, RunState } from '../harness/index.ts';
+import { prepareShare } from '../files/share-source.ts';
+import type { SharePolicy } from '../files/share-policy.ts';
+import type { SharedFiles } from '../files/shared-files.ts';
+import type { ShareRow, Shares } from '../files/shares.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 import { asAgentId, type AgentId, type SandboxManager } from '../tools/sandbox/contract.ts';
 
@@ -152,7 +162,11 @@ export class ConversationService {
   private readonly sandboxes: SandboxManager;
   private readonly steps: StepStopper;
   private readonly onForget: (id: string) => void | Promise<void>;
-  private readonly folderOf: (id: string) => Folder | null;
+  private readonly sharedFiles: SharedFiles;
+  private readonly shares: Shares;
+  private readonly sharePolicy: SharePolicy;
+  private readonly sends = new Map<string, Map<string, Promise<SendMessageResponse>>>();
+  private readonly sendTails = new Map<string, Promise<unknown>>();
   private readonly needsApproval: (id: string) => boolean;
   private readonly now: () => Date;
   private readonly budget: Budget | undefined;
@@ -171,8 +185,9 @@ export class ConversationService {
      * Must be safe to repeat.
      */
     onForget?: (id: string) => void | Promise<void>;
-    /** The conversation's granted folder (WorkspaceService). */
-    folderOf?: (id: string) => Folder | null;
+    sharedFiles: SharedFiles;
+    shares: Shares;
+    sharePolicy: SharePolicy;
     needsApproval?: (id: string) => boolean;
     now?: () => Date;
     /** Spending limits (CS4). Without one, nothing is counted or refused. */
@@ -193,7 +208,9 @@ export class ConversationService {
     this.sandboxes = deps.sandboxes;
     this.steps = deps.steps;
     this.onForget = deps.onForget ?? (() => undefined);
-    this.folderOf = deps.folderOf ?? (() => null);
+    this.sharedFiles = deps.sharedFiles;
+    this.shares = deps.shares;
+    this.sharePolicy = deps.sharePolicy;
     this.needsApproval = deps.needsApproval ?? (() => false);
     this.now = deps.now ?? (() => new Date());
     const dataDir = this.dataDir;
@@ -225,7 +242,6 @@ export class ConversationService {
       createdAt: row.created_at,
       lastActiveAt: row.last_active_at,
       preview: row.preview ? approvalTextForYou(row.preview) : null,
-      folder: this.folderOf(row.id),
       spentUsd: row.spent_usd ?? 0,
       needsApproval: this.needsApproval(row.id),
     };
@@ -332,41 +348,152 @@ export class ConversationService {
     return this.emitUpsert(id);
   }
 
-  async send(
-    id: string,
-    msg: { requestId: string; content: string; mode?: 'queue' | 'steer' | undefined },
-  ) {
-    const row = this.row(id);
-    if (!row) throw new NotFound(`No conversation ${id}`);
-    // CS4: at or over a spending limit, the message isn't sent (429 budget_exceeded, with the totals).
-    // Count the last answer first, so a message sent right after it sees its cost.
-    await this.refreshSpend(id, false);
-    this.budget?.check(id);
-    const harness = await this.pool.get(id);
-    // the instructions follow the conversation's state (folders, the day…).
-    await this.pool.refreshInstructions(id);
-    // Set before submitting, so a crash in between still recovers it.
-    this.db
-      .query(
-        `UPDATE conversations SET needs_recovery = 1, last_active_at = ?,
-           title = CASE WHEN title_set_by_user = 0 AND title = ? THEN ? ELSE title END,
-           preview = ?
-         WHERE id = ?`,
-      )
-      .run(
-        this.now().toISOString(),
-        DEFAULT_TITLE,
-        titleFrom(msg.content),
-        previewFrom(msg.content),
-        id,
-      );
-    const result = await harness.submit({
-      requestId: msg.requestId,
-      content: msg.content,
-      ...(msg.mode ? { mode: msg.mode } : {}),
-    });
-    this.emitUpsert(id);
-    return result;
+  async send(id: string, input: SendMessageRequest): Promise<SendMessageResponse> {
+    const msg = SendMessageRequest.parse(input);
+    if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+    const running = this.sends.get(id) ?? new Map<string, Promise<SendMessageResponse>>();
+    this.sends.set(id, running);
+    const earlier = running.get(msg.requestId);
+    if (earlier) return earlier;
+    const tail = this.sendTails.get(id) ?? Promise.resolve();
+    const send = tail.then(() => this.sendOnce(id, msg));
+    const settled = send.catch(() => undefined);
+    running.set(msg.requestId, send);
+    this.sendTails.set(id, settled);
+    try {
+      return await send;
+    } finally {
+      running.delete(msg.requestId);
+      if (running.size === 0) this.sends.delete(id);
+      if (this.sendTails.get(id) === settled) this.sendTails.delete(id);
+    }
+  }
+
+  private async sendOnce(id: string, msg: SendMessageRequest): Promise<SendMessageResponse> {
+    if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+    const agent = this.agentOf(id);
+    if (!agent) throw new NotFound(`No conversation ${id}`);
+    const saved = this.shares.request(id, msg.requestId);
+    if (saved?.submission_id) return { submissionId: saved.submission_id };
+
+    // Preserve idempotency for messages sent before Annex kept its own send receipts, and
+    // when Pi accepted the message just before Annex stopped.
+    if (existsSync(conversationFile(this.dataDir, id))) {
+      const earlier = await (await this.pool.get(id)).submissionByRequest(msg.requestId);
+      if (earlier) {
+        this.shares.recordSubmission(id, msg.requestId, earlier);
+        return earlier;
+      }
+    }
+
+    if (!saved) {
+      // Count the last answer first, so a message sent right after it sees its cost.
+      await this.refreshSpend(id, false);
+      this.budget?.check(id);
+      if (msg.shares?.length) {
+        const sources = await Promise.all(
+          msg.shares.map(({ path }) => prepareShare(path, this.sharePolicy)),
+        );
+        if (this.sharedFiles.needsFreshStart(id)) await this.waitForIdle(id);
+        if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+        await this.sharedFiles.ensureRunning(id, agent, true);
+        await this.sharedFiles.withDisk(async () => {
+          if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+          const handle = await this.sharedFiles.ensureRunning(id, agent, false);
+          const bytes = sources.reduce((sum, source) => sum + source.size, 0);
+          this.sharedFiles.checkHeadroom(bytes, await this.sandboxes.diskHeadroom(agent));
+          const rows: ShareRow[] = sources.map((source, position) => ({
+            id: crypto.randomUUID(),
+            conversation_id: id,
+            request_id: msg.requestId,
+            name: source.name,
+            kind: source.kind,
+            real_path: source.path,
+            status: 'pending',
+            created_at: this.now().toISOString(),
+            position,
+            guest_identity: null,
+          }));
+          const interrupted = this.shares
+            .rows(id, msg.requestId)
+            .filter((row) => row.status === 'pending');
+          if (interrupted.length) await this.sharedFiles.discardPending(id, interrupted, handle);
+          this.shares.insertPending(rows);
+          try {
+            await this.sharedFiles.copyIn(handle, rows, sources);
+            if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+            this.shares.complete(id, msg.requestId, msg);
+          } catch (error) {
+            try {
+              await this.sharedFiles.discardPending(id, rows, handle);
+            } catch (cleanup) {
+              this.log('could not remove pending shares', {
+                conversationId: id,
+                error: String(cleanup),
+              });
+            }
+            throw error;
+          } finally {
+            await this.sharedFiles.refresh(id, handle);
+          }
+        });
+      } else if (this.sharedFiles.needsFreshStart(id)) {
+        await this.waitForIdle(id);
+        if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+        await this.sharedFiles.ensureRunning(id, agent, true);
+      }
+    }
+    if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
+    const content = saved?.content ?? msg.content;
+    const mode = saved ? saved.mode : msg.mode;
+    const shares = this.shares.messageShares(id, msg.requestId);
+    const names = new Intl.ListFormat('en').format(shares.map((share) => share.name));
+    const label = content || names;
+    const lease = await this.pool.lease(id);
+    try {
+      await this.pool.refreshInstructions(id);
+      this.db
+        .query(
+          `UPDATE conversations SET needs_recovery = 1, last_active_at = ?,
+             title = CASE WHEN title_set_by_user = 0 AND title = ? THEN ? ELSE title END,
+             preview = ?
+           WHERE id = ?`,
+        )
+        .run(this.now().toISOString(), DEFAULT_TITLE, titleFrom(label), previewFrom(label), id);
+      this.sandboxes.noteUse(agent, this.now().getTime());
+      const note = shareNote(shares);
+      const result = await lease.harness.submit({
+        requestId: msg.requestId,
+        content,
+        ...(note ? { shareNote: note } : {}),
+        ...(mode ? { mode } : {}),
+      });
+      this.shares.recordSubmission(id, msg.requestId, result);
+      if (this.row(id)) this.emitUpsert(id);
+      return result;
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async waitForIdle(id: string): Promise<void> {
+    if (!this.isWorking(id)) return;
+    const lease = await this.pool.lease(id);
+    let stop: (() => void) | undefined;
+    let stopDelete: (() => void) | undefined;
+    try {
+      await new Promise<void>((resolve) => {
+        stop = lease.harness.onRunState((state) => {
+          if (!state.running && !state.queued) resolve();
+        });
+        stopDelete = this.onDeleted(id, resolve);
+        if (!this.row(id)) resolve();
+      });
+    } finally {
+      stop?.();
+      stopDelete?.();
+      lease.release();
+    }
   }
 
   async abort(id: string): Promise<void> {
@@ -393,6 +520,7 @@ export class ConversationService {
    * row goes last, after its sandbox is destroyed, so a retry still knows which sandbox to remove.
    */
   private async finishDelete(id: string): Promise<void> {
+    await this.sendTails.get(id);
     await this.steps.stopAll(id, 'delete');
     await this.pool.forget(id);
     const agentId = this.agentOf(id);

@@ -208,7 +208,9 @@ async function read(
   };
 }
 
-const PDF = (name: string) => ({ [`/work/${name}`]: enc.encode(`%PDF-1.4 made-up ${name}\n`) });
+const PDF = (name: string) => ({
+  [`/home/alex/${name}`]: enc.encode(`%PDF-1.4 made-up ${name}\n`),
+});
 const litArgv = (r: Run) => r.argvs.filter((a) => a[0] === 'lit');
 
 // ----- tests -----
@@ -237,13 +239,13 @@ test('every step is an argv array in the sandbox, never a shell; the scratch fol
   const r = await read({ path: 'scanned-5.pdf' }, { files: PDF('scanned-5.pdf') });
   const scratch = r.scratch;
   expect(r.argvs).toEqual([
-    ['head', '-c', '5', '--', '/work/scanned-5.pdf'],
-    ['stat', '-c', '%s', '--', '/work/scanned-5.pdf'],
+    ['head', '-c', '5', '--', '/home/alex/scanned-5.pdf'],
+    ['stat', '-c', '%s', '--', '/home/alex/scanned-5.pdf'],
     ['mkdir', '-p', '--', scratch],
     [
       'lit',
       'parse',
-      '/work/scanned-5.pdf',
+      '/home/alex/scanned-5.pdf',
       '--format',
       'json',
       '--target-pages',
@@ -261,7 +263,7 @@ test('every step is an argv array in the sandbox, never a shell; the scratch fol
     [
       'lit',
       'screenshot',
-      '/work/scanned-5.pdf',
+      '/home/alex/scanned-5.pdf',
       '--target-pages',
       '1-5',
       '--dpi',
@@ -277,7 +279,7 @@ test('every step is an argv array in the sandbox, never a shell; the scratch fol
 });
 
 test('scanned pages come back as pictures, 5 in one result, through the image processor', async () => {
-  const r = await read({ path: '/work/scanned-5.pdf' }, { files: PDF('scanned-5.pdf') });
+  const r = await read({ path: '/home/alex/scanned-5.pdf' }, { files: PDF('scanned-5.pdf') });
   expect(kinds(r)).toEqual(['text', 'image', 'image', 'image', 'image', 'image']);
   expect(r.content[1]).toMatchObject({
     mimeType: 'image/png',
@@ -415,7 +417,9 @@ test('detection is by content: a PDF without .pdf is a PDF; a .pdf of plain text
   const renamed = await read(
     { path: 'statement' },
     {
-      files: { '/work/statement': Uint8Array.from(PDF('text-10.pdf')['/work/text-10.pdf'] ?? []) },
+      files: {
+        '/home/alex/statement': Uint8Array.from(PDF('text-10.pdf')['/home/alex/text-10.pdf'] ?? []),
+      },
     },
   );
   // The fake's `lit` doesn't know the name, as LiteParse wouldn't know a damaged file.
@@ -423,7 +427,7 @@ test('detection is by content: a PDF without .pdf is a PDF; a .pdf of plain text
 
   const plain = await read(
     { path: 'notes.pdf' },
-    { files: { '/work/notes.pdf': enc.encode('just some notes\n') } },
+    { files: { '/home/alex/notes.pdf': enc.encode('just some notes\n') } },
   );
   expect(plain.isError).toBe(false);
   expect(textOf(plain)).toContain('just some notes');

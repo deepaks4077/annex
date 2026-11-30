@@ -1,3 +1,4 @@
+import type { MessageShare } from '@alexagent/protocol';
 /**
  * Pi's conversation view → protocol DTOs (D4). Nothing outside harness/ sees Pi's shapes.
  */
@@ -153,6 +154,12 @@ function requestIdOf(data: unknown): string | undefined {
   return undefined;
 }
 
+function userText(data: unknown, content: PiMessage['content']): string {
+  if (data && typeof data === 'object' && 'text' in data && typeof data.text === 'string')
+    return data.text;
+  return textOf(content);
+}
+
 export function projectEntry(entry: EntryRecord, calls: CallArgs = new Map()): Message | undefined {
   if (entry.kind === 'app.note') {
     const data = entry.data as { text: string; at: number };
@@ -182,7 +189,7 @@ export function projectEntry(entry: EntryRecord, calls: CallArgs = new Map()): M
     return {
       id: String(entry.id),
       role: 'user',
-      text: textOf(message.content),
+      text: userText(entry.data, message.content),
       createdAt: message.timestamp ?? 0,
       status: 'done',
       ...(requestId ? { requestId } : {}),
@@ -231,6 +238,7 @@ type PiInbox = {
 export function projectLive(
   docs: Readonly<Record<string, unknown>>,
   calls: CallArgs = new Map(),
+  sharesFor?: (requestId: string) => MessageShare[],
 ): {
   live: LiveState;
   queued: QueuedMessage[];
@@ -259,7 +267,13 @@ export function projectLive(
       .filter((i) => i.mode !== 'write')
       .map((i) => {
         const requestId = requestIdOf(i.entry?.data);
-        return { id: i.id, text: textOf(i.content), ...(requestId ? { requestId } : {}) };
+        const shares = requestId && sharesFor?.(requestId);
+        return {
+          id: i.id,
+          text: userText(i.entry?.data, i.content),
+          ...(requestId ? { requestId } : {}),
+          ...(shares && shares.length ? { shares } : {}),
+        };
       }),
   };
 }
@@ -307,14 +321,24 @@ function instructionsNote(
   };
 }
 
-export function projectView(view: ConversationView): ProjectedView {
+export function projectView(
+  view: ConversationView,
+  sharesFor?: (requestId: string) => MessageShare[],
+): ProjectedView {
   const items: Message[] = [];
   const calls: CallArgs = new Map();
   const previous = { text: undefined as string | undefined, seen: false };
   for (const entry of view.entries) {
     const item =
       instructionsNote(entry, previous, view.before !== undefined) ?? projectEntry(entry, calls);
-    if (item) items.push(item);
+    if (item) {
+      const shares = item.requestId && sharesFor?.(item.requestId);
+      items.push(shares && shares.length ? { ...item, shares } : item);
+    }
   }
-  return { items, hasEarlier: view.before !== undefined, ...projectLive(view.docs, calls) };
+  return {
+    items,
+    hasEarlier: view.before !== undefined,
+    ...projectLive(view.docs, calls, sharesFor),
+  };
 }

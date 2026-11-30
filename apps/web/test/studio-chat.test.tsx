@@ -21,7 +21,13 @@ import {
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
-import type { ConversationSummary, MacEntry, MacListing, MacSearch } from '@alexagent/protocol';
+import type {
+  ConversationSummary,
+  MacEntry,
+  MacListing,
+  MacSearch,
+  SendMessageRequest,
+} from '@alexagent/protocol';
 import {
   FakeEventSource,
   FakeServer,
@@ -99,8 +105,10 @@ afterAll(async () => {
 
 let nextId = 0;
 /** Opens the app on a new conversation, and the server sends its first snapshot. */
-async function openChat(state: Parameters<FakeServer['snapshot']>[1] = {}) {
-  const c = conversation(`c${++nextId}`);
+async function openChat(
+  state: Parameters<FakeServer['snapshot']>[1] = {},
+  c = conversation(`c${++nextId}`),
+) {
   win.location.hash = `#/c/${c.id}`;
   const container = win.document.createElement('div');
   win.document.body.appendChild(container);
@@ -235,8 +243,7 @@ async function click(target: HTMLButtonElement) {
 
 const sends = () =>
   server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/messages'));
-const sendBody = (i: number) =>
-  sends()[i]?.body as { requestId: string; content: string; mode?: string };
+const sendBody = (i: number) => sends()[i]?.body as SendMessageRequest;
 const aborts = () =>
   server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/abort'));
 
@@ -320,7 +327,7 @@ describe('drafting shares in Studio', () => {
     server.files = fakeMacFiles;
   });
 
-  test('opens a folder with ›, selects a file, and keeps Send disabled until the chip is removed', async () => {
+  test('opens a folder with ›, selects a file, removes it, and sends the text by itself', async () => {
     await openChat();
     await type(box(), 'Summarize this');
     const sendButton = button('Send');
@@ -348,10 +355,8 @@ describe('drafting shares in Studio', () => {
     expect(win.document.querySelector('[aria-label="Draft shares"]')?.textContent).toContain(
       'tax-letter.pdf',
     );
-    expect(page()).toContain('Sharing comes in the next step');
-    expect(button('Send').disabled).toBe(true);
+    expect(button('Send').disabled).toBe(false);
     for (const idea of STARTER_IDEAS) expect(button(idea).disabled).toBe(true);
-    await press(box(), 'Enter');
     expect(sends()).toHaveLength(0);
     expect(box().value).toBe('Summarize this');
 
@@ -539,6 +544,208 @@ describe('drafting shares in Studio', () => {
 });
 
 // ---------- the message box ----------
+
+describe('sending shares', () => {
+  beforeEach(() => {
+    server.files = fakeMacFiles;
+  });
+
+  async function attachReceiptFolder() {
+    await openShareDialog();
+    await click(button(/^Receipts/));
+    await click(button('Share folder'));
+  }
+
+  const draftShares = () => win.document.querySelector('[aria-label="Draft shares"]');
+  const sentShares = () => win.document.querySelector('[role="log"] [aria-label="Shared items"]');
+
+  test('sends a folder without text and renders the server’s chip again after a reload', async () => {
+    const c = await openChat();
+    await attachReceiptFolder();
+    expect(button('Send').disabled).toBe(false);
+    await click(button('Send'));
+    expect(sends()).toHaveLength(1);
+    expect(sendBody(0)).toMatchObject({ content: '', shares: [{ path: receipts.path }] });
+    expect(draftShares()).toBeNull();
+    expect(sentShares()).toBeNull();
+    expect(win.sessionStorage.getItem(`alexagent.pending.${c.id}`)).not.toContain(receipts.path);
+
+    const item = message('user', '', {
+      requestId: sendBody(0).requestId,
+      shares: [{ name: 'Receipts 2', kind: 'folder' }],
+    });
+    await serverSays(c, { type: 'item', item });
+    expect(sentShares()?.textContent).toContain('Receipts 2');
+    expect(sentShares()?.querySelector('small')?.textContent).toBe('folder');
+    expect(sentShares()?.querySelector('button')).toBeNull();
+    await act(async () => root?.unmount());
+    win.document.body.innerHTML = '';
+    await openChat({ items: [item] }, c);
+    expect(sentShares()?.textContent).toContain('Receipts 2');
+    expect(draftShares()).toBeNull();
+    expect(sends()).toHaveLength(1);
+  });
+
+  test('queues shares with text by Enter during an answer and shows the server’s queued chip', async () => {
+    const c = await openChat({ live: running() });
+    await attachReceiptFolder();
+    await type(box(), 'Summarize the receipts');
+    await press(box(), 'Enter');
+    const { requestId, ...body } = sendBody(0);
+    expect(body).toEqual({ content: 'Summarize the receipts', shares: [{ path: receipts.path }] });
+    await serverSays(c, {
+      type: 'live',
+      live: running(),
+      queued: [
+        {
+          id: 'q1',
+          text: body.content,
+          requestId,
+          shares: [{ name: 'Receipts 2', kind: 'folder' }],
+        },
+      ],
+    });
+    expect(sentShares()?.textContent).toContain('Receipts 2');
+    expectInOrder('Receipts 2', 'Summarize the receipts', 'Waiting for the current answer');
+  });
+
+  test('waits for a slow share and returns both text and chips when the server refuses it', async () => {
+    const reply = Promise.withResolvers<Reply>();
+    server.sendReplies.push(reply.promise);
+    await openChat({ sandbox: { state: 'paused', pendingRestart: false } });
+    await attachReceiptFolder();
+    await type(box(), 'Summarize these');
+    await press(box(), 'Enter');
+    await press(box(), 'Enter');
+    expect(sends()).toHaveLength(1);
+    expect(button('Send').disabled).toBe(true);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 1020)));
+    expect(page()).toContain('Starting Alex’s computer…');
+    const reason = "That's too big: Alex's computers would go over their 10 GB limit.";
+    await act(async () =>
+      reply.resolve({ status: 400, body: { error: { code: 'refused', message: reason } } }),
+    );
+    await settle();
+    expect(win.document.querySelector('[role="alert"]')?.textContent).toBe(reason);
+    expect(box().value).toBe('Summarize these');
+    expect(draftShares()?.textContent).toContain('Receipts');
+    expect(sentShares()).toBeNull();
+
+    await click(button('Send'));
+    expect(sends()).toHaveLength(2);
+    expect(sendBody(1)).toMatchObject({
+      content: 'Summarize these',
+      shares: [{ path: receipts.path }],
+    });
+    expect(page()).not.toContain(reason);
+  });
+
+  test('keeps the same request available for Retry if the composer closes before refusal', async () => {
+    const reply = Promise.withResolvers<Reply>();
+    server.sendReplies.push(reply.promise);
+    const c = await openChat();
+    await attachReceiptFolder();
+    await click(button('Send'));
+    await act(async () => root?.unmount());
+    win.document.body.innerHTML = '';
+    await act(async () =>
+      reply.resolve({
+        status: 400,
+        body: { error: { code: 'refused', message: 'That folder is private.' } },
+      }),
+    );
+    await openChat({}, c);
+    expect(log()).toContain('Not sent: That folder is private.');
+    await click(button('Retry'));
+    expect(sends()).toHaveLength(2);
+    expect(sendBody(1)).toEqual(sendBody(0));
+  });
+});
+
+describe('Shared and Reset computer', () => {
+  const panel = () => win.document.querySelector('aside[aria-labelledby]');
+  const modified = '2026-11-29T10:00:00.000Z';
+
+  test('shows both groups, metadata, and direct download links from the snapshot', async () => {
+    const clearsAt = new Date(2026, 11, 2, 14).getTime();
+    server.shared = {
+      entries: [
+        {
+          name: 'Receipts & tax',
+          kind: 'folder',
+          size: 1_200_000,
+          modified,
+          from: 'you',
+          realPath: receipts.display,
+        },
+        { name: 'summary #1.csv', kind: 'file', size: 120, modified, from: 'alex' },
+      ],
+      clearsAt,
+    };
+    const c = await openChat({ sandbox: { state: 'paused', pendingRestart: false } });
+    const shared = button('Shared');
+    const before = server.requests.length;
+    await click(shared);
+    expect(shared.getAttribute('aria-expanded')).toBe('true');
+    expect(server.requests.slice(before)).toEqual([
+      { method: 'GET', path: `/api/conversations/${c.id}/shared`, body: undefined },
+    ]);
+    expect(panel()?.textContent).toContain('Alex’s computer is asleep. Downloading wakes it up.');
+    expect(panel()?.textContent).toContain('cleared on 2 Dec');
+    expect(panel()?.textContent).toContain('Download anything you want to keep.');
+    const [you, alex] = [...(panel()?.querySelectorAll('section') ?? [])];
+    expect(you?.textContent).toContain('You shared');
+    expect(you?.textContent).toContain('1.2 MB');
+    expect(you?.querySelector('time')?.getAttribute('datetime')).toBe(modified);
+    expect(you?.querySelector('a')?.getAttribute('href')).toBe(
+      `/api/conversations/${c.id}/shared/download?name=Receipts+%26+tax`,
+    );
+    expect(you?.querySelector('a')?.textContent).toBe('Download .zip');
+    expect(alex?.textContent).toContain('From Alex');
+    expect(alex?.textContent).toContain('120 B');
+    expect(alex?.querySelector('a')?.getAttribute('href')).toBe(
+      `/api/conversations/${c.id}/shared/download?name=summary+%231.csv`,
+    );
+    expect(alex?.querySelector('a')?.textContent).toBe('Download');
+
+    const close = button('Close Shared');
+    expect(Object.is(win.document.activeElement, close)).toBe(true);
+    await press(close, 'Escape');
+    expect(panel()).toBeNull();
+    expect(Object.is(win.document.activeElement, shared)).toBe(true);
+  });
+
+  test('shows an empty Shared panel and keeps a clear-away notice visible without a computer', async () => {
+    const c = await openChat();
+    await click(button('Shared'));
+    expect(panel()?.textContent).toContain('Nothing shared yet.');
+    expect(panel()?.querySelector('time')).toBeNull();
+    await serverSays(c, {
+      type: 'sandbox',
+      sandbox: {
+        state: 'deleted',
+        pendingRestart: false,
+        notice: "Alex's computer was cleared after 3 days unused; ~/shared is empty.",
+      },
+    });
+    expect(page()).toContain("Alex's computer was cleared after 3 days unused; ~/shared is empty.");
+    expect(buttons('Reset computer')).toHaveLength(0);
+  });
+
+  test('Reset computer says it empties Shared before asking for confirmation', async () => {
+    await openChat({ sandbox: { state: 'running', pendingRestart: false } });
+    expect(page()).toContain('Sandbox running');
+    expect(buttons('Pause')).toHaveLength(0);
+    await click(button('Reset computer'));
+    const confirmation = win.document.querySelector('[role="group"][aria-label="Reset computer"]');
+    expect(confirmation?.textContent).toContain(
+      'This also empties Shared. Download anything you want to keep first.',
+    );
+    expect(server.requests.some((request) => request.path.endsWith('/sandbox/reset'))).toBe(false);
+    await click(button('Cancel'));
+    expect(win.document.querySelector('[role="group"][aria-label="Reset computer"]')).toBeNull();
+  });
+});
 
 describe('sending a message (CH-5, CH-7, CH-8)', () => {
   test('Enter sends the message once; it shows as sending until the server saves it', async () => {

@@ -3,7 +3,6 @@
  */
 import {
   ApprovalStatus,
-  GrantFolderRequest,
   CreateConversationRequest,
   DecideApprovalRequest,
   PROTOCOL_VERSION,
@@ -22,7 +21,7 @@ import { isAbsolute } from 'node:path';
 import { z, ZodError } from 'zod';
 import type { ApprovalService } from '../approvals/service.ts';
 import { BudgetExceeded } from '../conversations/budget.ts';
-import { Refused } from '../conversations/errors.ts';
+import { Refused, ShareRefused } from '../conversations/errors.ts';
 import {
   clearSessionCookie,
   cookieOf,
@@ -33,7 +32,7 @@ import {
   type LaunchAuth,
 } from './auth.ts';
 import { Conflict, NotFound, type ConversationService } from '../conversations/service.ts';
-import type { WorkspaceService } from '../conversations/workspace.ts';
+import type { SharedFiles } from '../files/shared-files.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
 import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
 import { redactedJson } from '../runtime/log.ts';
@@ -44,7 +43,7 @@ export type HttpDeps = {
   service: ConversationService;
   pool: HarnessPool;
   approvals: ApprovalService;
-  workspace: WorkspaceService;
+  sharedFiles: SharedFiles;
   macFiles: MacFiles;
   sandbox: SandboxFeed;
   port: number;
@@ -87,7 +86,7 @@ function allowedLists(port: number, devOrigin: string | undefined) {
 }
 
 export function createHttpApp(deps: HttpDeps): Hono {
-  const { service, pool, approvals, workspace, macFiles, sandbox } = deps;
+  const { service, pool, approvals, sharedFiles, macFiles, sandbox } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
   const app = new Hono();
@@ -165,6 +164,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
       );
     if (error instanceof NotFound) return fail(404, 'not_found', error.message);
     if (error instanceof Conflict) return fail(409, 'conflict', error.message);
+    if (error instanceof ShareRefused) return fail(400, 'refused', error.message);
     if (error instanceof Refused) return fail(422, 'refused', error.message);
     if (error instanceof BudgetExceeded)
       return fail(429, 'budget_exceeded', error.message, error.totals);
@@ -245,13 +245,28 @@ export function createHttpApp(deps: HttpDeps): Hono {
     c.json(await macFiles.search(FileQuery.parse(c.req.query('q') ?? ''), c.req.raw.signal)),
   );
 
-  // ----- folder grant -----
-
-  app.post('/api/conversations/:id/folder', async (c) => {
+  app.get('/api/conversations/:id/shared', (c) => {
     const id = c.req.param('id');
     service.get(id);
-    const body = GrantFolderRequest.parse(await c.req.json());
-    return c.json(await workspace.grant(id, body.path));
+    return c.json(sharedFiles.listing(id));
+  });
+
+  app.get('/api/conversations/:id/shared/download', async (c) => {
+    const id = c.req.param('id');
+    service.get(id);
+    const name = FileQuery.parse(c.req.query('name'));
+    const download = await sharedFiles.download(id, name, c.req.raw.signal);
+    const filename = encodeURIComponent(download.filename).replace(
+      /['()*]/g,
+      (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    return new Response(download.body, {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename*=UTF-8''${filename}`,
+        'Cache-Control': 'no-store',
+      },
+    });
   });
 
   // Internal pause route. 202: a pause asked during a command happens when it ends.

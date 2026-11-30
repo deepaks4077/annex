@@ -10,8 +10,10 @@ import {
   type ConversationSummary,
   type LiveState,
   type Message,
+  type MessageShare,
   type QueuedMessage,
   type SandboxView,
+  type SendMessageRequest,
   type Step,
 } from '@alexagent/protocol';
 
@@ -20,9 +22,11 @@ export type Connection = 'connecting' | 'live' | 'reconnecting' | 'deleted' | 'o
 export type PendingSend = {
   requestId: string;
   content: string;
-  state: 'sending' | 'failed';
+  state: 'sending' | 'accepted' | 'failed';
   error?: string;
   createdAt: number;
+  /** Needed to retry admission with the same request ID. Dropped after acceptance. */
+  shares?: SendMessageRequest['shares'];
   /** Sent during an answer; the server may still be busy admitting it. */
   waitingForAnswer?: boolean;
 };
@@ -37,7 +41,6 @@ export type ConversationState = {
   pending: PendingSend[];
   /** Approval requests waiting for you. */
   approvals: Approval[];
-  /** The newest undo point seen on this connection (the undo list reloads when it changes). */
   /** The conversation's sandbox, or null before its first step. */
   sandbox: SandboxView | null;
 };
@@ -58,6 +61,7 @@ export type Action =
   | { type: 'event'; event: ConversationEvent }
   | { type: 'connection'; connection: Connection }
   | { type: 'send'; pending: PendingSend }
+  | { type: 'send-accepted'; requestId: string }
   | { type: 'send-failed'; requestId: string; error: string }
   | { type: 'send-retry'; requestId: string }
   | { type: 'discard'; requestId: string };
@@ -79,6 +83,15 @@ export function reduce(state: ConversationState, action: Action): ConversationSt
       return { ...state, connection: action.connection };
     case 'send':
       return { ...state, pending: [...state.pending, action.pending] };
+    case 'send-accepted':
+      return {
+        ...state,
+        pending: state.pending.map((p) => {
+          if (p.requestId !== action.requestId) return p;
+          const { shares: _shares, ...rest } = p;
+          return { ...rest, state: 'accepted' };
+        }),
+      };
     case 'send-failed':
       return {
         ...state,
@@ -150,7 +163,7 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
 /** One list of things to draw, oldest first: saved messages, then waiting ones, then sending ones. */
 export type TimelineEntry =
   | { kind: 'message'; key: string; message: Message }
-  | { kind: 'queued'; key: string; text: string }
+  | { kind: 'queued'; key: string; text: string; shares?: MessageShare[] }
   | { kind: 'pending'; key: string; pending: PendingSend }
   | { kind: 'live'; key: string; text: string | null }
   /** A step that is still running; its output so far is provisional. */
@@ -171,9 +184,15 @@ export function timeline(state: ConversationState): TimelineEntry[] {
       out.push({ kind: 'live', key: 'live', text: state.live.text });
   }
   for (const a of state.approvals) out.push({ kind: 'approval', key: `a-${a.id}`, approval: a });
-  for (const q of state.queued) out.push({ kind: 'queued', key: `q-${q.id}`, text: q.text });
+  for (const q of state.queued)
+    out.push({
+      kind: 'queued',
+      key: `q-${q.id}`,
+      text: q.text,
+      ...(q.shares ? { shares: q.shares } : {}),
+    });
   for (const p of state.pending) {
-    if (p.state === 'sending' && p.waitingForAnswer && state.live.running)
+    if (p.state !== 'failed' && p.waitingForAnswer && state.live.running)
       out.push({ kind: 'queued', key: `p-${p.requestId}`, text: p.content });
     else out.push({ kind: 'pending', key: `p-${p.requestId}`, pending: p });
   }

@@ -66,7 +66,7 @@ test('Balanced allows write and edit inside shared and still checks other paths'
     });
 
   expect((await check('write', '/home/alex/shared/report.txt')).kind).toBe('allow');
-  expect((await check('edit', '../home/alex/shared/sub/report.txt')).kind).toBe('allow');
+  expect((await check('edit', './shared/sub/report.txt')).kind).toBe('allow');
   expect(balanced.approvals.list(conv.id)).toEqual([]);
 
   for (const path of ['/home/alex/shared-backup/file', '/home/alex/shared/../file']) {
@@ -83,7 +83,7 @@ test('(b) ask → Approve once → the same call runs once → used up; the same
   await agent.send(conv.id, 'change mark notes.txt');
 
   const asked = approvalEvent(await events.until((e) => approvalEvent(e)?.status === 'pending'));
-  expect(asked).toMatchObject({ tool: 'bash', command: 'mark notes.txt', folder: '/work' });
+  expect(asked).toMatchObject({ tool: 'bash', command: 'mark notes.txt', folder: '/home/alex' });
   const blocked = stepItem(await events.until((e) => stepItem(e) !== undefined));
   expect(blocked?.status).toBe('blocked');
   expect(blocked?.output).toBe('Waiting for your OK: see the request below.');

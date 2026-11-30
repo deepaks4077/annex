@@ -28,7 +28,8 @@ test('CLI: a held lock with no launcher gives one consistent shutdown/startup me
 });
 
 test('CLI: fresh links without restart, second launch opens existing UI, cookie survives restart', async () => {
-  const dir = mkdtempSync('/tmp/al-process-');
+  const scratch = mkdtempSync('/tmp/al-process-');
+  const dir = join(scratch, 'data');
   const port = 15000 + Math.floor(Math.random() * 10000);
   const base = `http://127.0.0.1:${port}`;
   const root = join(import.meta.dir, '../../..');
@@ -38,7 +39,7 @@ test('CLI: fresh links without restart, second launch opens existing UI, cookie 
     ALEXAGENT_PORT: String(port),
     ALEXAGENT_DATA_DIR: dir,
     ALEXAGENT_RUNTIME_DIR: join(dir, 'rt'),
-    ALEXAGENT_STAGING_DIR: join(dir, 'staging'),
+    ALEXAGENT_STAGING_DIR: join(scratch, 'staging'),
     ALEXAGENT_SANDBOX: 'fake',
     ALEXAGENT_SECRETS: 'none',
     ALEXAGENT_OPEN_PRINT: '1',
@@ -89,7 +90,7 @@ test('CLI: fresh links without restart, second launch opens existing UI, cookie 
   } finally {
     server?.kill('SIGTERM');
     await server?.exited;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
   }
   const absent = Bun.spawn(['bun', cli, 'open', '--print'], {
     env,

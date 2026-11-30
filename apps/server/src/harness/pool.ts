@@ -3,7 +3,7 @@
  * and reports run state changes.
  */
 import { join } from 'node:path';
-import type { ModelId } from '@alexagent/protocol';
+import type { MessageShare, ModelId } from '@alexagent/protocol';
 import type { Models } from '@earendil-works/pi-ai/models';
 import { openConversationHarness, type ConversationHarness, type RunState } from './open.ts';
 import type { ToolBridgeDeps } from './tool-bridge.ts';
@@ -35,6 +35,7 @@ export type PoolDeps = {
   tools?: ToolBridgeDeps;
   /** The agent's instructions for a conversation, from its current state. */
   instructionsOf?: (conversationId: string) => string;
+  sharesFor?: (conversationId: string, requestId: string) => MessageShare[];
   log?: (msg: string, extra?: Record<string, unknown>) => void;
   now?: () => number;
 };
@@ -71,11 +72,15 @@ export class HarnessPool {
     const entry: Entry = { state: 'opening', leases: 0, lastUsedAt: this.now() };
     entry.opening = (async () => {
       try {
+        const { sharesFor } = this.deps;
         const harness = await openConversationHarness({
           conversationId,
           storagePath: conversationFile(this.deps.dataDir, conversationId),
           models: this.deps.models,
           model,
+          ...(sharesFor
+            ? { sharesFor: (requestId: string) => sharesFor(conversationId, requestId) }
+            : {}),
           ...(this.deps.tools ? { tools: this.deps.tools } : {}),
           ...(this.deps.instructionsOf
             ? { instructions: this.deps.instructionsOf(conversationId) }

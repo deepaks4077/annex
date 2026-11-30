@@ -1,4 +1,4 @@
-/** Owner decision 2026-11-12: offline + no direct rw folder, with real permission checks (D20). */
+/** Owner decision 2026-11-12: offline VM, with real permission checks (D20). */
 import { afterEach, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { createAlexAgent } from '../src/app.ts';
@@ -10,35 +10,17 @@ import { openDatabase, type SqlDatabase } from '../src/runtime/sqlite.ts';
 import { startAgent, tempDir, testConfig, type TestAgent } from './helpers.ts';
 import { spiedSandbox, stepItem } from './tool-helpers.ts';
 
-const copy = { name: 'Copies', guestPath: '/work/Copies', mode: 'rw', copy: true } as const;
-const direct = { name: 'Notes', guestPath: '/work/Notes', mode: 'rw', copy: false } as const;
-const ro = { ...direct, mode: 'ro' } as const;
 const network = { presets: [{ name: 'sites', domains: ['example.com'] }] };
 const offline = { presets: [] };
 const cases = [
-  { name: 'no folders, offline', folders: [], network: offline, free: true },
-  { name: 'copy only, offline', folders: [copy], network: offline, free: true },
-  {
-    name: 'read-only copy, offline',
-    folders: [{ ...copy, mode: 'ro' }],
-    network: offline,
-    free: true,
-  },
-  { name: 'direct ro, offline', folders: [ro], network: offline, free: true },
-  { name: 'direct rw, offline', folders: [direct], network: offline, free: false },
-  { name: 'copies and direct rw, offline', folders: [copy, direct], network: offline, free: false },
-  { name: 'no folders, network on', folders: [], network, free: false },
-  { name: 'copies, network on', folders: [copy], network, free: false },
-  { name: 'read-only copy, network on', folders: [{ ...copy, mode: 'ro' }], network, free: false },
-  { name: 'direct ro, network on', folders: [ro], network, free: false },
-  { name: 'direct rw, network on', folders: [direct], network, free: false },
+  { name: 'offline', network: offline, free: true },
+  { name: 'network on', network, free: false },
   {
     name: 'preset with no domains',
-    folders: [copy],
     network: { presets: [{ name: 'empty', domains: [] }] },
     free: false,
   },
-] satisfies (Pick<InstructionsInput, 'folders' | 'network'> & { name: string; free: boolean })[];
+] satisfies (Pick<InstructionsInput, 'network'> & { name: string; free: boolean })[];
 
 let db: SqlDatabase | undefined;
 let agent: TestAgent | undefined;
@@ -56,9 +38,7 @@ for (const scenario of cases)
       const ws: Workspace = {
         ...NO_WORKSPACE,
         policy,
-        folders: state.folders,
         network: state.network,
-        mounts: state.folders.map((f) => ({ guestPath: f.guestPath, readOnly: f.mode === 'ro' })),
       };
       // Any VM tool is free in the free state; Balanced still allows reads and look-only bash.
       for (const [tool, args] of [
@@ -75,10 +55,10 @@ for (const scenario of cases)
       );
       expect(sandboxFreeRule('future-host-tool', {}, 'none', ws).kind).toBe('none');
       expect(sandboxFreeRule('web_search', { query: 'weather' }, 'none', ws).kind).toBe('allow');
-      for (const f of state.folders)
-        expect(sandboxFreeRule('write', { path: `${f.guestPath}/file` }, 'vm', ws).kind).toBe(
-          state.free || (f.copy && f.mode === 'rw') ? 'allow' : 'none',
-        );
+      expect(sandboxFreeRule('write', { path: 'shared/file' }, 'vm', ws).kind).toBe('allow');
+      expect(sandboxFreeRule('write', { path: '/work/Receipts/file' }, 'vm', ws).kind).toBe(
+        state.free ? 'allow' : 'none',
+      );
 
       db = openDatabase(':memory:');
       migrateApprovals(db);
@@ -114,8 +94,6 @@ for (const scenario of cases)
         const reasons = [];
         if (state.network.presets.length)
           reasons.push('your computer can reach sites on the internet');
-        if (state.folders.some((f) => !f.copy && f.mode === 'rw'))
-          reasons.push('Notes is their real folder');
         if (!reasons.length) reasons.push('the person has chosen to approve other commands');
         expect(text).toContain(`because ${reasons.join(' and ')}.`);
       }
@@ -170,8 +148,8 @@ test('an invalid policy refuses startup with a plain error before opening any ap
   expect(result.stdout.toString()).toBe('');
 });
 
-test('D-HA2: repeated checks read the latest folders and network, and reuse pending asks', async () => {
-  let state: Pick<InstructionsInput, 'folders' | 'network'> = { folders: [copy], network: offline };
+test('D-HA2: repeated checks read the latest network, and reuse pending asks', async () => {
+  let state: Pick<InstructionsInput, 'network'> = { network: offline };
   agent = await startAgent(
     undefined,
     {},
@@ -195,10 +173,6 @@ test('D-HA2: repeated checks read the latest folders and network, and reuse pend
   expect(await agent.approvals.check(call)).toEqual(ask);
   expect(agent.approvals.list(conv.id, 'pending')).toHaveLength(1);
   state = { ...state, network: offline };
-  expect((await agent.approvals.check(call)).kind).toBe('allow');
-  state = { folders: [copy, direct], network: offline };
-  expect(await agent.approvals.check(call)).toEqual(ask);
-  state = { folders: [ro], network: offline };
   expect((await agent.approvals.check(call)).kind).toBe('allow');
 });
 

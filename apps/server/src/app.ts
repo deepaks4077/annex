@@ -7,7 +7,13 @@ import { ApprovalService, migrateApprovals } from './approvals/service.ts';
 import { ActivitySignals } from './conversations/activity.ts';
 import type { Config } from './config.ts';
 import { ConversationService, migrate } from './conversations/service.ts';
-import { migrateWorkspace, WorkspaceService } from './conversations/workspace.ts';
+import { workdirOf, workspaceNeeds } from './conversations/workspace.ts';
+import { SharedFiles } from './files/shared-files.ts';
+import { migrateShares, Shares } from './files/shares.ts';
+import { migrateSnapshot } from './files/shared-snapshot.ts';
+import type { ZipConverter } from './files/shared-download.ts';
+import { tarToZip } from './files/zip/index.ts';
+import { realSharePath, resolveSharePolicy } from './runtime/share-paths.ts';
 import type { AppSettings } from '@alexagent/protocol';
 import { Budget, migrateBudget } from './conversations/budget.ts';
 import {
@@ -44,7 +50,6 @@ import {
   type SandboxManagerConfig,
 } from './tools/sandbox/contract.ts';
 import type { RealSandboxManager } from './tools/sandbox/manager.ts';
-import { DEFAULT_NEEDS } from './tools/types.ts';
 import { redactedJson } from './runtime/log.ts';
 
 /** Short notes for the account menu when a real request is refused. */
@@ -65,8 +70,9 @@ export type AlexAgentOverrides = {
   createSandboxManager?: CreateSandboxManager;
   sandboxConfig?: Partial<SandboxManagerConfig>;
   gate?: PermissionGate;
-  /** Tests: conversation modes/presets, until the app exposes direct folders and network settings. */
-  sandboxPolicyOf?(conversationId: string): Pick<InstructionsInput, 'folders' | 'network'>;
+  /** Tests: network presets before the app exposes them. */
+  sandboxPolicyOf?(conversationId: string): Pick<InstructionsInput, 'network'>;
+  zip?: ZipConverter;
   /**
    * Keys handed in (tests): kept in an in-memory Keychain, as if saved. Default: no keys, so the
    * scripted model. Environment variables are ignored unless `realKeychain` is set.
@@ -104,7 +110,9 @@ export async function createAlexAgent(
   migrate(db);
   migrateToolProcesses(db);
   migrateApprovals(db);
-  migrateWorkspace(db);
+  migrateShares(db);
+  migrateSnapshot(db);
+  const shares = new Shares(db);
   migrateBudget(db);
   migrateSettings(db);
   const userSettings = new SettingsStore(db, config);
@@ -220,22 +228,10 @@ export async function createAlexAgent(
     ...(webSearchReady() ? ['web_search'] : []),
   ];
   const instructionsInputOf = (id: string): InstructionsInput => {
-    const folder = workspace.folderOf(id);
     return {
       policy: config.policy,
       agentName: userSettings.values().agentName,
       date: overrides.now?.() ?? new Date(),
-      // The MVP has one folder per conversation: a read-write copy.
-      folders: folder
-        ? [
-            {
-              name: folder.guestPath.split('/').filter(Boolean).at(-1) ?? folder.guestPath,
-              guestPath: folder.guestPath,
-              mode: 'rw',
-              copy: true,
-            },
-          ]
-        : [],
       // No conversation turns network presets on yet (DEFAULT_NEEDS: network off).
       network: { presets: [] },
       ...overrides.sandboxPolicyOf?.(id),
@@ -273,13 +269,23 @@ export async function createAlexAgent(
       version: config.version,
     };
   };
+  const stagingDir = realSharePath(config.stagingDir);
+  const needsOf = workspaceNeeds(stagingDir, config.dataDir);
+  const sharePaths = {
+    ownData: [config.dataDir, stagingDir, config.runtimeDir],
+    forbidden: LOCKED_FORBIDDEN_MOUNTS,
+  };
+  const now = overrides.now;
+  const clock = now ? () => now().getTime() : undefined;
   // The pool, the runner and the service need each other; the closures break the cycle.
   const runner = new ToolRunner({
     db,
     sandboxes,
     agentOf: (id) => service.agentOf(id),
-    // Contract decision 3: the conversation's folder copy goes to the sandbox in `needs.mounts`.
-    needsOf: (id) => ({ ...DEFAULT_NEEDS, mounts: workspace.mountsOf(id) }),
+    needsOf,
+    startSandbox: (agent, id) => sharedFiles.startForStep(id, agent),
+    stepEnded: (id, handle) => sharedFiles.refresh(id, handle),
+    ...(clock ? { now: clock } : {}),
     // Pi's built-in read/write/edit/bash come from the tool bridge; none of ours yet.
     tools: [],
     defaultTimeoutMs: config.toolTimeoutMs,
@@ -299,14 +305,8 @@ export async function createAlexAgent(
     lockedRefused: (id, toolCallId) => service.noteLockedRefusal(id, toolCallId),
     changed: (id) => service.touch(id),
     workspaceOf: (id) => {
-      const { policy, folders, network } = instructionsInputOf(id);
-      return {
-        cwd: workspace.workdirOf(id),
-        mounts: workspace.mountsOf(id),
-        policy,
-        folders,
-        network,
-      };
+      const { policy, network } = instructionsInputOf(id);
+      return { cwd: workdirOf(), policy, network };
     },
     log,
   });
@@ -325,13 +325,27 @@ export async function createAlexAgent(
     idleCloseMs: config.idleCloseMs,
     retryBaseDelayMs: config.retryBaseDelayMs,
     instructionsOf: (id) => renderInstructions(instructionsInputOf(id)),
+    sharesFor: (id, requestId) => shares.messageShares(id, requestId),
     tools: {
       gate: overrides.gate ?? approvals,
       runner,
-      workdirOf: (id) => workspace.workdirOf(id),
+      workdirOf,
       agentOf: (id) => service.agentOf(id),
       hostTools,
     },
+    log,
+  });
+  const sharedFiles: SharedFiles = new SharedFiles({
+    db,
+    shares,
+    stagingDir,
+    sandboxes,
+    needsOf,
+    agentOf: (id): ReturnType<ConversationService['agentOf']> => service.agentOf(id),
+    conversationOf: (agent): string | undefined => service.conversationOfAgent(agent),
+    note: async (id, text, requestId) => (await pool.get(id)).note(text, requestId),
+    ...(clock ? { now: clock } : {}),
+    zip: overrides.zip ?? tarToZip,
     log,
   });
   const service: ConversationService = new ConversationService({
@@ -340,11 +354,13 @@ export async function createAlexAgent(
     dataDir: config.dataDir,
     sandboxes,
     steps: runner,
-    folderOf: (id) => workspace.folderOf(id),
+    sharedFiles,
+    shares,
+    sharePolicy: resolveSharePolicy(sharePaths),
     needsApproval: (id) => approvals.hasPending(id),
     onForget: async (id) => {
       approvals.deleteFor(id);
-      await workspace.deleteFor(id);
+      await sharedFiles.deleteFor(id);
       signals.forget(id);
     },
     budget,
@@ -353,30 +369,11 @@ export async function createAlexAgent(
     log,
     ...(overrides.now ? { now: overrides.now } : {}),
   });
-  const workspace: WorkspaceService = new WorkspaceService({
-    db,
-    dataDir: config.dataDir,
-    stagingDir: config.stagingDir,
-    runtimeDir: config.runtimeDir,
-    forbidden: LOCKED_FORBIDDEN_MOUNTS,
-    sandboxes,
-    agentOf: (id) => service.agentOf(id),
-    isWorking: (id) => service.isWorking(id),
-    onChange: (id) => {
-      service.touch(id);
-      // HA12: a folder granted (or removed) changes what the agent is told.
-      void pool
-        .refreshInstructions(id)
-        .catch((error: unknown) =>
-          log('could not update the instructions', { conversationId: id, error: String(error) }),
-        );
-    },
-    log,
-  });
   const sandboxFeed = new SandboxFeed({
     sandboxes,
     agentOf: (id) => service.agentOf(id),
     conversationOfAgent: (agentId) => service.conversationOfAgent(agentId),
+    cleared: (id) => sharedFiles.clearSnapshot(id),
     note: async (id, text) => {
       await (await pool.get(id)).note(text);
     },
@@ -391,15 +388,12 @@ export async function createAlexAgent(
     ...(overrides.platformProbes ? { probes: overrides.platformProbes } : {}),
     ...(overrides.preparer ? { preparer: overrides.preparer } : {}),
   });
-  const macFiles = new MacFiles({
-    ownData: [config.dataDir, config.stagingDir, config.runtimeDir],
-    forbidden: LOCKED_FORBIDDEN_MOUNTS,
-  });
+  const macFiles = new MacFiles({ ...sharePaths, recentShares: () => shares.recent() });
   const app = createHttpApp({
     service,
     pool,
     approvals,
-    workspace,
+    sharedFiles,
     macFiles,
     sandbox: sandboxFeed,
     port: config.port,
@@ -431,7 +425,7 @@ export async function createAlexAgent(
     runner,
     sandboxes,
     approvals,
-    workspace,
+    sharedFiles,
     macFiles,
     sandboxFeed,
     hostWarnings,
@@ -451,6 +445,7 @@ export async function createAlexAgent(
       if (report.broken.length || report.removedOrphans.length)
         log('sandboxes reconciled', { ...report });
       // Pi reports each cut-off step `interrupted` when its conversation reopens; it never re-runs it.
+      await sharedFiles.recoverPending();
       service.markForRecovery(swept.interrupted.map((s) => s.conversationId));
       await service.recoverOnBoot(log);
       // A decision whose follow-up message a crash cut off gets it now.
@@ -469,6 +464,7 @@ export async function createAlexAgent(
       await pool.drain();
       await sandboxes.close({ drainMs });
       sandboxFeed.close();
+      sharedFiles.close();
       auth?.flush();
       db.close();
     },

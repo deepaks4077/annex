@@ -1,4 +1,4 @@
-import type { AppendMessage, CreateAttachment, ThreadMessageLike } from '@assistant-ui/react';
+import type { AppendMessage, ThreadMessageLike } from '@assistant-ui/react';
 import type { MacEntry } from '@alexagent/protocol';
 import type { TimelineEntry } from '../../state/conversation-state.ts';
 import type { ActivityEntry } from './activity.ts';
@@ -72,18 +72,31 @@ export function convertEntry(entry: RuntimeEntry): ThreadMessageLike {
           : '';
   const assistant =
     entry.kind === 'live' || (entry.kind === 'message' && entry.message.role !== 'user');
+  const shares =
+    entry.kind === 'message'
+      ? entry.message.shares
+      : entry.kind === 'queued'
+        ? entry.shares
+        : undefined;
+  if (!assistant) {
+    return {
+      ...base,
+      role: 'user',
+      content: text ? [{ type: 'text', text }] : [],
+      ...(shares?.length
+        ? {
+            attachments: shares.map((share, index) =>
+              shareAttachment(`${entry.key}-share-${index}`, share),
+            ),
+          }
+        : {}),
+    };
+  }
   return {
     ...base,
-    role: assistant ? 'assistant' : 'user',
+    role: 'assistant',
     content: [{ type: 'text', text }],
-    ...(assistant
-      ? {
-          status:
-            entry.kind === 'live'
-              ? { type: 'running' as const }
-              : { type: 'complete' as const, reason: 'stop' as const },
-        }
-      : {}),
+    status: entry.kind === 'live' ? { type: 'running' } : { type: 'complete', reason: 'stop' },
   };
 }
 
@@ -95,15 +108,13 @@ export function messageText(message: AppendMessage): string {
     .trim();
 }
 
-export function shareAttachment(
-  id: string,
-  entry: Pick<MacEntry, 'kind' | 'name'>,
-): CreateAttachment {
+export function shareAttachment(id: string, entry: Pick<MacEntry, 'kind' | 'name'>) {
   return {
     id,
     type: entry.kind,
     name: entry.name,
     contentType: entry.kind === 'folder' ? 'inode/directory' : 'application/octet-stream',
     content: [],
+    status: { type: 'complete' as const },
   };
 }

@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { SharePolicy } from '../files/share-policy.ts';
 
 const SYSTEM_FOLDERS = [
@@ -19,7 +19,9 @@ export function realSharePath(path: string): string {
     return realpathSync(path);
   } catch {
     // The folder may not exist yet. Keep it on the deny list all the same.
-    return resolve(path);
+    const absolute = resolve(path);
+    const parent = dirname(absolute);
+    return parent === absolute ? absolute : join(realSharePath(parent), basename(absolute));
   }
 }
 

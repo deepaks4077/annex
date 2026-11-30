@@ -4,9 +4,11 @@
  * conversation's agent's sandbox (the fake SandboxManager). No live model calls (D20).
  */
 import { afterEach, expect, test } from 'bun:test';
+import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { asAgentId } from '../src/tools/sandbox/contract.ts';
 import { DEFAULT_NEEDS } from '../src/tools/types.ts';
-import { startAgent, type TestAgent } from './helpers.ts';
+import { stagingDirFor, startAgent, type TestAgent } from './helpers.ts';
 import { assistantText, liveStep, spiedSandbox, stepItem } from './tool-helpers.ts';
 
 let agent: TestAgent | undefined;
@@ -35,10 +37,24 @@ test('(a) run ls / → bash → ToolRunner → ensureRunning(agent id) → step 
   const answer = await events.until((e) => assistantText(e)?.startsWith('Done') === true);
   expect(answer.type).toBe('item');
 
-  // The sandbox is the conversation's agent's, with this step's needs: no network, no folders.
+  // The sandbox is the conversation's agent's, with this step's needs: network off and the read-only hand-over mount.
   const agentId = agent.service.agentOf(conv.id);
-  expect(agentId).toBeDefined();
-  expect(spy.ensureCalls).toEqual([{ agentId: agentId ?? asAgentId(''), needs: DEFAULT_NEEDS }]);
+  if (!agentId) throw new Error('Missing sandbox agent');
+  expect(spy.ensureCalls).toEqual([
+    {
+      agentId,
+      needs: {
+        ...DEFAULT_NEEDS,
+        mounts: [
+          {
+            hostPath: realpathSync(join(stagingDirFor(agent.dataDir), conv.id, 'in')),
+            guestPath: '/work/.in',
+            readOnly: true,
+          },
+        ],
+      },
+    },
+  ]);
   expect(agent.db.query('SELECT COUNT(*) AS n FROM tool_processes').get()).toEqual({ n: 0 });
 
   // A fresh connection gets the step in its snapshot (it's in the saved transcript).

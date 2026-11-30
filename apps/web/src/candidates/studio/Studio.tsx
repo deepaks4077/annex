@@ -2,7 +2,7 @@
  * Studio. Two columns (Q1a): conversation list on the left, chat on the right.
  * Calm and familiar; your messages in bubbles, the agent's answers as plain text.
  */
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react';
 import { type ModelInfo, type AppSettings, type ConversationSummary } from '@alexagent/protocol';
 import { failureText } from '../../state/conversation-state.ts';
 import { conversationStore } from '../../state/stores.ts';
@@ -18,8 +18,9 @@ import { useSelectedId } from '../../state/navigation.ts';
 import { EditableTitle } from '../../shared/EditableTitle.tsx';
 import { relativeTime } from '../../shared/format.ts';
 import { useConfirm } from '../../shared/useConfirm.ts';
-import { FolderChip, FolderPanel } from './FolderPanel.tsx';
 import { SandboxChip } from './SandboxChip.tsx';
+import { SharedPanel, useSharedListing } from './SharedPanel.tsx';
+import { ShareIcon } from './ShareIcon.tsx';
 import { AccountMenu } from './AccountMenu.tsx';
 import { KeyDialog } from './KeyDialog.tsx';
 import { ModelDialog } from './ModelDialog.tsx';
@@ -127,7 +128,7 @@ export function Studio() {
     void actions.create().then((c) => {
       select(c.id);
       if (starter.text && !needsProvider(setupGate.get().status))
-        conversationStore(c.id).send(starter.text);
+        void conversationStore(c.id).send(starter.text);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -494,6 +495,14 @@ function Chat({
 }) {
   const noProvider = !setupStatus || needsProvider(setupStatus);
   const { state, entries, send, stop, retry, discard } = useConversation(c.id);
+  const [sharedOpen, setSharedOpen] = useState(false);
+  const sharedId = useId();
+  const sharedButton = useRef<HTMLButtonElement>(null);
+  const shared = useSharedListing(c.id, sharedOpen, state);
+  const closeShared = () => {
+    setSharedOpen(false);
+    sharedButton.current?.focus();
+  };
   const del = useConfirm(() => {
     void actions.remove(c.id);
     onDeleted();
@@ -517,7 +526,20 @@ function Chat({
         <SidebarToggle />
         <EditableTitle id={c.id} title={c.title} className="st-title" />
         <div className="st-header-tools">
-          {c.folder && <FolderChip folder={c.folder} />}
+          <button
+            ref={sharedButton}
+            type="button"
+            className="st-ghost st-shared-trigger"
+            aria-expanded={sharedOpen}
+            aria-controls={sharedOpen ? sharedId : undefined}
+            onClick={() => setSharedOpen(!sharedOpen)}
+          >
+            <ShareIcon kind="folder" />
+            Shared
+            {sharedOpen && shared.listing?.entries.length
+              ? ` · ${shared.listing.entries.length}`
+              : ''}
+          </button>
           <SandboxChip
             id={c.id}
             sandbox={state.sandbox}
@@ -562,7 +584,6 @@ function Chat({
         provider={provider}
         onKey={provider.last4 ? onKey : undefined}
       />
-      <FolderPanel c={c} running={running} />
       {modelUnavailable && settings && (
         <div className="st-banner" role="status">
           This conversation’s model is no longer available.{' '}
@@ -584,19 +605,31 @@ function Chat({
           Annex was updated. <button onClick={() => window.location.reload()}>Reload</button>
         </div>
       )}
-      <StudioThread
-        state={state}
-        entries={entries}
-        send={send}
-        stop={stop}
-        retry={retry}
-        discard={discard}
-        failure={failure}
-        agentName={agentName}
-        modelName={modelName}
-        status={status}
-        noProvider={noProvider}
-      />
+      <div className="st-chat-body">
+        <StudioThread
+          state={state}
+          entries={entries}
+          send={send}
+          stop={stop}
+          retry={retry}
+          discard={discard}
+          failure={failure}
+          agentName={agentName}
+          modelName={modelName}
+          status={status}
+          noProvider={noProvider}
+        />
+        {sharedOpen && (
+          <SharedPanel
+            id={sharedId}
+            conversationId={c.id}
+            agentName={agentName}
+            asleep={state.sandbox?.state === 'paused' || state.sandbox?.state === 'stopped'}
+            onClose={closeShared}
+            {...shared}
+          />
+        )}
+      </div>
     </div>
   );
 }

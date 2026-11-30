@@ -167,7 +167,20 @@ function keepScripted(faux: FauxProviderHandle): void {
       faux.appendResponses(Array<typeof step>(1000).fill(step));
     const last = context.messages.at(-1);
     const users = context.messages.filter((m) => m.role === 'user');
-    const text = userText(users.at(-1));
+    const input = users.at(-1);
+    const parts = input?.role === 'user' && Array.isArray(input.content) ? input.content : [];
+    const first = parts[0];
+    const share = first?.type === 'text' && first.text.startsWith('The person shared: `~/shared/');
+    const text = share
+      ? parts
+          .slice(1)
+          .map((part) => (part.type === 'text' ? part.text : ''))
+          .join('')
+      : userText(input);
+    if (share && !text && last?.role === 'user')
+      return fauxAssistantMessage(
+        'I have the shared items. What would you like me to do with them?',
+      );
     if (last?.role === 'toolResult') {
       const next = scenarioNext(text, context.messages, last);
       if (next) return fauxAssistantMessage(next, { stopReason: 'toolUse' });

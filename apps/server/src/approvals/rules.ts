@@ -15,29 +15,21 @@ import { normalizedTargets } from './normalize-command.ts';
 export type SandboxPolicy = {
   /** Unset keeps Sandbox free; Balanced disables the free shortcut for every conversation. */
   policy?: ApprovalPolicy | undefined;
-  folders: readonly { guestPath: string; mode: 'rw' | 'ro'; copy: boolean }[];
   network: { presets: readonly unknown[] };
 };
 
 /** What the rules need to know about a conversation's sandbox. */
 export type Workspace = SandboxPolicy & {
   cwd: string;
-  mounts: readonly { guestPath: string; readOnly: boolean }[];
 };
 export const NO_WORKSPACE: Workspace = {
-  cwd: '/work',
-  mounts: [],
-  folders: [],
+  cwd: '/home/alex',
   network: { presets: [] },
 };
 
-/** Owner decision 2026-11-12: free only while offline and without a writable real folder. */
+/** Sandbox free runs tools without approval while the computer is offline. */
 export function isSandboxFree(state: SandboxPolicy): boolean {
-  return (
-    state.policy !== 'balanced' &&
-    state.network.presets.length === 0 &&
-    !state.folders.some((f) => !f.copy && f.mode === 'rw')
-  );
+  return state.policy !== 'balanced' && state.network.presets.length === 0;
 }
 
 export type RuleDecision = { kind: 'allow' } | { kind: 'deny'; reason: string } | { kind: 'none' };
@@ -76,7 +68,7 @@ export function lockedDeny(tool: string, args: unknown): string | undefined {
 /**
  * Balanced (Q1 b; "Policy defaults"):
  * - `read` anywhere in the sandbox;
- * - `write` and `edit` inside `/home/alex/shared` (FP13) or an existing read-write copy mount;
+ * - `write` and `edit` inside `/home/alex/shared` (FP13);
  * - look-only `bash` commands;
  * - `web_search` (Q7 a).
  * Everything else has no rule, so it asks.
@@ -97,16 +89,9 @@ export function balancedRule(
     if (path === undefined) return { kind: 'none' };
     const target = posix.resolve(ws.cwd, path);
     const shared = posix.relative('/home/alex/shared', target);
-    if (shared !== '' && shared !== '..' && !shared.startsWith('../')) return { kind: 'allow' };
-    const inRw = ws.mounts.some((m) => {
-      if (m.readOnly) return false;
-      // Direct changes still ask (Q2); only staging copies can be written without asking.
-      if (!ws.folders.some((f) => f.guestPath === m.guestPath && f.copy && f.mode === 'rw'))
-        return false;
-      const rel = posix.relative(m.guestPath, target);
-      return rel !== '' && !rel.startsWith('..') && !posix.isAbsolute(rel);
-    });
-    return inRw ? { kind: 'allow' } : { kind: 'none' };
+    return shared !== '' && shared !== '..' && !shared.startsWith('../')
+      ? { kind: 'allow' }
+      : { kind: 'none' };
   }
   if (tool === 'bash' && isLookOnly(commandOf(args))) return { kind: 'allow' };
   return { kind: 'none' };

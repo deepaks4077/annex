@@ -2,7 +2,7 @@
  * One conversation's engine: a Pi Durable Harness over its own SQLite file (D2),
  * wrapped so the rest of the app never touches Pi.
  */
-import type { ModelId } from '@alexagent/protocol';
+import type { MessageShare, ModelId } from '@alexagent/protocol';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
 import { createRegistry, Harness, type Conversation } from '@earendil-works/pi-durable';
@@ -20,11 +20,13 @@ export interface ConversationHarness {
   submit(input: {
     requestId: string;
     content: string;
+    shareNote?: string;
     mode?: 'queue' | 'steer';
   }): Promise<{ submissionId: string }>;
+  submissionByRequest(requestId: string): Promise<{ submissionId: string } | undefined>;
   abort(note?: string): Promise<void>;
   /** A plain line in the conversation (`role: 'note'`) that doesn't stop anything. */
-  note(text: string): Promise<void>;
+  note(text: string, requestId?: string): Promise<void>;
   setModel(model: ModelId): Promise<void>;
   /**
    * D-HA4: sets the agent's instructions if they differ from the current ones (Pi writes the
@@ -58,6 +60,7 @@ export type OpenOptions = {
   onReport?: (report: unknown) => void;
   /** The agent's instructions (harness/instructions.ts). */
   instructions?: string;
+  sharesFor?: (requestId: string) => MessageShare[];
 };
 
 export async function openConversationHarness(opts: OpenOptions): Promise<ConversationHarness> {
@@ -102,10 +105,10 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
   async function watch(onView: (view: ProjectedView) => void, window = { min: 200, max: 400 }) {
     const handle = await root.watch(ctx, window);
     handle.start((call) => {
-      if (call.kind === 'value') onView(projectView(call.value));
+      if (call.kind === 'value') onView(projectView(call.value, opts.sharesFor));
       return Promise.resolve();
     });
-    onView(projectView(handle.value));
+    onView(projectView(handle.value, opts.sharesFor));
     const stop = async () => {
       watches.delete(stop);
       await handle.stop();
@@ -137,18 +140,28 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
 
   return {
     conversationId: opts.conversationId,
-    async submit({ requestId, content, mode }) {
+    async submit({ requestId, content, shareNote, mode }) {
+      const modelContent = shareNote
+        ? [
+            { type: 'text' as const, text: content ? `${shareNote}\n\n` : shareNote },
+            ...(content ? [{ type: 'text' as const, text: content }] : []),
+          ]
+        : content;
       const submission = await root.submit(
         {
           type: 'input',
-          content,
+          content: modelContent,
           requestId,
-          entry: { kind: USER_ENTRY_KIND, data: { requestId } },
+          entry: { kind: USER_ENTRY_KIND, data: { requestId, text: content } },
           ...(mode === 'steer' ? { whenBusy: 'steer' as const } : {}),
         },
         ctx,
       );
       return { submissionId: String(submission.id) };
+    },
+    async submissionByRequest(requestId) {
+      const found = await root.commit((tx) => tx.submissionByRequest(root.id, requestId), ctx);
+      return found && { submissionId: String(found.id) };
     },
     async abort(note) {
       // Passive writes survive abort; the reason stays in the transcript after reload/restart.
@@ -159,9 +172,13 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
         );
       await root.abort(ctx);
     },
-    async note(text) {
+    async note(text, requestId) {
       await root.submit(
-        { type: 'write', entry: { kind: 'app.note', data: { text, at: Date.now() } } },
+        {
+          type: 'write',
+          entry: { kind: 'app.note', data: { text, at: Date.now() } },
+          ...(requestId ? { requestId } : {}),
+        },
         ctx,
       );
     },

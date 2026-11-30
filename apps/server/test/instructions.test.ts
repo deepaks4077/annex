@@ -4,7 +4,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ConversationEvent, Message } from '@alexagent/protocol';
 import {
   approvedMessage,
   askMessage,
@@ -21,7 +20,7 @@ import { LaunchAuth } from '../src/http/auth.ts';
 import { Secret } from '../src/runtime/secrets.ts';
 import { isLookOnly, LOOK_ONLY_COMMANDS } from '../src/tools/look-only.ts';
 import { startAgent, tempDir, type TestAgent } from './helpers.ts';
-import { spiedSandbox } from './tool-helpers.ts';
+import { sharingSandbox } from './fakes/shared-sandbox.ts';
 
 let agent: TestAgent | undefined;
 afterEach(async () => {
@@ -33,35 +32,16 @@ const TOOLS = ['read', 'write', 'edit', 'bash'];
 const base: InstructionsInput = {
   agentName: 'Alex',
   date: new Date(2026, 10, 12, 9, 30), // Thursday 12 November 2026, local time
-  folders: [],
   network: { presets: [] },
   webSearch: false,
   tools: TOOLS,
 };
-const receipts = { name: 'Receipts', guestPath: '/work/Receipts', mode: 'rw', copy: true } as const;
 const withSearch = { webSearch: true, tools: [...TOOLS, 'web_search'] };
 
 // ---------- snapshots ----------
 
-test('snapshot: no folders, network off, web search off', () => {
+test('snapshot: Shared files, network off, web search off', () => {
   expect(renderInstructions(base)).toMatchSnapshot();
-});
-
-test('snapshot: one copy folder', () => {
-  expect(renderInstructions({ ...base, folders: [receipts] })).toMatchSnapshot();
-});
-
-test('snapshot: a read-only folder plus a direct folder', () => {
-  const text = renderInstructions({
-    ...base,
-    folders: [
-      { name: 'Taxes', guestPath: '/work/Taxes', mode: 'ro', copy: true },
-      { name: 'Notes', guestPath: '/work/Notes', mode: 'rw', copy: false },
-    ],
-  });
-  expect(text).toContain('Taxes is at /work/Taxes (read only).');
-  expect(text).toContain("Notes is the person's real folder: changes take effect");
-  expect(text).toMatchSnapshot();
 });
 
 test('snapshot: network with presets', () => {
@@ -90,38 +70,12 @@ test('snapshot: web search on', () => {
   expect(text).toMatchSnapshot();
 });
 
-test('snapshot: network on and multiple writable direct folders', () => {
-  expect(
-    renderInstructions({
-      ...base,
-      folders: ['Notes', 'Taxes'].map((name) => ({
-        name,
-        guestPath: `/work/${name}`,
-        mode: 'rw',
-        copy: false,
-      })),
-      network: { presets: [{ name: 'sites', domains: ['example.com'] }] },
-    }),
-  ).toMatchSnapshot();
-});
-
 test('web search is offered only when it is on and the tool is registered', () => {
   // On, but the tool isn't there: the text must not offer it.
   expect(renderInstructions({ ...base, webSearch: true })).toContain("You can't search the web");
   expect(renderInstructions({ ...base, tools: [...TOOLS, 'web_search'] })).toContain(
     "You can't search the web",
   );
-});
-
-test('deterministic: the same state gives the same bytes, whatever order folders come in', () => {
-  const a = { name: 'A', guestPath: '/work/A', mode: 'rw', copy: true } as const;
-  const b = { name: 'B', guestPath: '/work/B', mode: 'rw', copy: true } as const;
-  const one = renderInstructions({ ...base, folders: [a, b] });
-  expect(renderInstructions({ ...base, folders: [b, a] })).toBe(one);
-  expect(
-    renderInstructions({ ...base, folders: [a, b], date: new Date(2026, 10, 12, 23, 59) }),
-  ).toBe(one);
-  expect(one).toContain("You're working on a copy of A and B: your changes stay in the copy");
 });
 
 // ---------- the text is text ----------
@@ -143,10 +97,9 @@ test.skipIf(!existsSync(DOC))(
   () => {
     const variants = [
       base,
-      { ...base, ...withSearch, folders: [receipts] },
+      { ...base, ...withSearch },
       {
         ...base,
-        folders: [{ name: 'Notes', guestPath: '/work/Notes', mode: 'ro', copy: false } as const],
         network: { presets: [{ name: 'p', domains: ['x.example'] }] },
       },
     ];
@@ -193,7 +146,7 @@ test('the look-only list in "Your tools" is exactly the Balanced rules list', ()
   expect(quoted).toEqual(LOOK_ONLY_COMMANDS.map((c) => c.join(' ')));
   for (const c of quoted) expect(isLookOnly(c)).toBe(true);
   // The example search is look-only too.
-  expect(text).toContain('`rg -l "invoice" /work`');
+  expect(text).toContain('`rg -l "invoice" ~/shared`');
 });
 
 test('"started fresh" in the instructions is what the SandboxManager says', () => {
@@ -241,12 +194,6 @@ test("agentName: trimmed, 1-40 letters, digits, spaces, . ' -; anything else fal
 
 test('describeInstructionsChange says what changed in plain words', () => {
   const before = renderInstructions(base);
-  expect(
-    describeInstructionsChange(before, renderInstructions({ ...base, folders: [receipts] })),
-  ).toBe('Instructions updated: folder Receipts added');
-  expect(
-    describeInstructionsChange(renderInstructions({ ...base, folders: [receipts] }), before),
-  ).toBe('Instructions updated: folder Receipts removed');
   expect(describeInstructionsChange(before, renderInstructions({ ...base, ...withSearch }))).toBe(
     'Instructions updated: web search turned on',
   );
@@ -278,53 +225,6 @@ test('network change notes recognize draft 2 offline/sites sentences and domain 
   expect(describeInstructionsChange(online, changed)).toBe(
     'Instructions updated: internet sites changed',
   );
-});
-
-const isAnswer = (e: ConversationEvent) =>
-  e.type === 'item' && e.item.role === 'assistant' && e.item.status === 'done';
-const notes = (events: ConversationEvent[]): Message[] => {
-  const byId = new Map<string, Message>();
-  for (const e of events) {
-    const items = e.type === 'snapshot' ? e.items : e.type === 'item' ? [e.item] : [];
-    for (const i of items) if (i.role === 'note') byId.set(i.id, i);
-  }
-  return [...byId.values()];
-};
-
-test('HA12: granting a folder changes the instructions and adds one note to the record', async () => {
-  agent = await startAgent(undefined, {}, spiedSandbox().parts);
-  const conv = await agent.create();
-  const events = agent.events(conv.id);
-  await events.until((e) => e.type === 'snapshot');
-  await agent.send(conv.id, 'hello');
-  await events.until(isAnswer);
-  // The starting instructions get no note.
-  expect(notes(events.events)).toEqual([]);
-
-  const real = join(tempDir('alexagent-real-'), 'Receipts');
-  mkdirSync(real);
-  writeFileSync(join(real, 'march.txt'), 'coffee 3.50\n');
-  expect(
-    (await agent.request('POST', `/api/conversations/${conv.id}/folder`, { path: real })).status,
-  ).toBe(200);
-  const before = events.events.length;
-  await agent.send(conv.id, 'hello again');
-  await events.until((e) => isAnswer(e) && events.events.indexOf(e) >= before);
-
-  const found = notes(events.events);
-  expect(found.map((n) => n.text)).toEqual(['Instructions updated: folder Receipts added']);
-  // Another message with nothing changed adds no note (D-HA4: no new pi.system).
-  const mark = events.events.length;
-  await agent.send(conv.id, 'and again');
-  await events.until((e) => isAnswer(e) && events.events.indexOf(e) >= mark);
-  expect(notes(events.events)).toHaveLength(1);
-
-  // A fresh connection gets the note from the saved record.
-  events.close();
-  const again = agent.events(conv.id);
-  const snap = await again.until((e) => e.type === 'snapshot');
-  expect(notes([snap]).map((n) => n.text)).toEqual(['Instructions updated: folder Receipts added']);
-  again.close();
 });
 
 // ---------- never in the text ----------
@@ -360,7 +260,7 @@ for (const policy of ['sandbox-free', 'balanced'] as const)
       undefined,
       { policy },
       {
-        ...spiedSandbox().parts,
+        ...sharingSandbox().parts,
         secrets: {
           openRouter: new Secret(OR_KEY),
           tinyFish: new Secret(TF_KEY),
@@ -373,9 +273,16 @@ for (const policy of ['sandbox-free', 'balanced'] as const)
     const real = join(tempDir('alexagent-real-'), 'Receipts');
     mkdirSync(real);
     writeFileSync(join(real, 'march.txt'), FILE_TEXT);
-    await agent.request('POST', `/api/conversations/${conv.id}/folder`, { path: real });
     const events = agent.events(conv.id);
-    await agent.send(conv.id, 'hello');
+    expect(
+      (
+        await agent.request('POST', `/api/conversations/${conv.id}/messages`, {
+          requestId: crypto.randomUUID(),
+          content: 'hello',
+          shares: [{ path: real }],
+        })
+      ).status,
+    ).toBe(202);
     await events.until((e) => e.type === 'item' && e.item.role === 'assistant');
     events.close();
 
@@ -384,7 +291,11 @@ for (const policy of ['sandbox-free', 'balanced'] as const)
       body.messages.filter((m) => m.role === 'system' || m.role === 'developer'),
     );
     expect(system).toContain('You are Alex, a helpful assistant');
-    expect(system).toContain('Receipts is at /work/Receipts (you can read and change it).');
+    expect(system).toContain('Files the person shares are copies in `~/shared`');
+    const user = JSON.stringify(body.messages.filter((m) => m.role === 'user'));
+    expect(user).toContain('The person shared: `~/shared/Receipts` (a copy of their folder).');
+    expect(user).toContain('hello');
+    expect(user).not.toContain(real);
     expect(system).toContain('- web_search: search the web.');
     expect(system.includes('Any command runs straight away, without asking:')).toBe(
       policy === 'sandbox-free',

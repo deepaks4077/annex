@@ -7,6 +7,7 @@ import {
   ListEvent,
   type AppSettings,
   type ConversationSummary,
+  type SendMessageRequest,
 } from '@alexagent/protocol';
 import { api, ApiFailure } from '../api.ts';
 import {
@@ -152,8 +153,10 @@ export class ConversationStore extends Emitter<ConversationState> {
   readonly id: string;
   private source: EventSource | undefined;
   private refs = 0;
+  private viewEpoch = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 500;
+  private readonly posting = new Set<string>();
 
   constructor(id: string) {
     super({ ...initialState, pending: loadPending(id) });
@@ -173,7 +176,9 @@ export class ConversationStore extends Emitter<ConversationState> {
       for (const p of this.state.pending) if (p.state === 'sending') void this.post(p);
     }
     return () => {
-      if (--this.refs === 0) this.disconnect();
+      if (--this.refs !== 0) return;
+      this.viewEpoch++;
+      this.disconnect();
     };
   }
 
@@ -206,16 +211,21 @@ export class ConversationStore extends Emitter<ConversationState> {
     this.source = undefined;
   }
 
-  send(content: string, mode?: 'queue' | 'steer'): void {
+  send(
+    content: string,
+    mode?: SendMessageRequest['mode'],
+    shares?: SendMessageRequest['shares'],
+  ): Promise<void> {
     const pending: PendingSend = {
       requestId: crypto.randomUUID(),
       content,
       state: 'sending',
       createdAt: Date.now(),
+      ...(shares?.length ? { shares } : {}),
       ...(this.state.live.running && mode !== 'steer' ? { waitingForAnswer: true } : {}),
     };
     this.dispatch({ type: 'send', pending });
-    void this.post(pending, mode);
+    return this.post(pending, mode, shares?.length ? this.viewEpoch : undefined);
   }
 
   retry(requestId: string): void {
@@ -229,20 +239,39 @@ export class ConversationStore extends Emitter<ConversationState> {
     this.dispatch({ type: 'discard', requestId });
   }
 
-  private async post(p: PendingSend, mode?: 'queue' | 'steer'): Promise<void> {
-    for (let attempt = 0, wait = 500; ; attempt++, wait = Math.min(wait * 2, 10_000)) {
-      try {
-        await api.send(this.id, p.requestId, p.content, mode);
-        return;
-      } catch (error) {
-        const retryable = !(error instanceof ApiFailure) || error.status >= 500;
-        if (!retryable || attempt >= 5) {
-          const message = error instanceof Error ? error.message : 'Not sent';
-          this.dispatch({ type: 'send-failed', requestId: p.requestId, error: message });
+  private async post(
+    { requestId, content, shares }: PendingSend,
+    mode?: SendMessageRequest['mode'],
+    composerEpoch?: number,
+  ): Promise<void> {
+    if (this.posting.has(requestId)) return;
+    this.posting.add(requestId);
+    try {
+      for (let attempt = 0, wait = 500; ; attempt++, wait = Math.min(wait * 2, 10_000)) {
+        // The conversation stream may confirm a send whose HTTP response was lost.
+        if (!this.state.pending.some((p) => p.requestId === requestId)) return;
+        try {
+          await api.send(this.id, { requestId, content, mode, shares });
+          if (shares) this.dispatch({ type: 'send-accepted', requestId });
           return;
+        } catch (error) {
+          if (!this.state.pending.some((p) => p.requestId === requestId)) return;
+          const retryable = !(error instanceof ApiFailure) || error.status >= 500;
+          // Keep the pending send available for Retry if its composer has closed.
+          if (!retryable && composerEpoch === this.viewEpoch) {
+            this.discard(requestId);
+            throw error;
+          }
+          if (!retryable || attempt >= 5) {
+            const message = error instanceof Error ? error.message : 'Not sent';
+            this.dispatch({ type: 'send-failed', requestId, error: message });
+            return;
+          }
+          await new Promise((r) => setTimeout(r, wait));
         }
-        await new Promise((r) => setTimeout(r, wait));
       }
+    } finally {
+      this.posting.delete(requestId);
     }
   }
 

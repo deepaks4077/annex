@@ -4,9 +4,10 @@ import type {
   Approval,
   ConversationSummary,
   CreateConversationRequest,
-  GrantFolderResponse,
   ModelId,
+  SendMessageRequest,
   SendMessageResponse,
+  SharedListing,
 } from '@alexagent/protocol';
 
 export class ApiFailure extends Error {
@@ -82,13 +83,10 @@ export const api = {
       decision,
       ...(note ? { note } : {}),
     }),
-  send: (id: string, requestId: string, content: string, mode?: 'queue' | 'steer') =>
-    call<SendMessageResponse>('POST', `/api/conversations/${id}/messages`, {
-      requestId,
-      content,
-      ...(mode ? { mode } : {}),
-    }),
-  /** The one folder this conversation works on (a copy). */
-  grantFolder: (id: string, path: string) =>
-    call<GrantFolderResponse>('POST', `/api/conversations/${id}/folder`, { path }),
+  send: (id: string, body: SendMessageRequest) =>
+    call<SendMessageResponse>('POST', `/api/conversations/${id}/messages`, body),
+  shared: (id: string, signal: AbortSignal) =>
+    call<SharedListing>('GET', `/api/conversations/${id}/shared`, undefined, signal),
+  sharedDownload: (id: string, name: string) =>
+    `/api/conversations/${id}/shared/download?${new URLSearchParams({ name })}`,
 };

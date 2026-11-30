@@ -23,8 +23,7 @@ export function sandboxView(status: SandboxStatus): SandboxView {
 
 /** The bar speaks to you; the agent's own wording ("Your computer…") goes in its tool result. */
 function noticeForYou(notice: SandboxStatus['notice'] & object): string {
-  if (notice.kind === 'reset')
-    return "You reset the agent's computer. Files in its folder copies are kept.";
+  if (notice.kind === 'reset') return "You reset the agent's computer. This emptied Shared.";
   if (notice.kind === 'unresponsive') return "The agent's computer isn't responding.";
   return notice.message;
 }
@@ -41,6 +40,7 @@ export class SandboxFeed {
     conversationOfAgent(agentId: AgentId): string | undefined;
     /** Adds a plain line to the conversation (the harness's `note`). */
     note?(conversationId: string, text: string): Promise<void>;
+    cleared?(conversationId: string): void;
   };
 
   constructor(deps: SandboxFeed['d']) {
@@ -97,6 +97,7 @@ export class SandboxFeed {
         throw new NotFound("The agent doesn't have a computer yet.");
       throw error;
     }
+    this.d.cleared?.(conversationId);
     await this.d.note?.(conversationId, RESET_NOTE);
   }
 

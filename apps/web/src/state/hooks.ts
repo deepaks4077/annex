@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
-import type { AppSettings, ModelId } from '@alexagent/protocol';
+import type { AppSettings, ModelId, SendMessageRequest } from '@alexagent/protocol';
 import { api, authState } from '../api.ts';
 import { timeline } from './conversation-state.ts';
 import { conversationStore, listStore, settingsStore } from './stores.ts';
@@ -33,7 +33,11 @@ export function useConversation(id: string) {
   return {
     state,
     entries,
-    send: useCallback((text: string, mode?: 'queue' | 'steer') => store.send(text, mode), [store]),
+    send: useCallback(
+      (text: string, mode?: SendMessageRequest['mode'], shares?: SendMessageRequest['shares']) =>
+        store.send(text, mode, shares),
+      [store],
+    ),
     retry: useCallback((requestId: string) => store.retry(requestId), [store]),
     discard: useCallback((requestId: string) => store.discard(requestId), [store]),
     stop: useCallback(() => store.abort(), [store]),

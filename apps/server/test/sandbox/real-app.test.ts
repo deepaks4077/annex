@@ -2,7 +2,7 @@
  * Build step 5 against the REAL SandboxManager ("Done when" 1 and 2).
  * Opt-in: ALEXAGENT_REAL_VM=1 with the shared smolvm and sandbox image. Skips otherwise.
  *
- * Grant and use a working copy in a real VM, then check that a crash during a tool
+ * Share and use a working copy in a real VM, then check that a crash during a tool
  * run leaves no unknown VMs and does not replay the tool.
  *
  * Temp folders only: the "real" folder, data and staging folders are under $TMPDIR, and the
@@ -10,14 +10,9 @@
  */
 import { afterAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type {
-  Approval,
-  ConversationEvent,
-  ConversationSummary,
-  GrantFolderResponse,
-} from '@alexagent/protocol';
+import type { ConversationEvent, ConversationSummary } from '@alexagent/protocol';
 import { DEFAULT_SANDBOX_CONFIG } from '../../src/tools/sandbox/contract.ts';
 import {
   createRealSandboxManager,
@@ -32,7 +27,7 @@ import {
   SUBPROCESS_ENV,
   tempDir,
 } from '../helpers.ts';
-import { answered, assistantText, liveStep, stepItem } from '../tool-helpers.ts';
+import { answered, liveStep, stepItem } from '../tool-helpers.ts';
 import { devBaseImage, devSmolvmCli, realVmDirs, realVmEnabled, removeAllVms } from './real-vm.ts';
 
 // The server needs the launch secret's session cookie (build step 4, http/auth.ts).
@@ -116,7 +111,7 @@ if (!realVmEnabled()) {
       }
     };
 
-    test('read and edit a staging copy in a real VM and delete the conversation', async () => {
+    test('share, edit and download a copy, then delete the conversation', async () => {
       const dirs = await shared;
       const agent = await startAgent(await dirs.newDataDir(), {
         sandbox: 'real',
@@ -129,54 +124,35 @@ if (!realVmEnabled()) {
         const events = agent.events(conv.id);
         await events.until((e) => e.type === 'snapshot');
         const real = receipts();
-        const json = async <T>(res: Response | Promise<Response>) =>
-          (await (await res).json()) as T;
-
-        // 1. Grant.
-        const granted = await json<GrantFolderResponse>(
-          agent.request('POST', `/api/conversations/${conv.id}/folder`, { path: real }),
-        );
-        expect(granted.folder.guestPath).toBe('/work/Receipts');
-        const staging = realpathSync(join(stagingDirFor(agent.dataDir), conv.id, '1'));
-
-        // 2. Look: `ls` runs in the copy, inside a real Linux VM.
-        const t0 = performance.now();
-        await agent.send(conv.id, 'Summarize my receipts');
-        const ls = stepItem(await events.until((e) => stepItem(e)?.command === 'ls', 120_000));
+        const base = `/api/conversations/${conv.id}`;
+        const start = performance.now();
+        const shared = await agent.request('POST', `${base}/messages`, {
+          requestId: crypto.randomUUID(),
+          content: '',
+          shares: [{ path: real }],
+        });
+        expect(shared.status).toBe(202);
         measure(
-          'first step (ls), including the sandbox start (ms)',
-          Math.round(performance.now() - t0),
+          'share a folder, including the sandbox start (ms)',
+          Math.round(performance.now() - start),
         );
-        expect(ls).toMatchObject({ tool: 'bash', status: 'ok', output: 'april.txt\nmarch.txt\n' });
-        expect(
-          events.events.some((e) => e.type === 'sandbox' && e.sandbox.state === 'running'),
-        ).toBe(true);
+        expect(await (await agent.request('GET', `${base}/shared`)).json()).toMatchObject({
+          entries: [{ name: 'Receipts', kind: 'folder', from: 'you' }],
+        });
 
-        // 3. Change: the write asks first; approved, it runs in the VM and lands in the copy.
-        const asked = await events.until(
-          (e) => e.type === 'approval' && e.approval.status === 'pending',
-        );
-        const approval = (asked as { approval: Approval }).approval;
-        expect(approval.command).toContain('summary.csv');
-        await agent.request('POST', `/api/approvals/${approval.id}`, { decision: 'approve' });
-        await events.until(
-          (e) => stepItem(e)?.status === 'ok' && stepItem(e)?.command !== 'ls',
-          60_000,
-        );
-        await events.until((e) => assistantText(e)?.startsWith('Done') === true, 60_000);
-        expect(readFileSync(join(staging, 'summary.csv'), 'utf8')).toBe(
-          'receipt\napril.txt\nmarch.txt\n',
-        );
-        expect(existsSync(join(real, 'summary.csv'))).toBe(false);
+        await agent.send(conv.id, 'write shared/result.txt: coffee and books');
+        const write = stepItem(await events.until((e) => stepItem(e)?.tool === 'write', 120_000));
+        expect(write).toMatchObject({ status: 'ok' });
+        const download = await agent.request('GET', `${base}/shared/download?name=result.txt`);
+        expect(await download.text()).toBe('coffee and books');
+        expect(existsSync(join(real, 'result.txt'))).toBe(false);
 
-        // Deleting the conversation clears its staging copy and sandbox.
         events.close();
-        expect((await agent.request('DELETE', `/api/conversations/${conv.id}`)).status).toBe(204);
+        expect((await agent.request('DELETE', base)).status).toBe(204);
         expect(manager.list()).toEqual([]);
         expect(await manager.runtime.list()).toEqual([]);
-        expect(existsSync(staging)).toBe(false);
+        expect(existsSync(join(stagingDirFor(agent.dataDir), conv.id))).toBe(false);
         expect(readFileSync(join(real, 'march.txt'), 'utf8')).toBe('coffee 3.50\n');
-        expect(existsSync(join(real, 'summary.csv'))).toBe(false);
       } finally {
         await agent.close({ drainMs: 0 });
         await removeAllVms(manager.runtime);

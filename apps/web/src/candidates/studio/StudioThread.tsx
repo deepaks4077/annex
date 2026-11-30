@@ -1,8 +1,9 @@
-import { createContext, useContext, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AssistantRuntimeProvider,
   AttachmentPrimitive,
   ComposerPrimitive,
+  MessageNotSentError,
   MessagePrimitive,
   ThreadPrimitive,
   useAui,
@@ -12,7 +13,12 @@ import {
   type TextMessagePartProps,
   type ToolCallMessagePartProps,
 } from '@assistant-ui/react';
-import { MAX_MESSAGE_LENGTH, type MacEntry } from '@alexagent/protocol';
+import {
+  MAX_MESSAGE_LENGTH,
+  MAX_MESSAGE_SHARES,
+  type MacEntry,
+  type SendMessageRequest,
+} from '@alexagent/protocol';
 import {
   approvalFollowUp,
   type ConversationState,
@@ -34,12 +40,14 @@ import {
 } from './assistant-runtime.ts';
 import './share.css';
 
-const MAX_SHARES = 10;
-
 type Props = {
   state: ConversationState;
   entries: TimelineEntry[];
-  send: (text: string, mode?: 'queue' | 'steer') => void;
+  send: (
+    text: string,
+    mode?: SendMessageRequest['mode'],
+    shares?: SendMessageRequest['shares'],
+  ) => Promise<void>;
   stop: () => Promise<void>;
   retry: (id: string) => void;
   discard: (id: string) => void;
@@ -67,6 +75,9 @@ export function StudioThread({
   noProvider,
 }: Props) {
   const [sharePaths] = useState(() => new Map<string, string>());
+  const sendingShares = useRef(false);
+  const [shareStatus, setShareStatus] = useState<'sending' | 'starting' | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
   const grouped = useMemo(() => {
     const groups = groupActivity(entries);
     return groups.map((entry, index) =>
@@ -82,41 +93,50 @@ export function StudioThread({
         : entry,
     );
   }, [entries, state.live.running]);
-  const queue = useMemo(() => {
-    // Sent as the old message box sent it: no mode, which the server takes as "queue" (CH-3).
-    const append = (message: AppendMessage, mode?: 'steer') => {
-      if (message.attachments?.length) return;
-      const text = messageText(message);
-      if (text) send(text, mode);
-    };
-    // Queue ownership stays on the server. These items already appear in our SSE timeline;
-    // do not install a local queue that could dispatch them a second time after a reload.
-    const unsupported = () => {
-      throw new Error('Queue editing is not supported by AlexAgent.');
-    };
-    return {
-      items: [],
-      steerItems: [],
-      enqueue: (m: AppendMessage) => append(m),
-      steer: (m: AppendMessage) => append(m, 'steer'),
-      move: unsupported,
-      edit: unsupported,
-      remove: unsupported,
-    };
-  }, [send]);
+  const onNew = async (message: AppendMessage) => {
+    const text = messageText(message);
+    const mode = message.steer ? 'steer' : undefined;
+    const attachments = message.attachments ?? [];
+    if (noProvider || sendingShares.current) throw new MessageNotSentError();
+    setSendError(null);
+    if (!attachments.length) {
+      if (text) await send(text, mode);
+      return;
+    }
+    sendingShares.current = true;
+    setShareStatus('sending');
+    const timer =
+      state.sandbox?.state !== 'running'
+        ? setTimeout(() => setShareStatus('starting'), 1000)
+        : undefined;
+    try {
+      const shares = attachments.map(({ id, name }) => {
+        const path = sharePaths.get(id);
+        if (path === undefined) throw new Error(`Add ${name} again before sending.`);
+        return { path };
+      });
+      await send(text, mode, shares);
+      for (const { id } of attachments) sharePaths.delete(id);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Couldn’t send your shares.';
+      setSendError(reason);
+      // assistant-ui restores the submitted text and chips when admission is refused.
+      throw new MessageNotSentError(reason);
+    } finally {
+      clearTimeout(timer);
+      sendingShares.current = false;
+      setShareStatus(null);
+    }
+  };
   const runtime = useExternalStoreRuntime({
     messages: grouped,
     convertMessage: convertEntry,
     isRunning: state.live.running,
-    // Like the old message box: only a missing AI service stops sending.
     isDisabled: noProvider,
-    onNew: (message) => {
-      const text = messageText(message);
-      if (text && !noProvider && !message.attachments?.length) send(text);
-      return Promise.resolve();
-    },
+    isSendDisabled: shareStatus !== null,
+    // The server queues messages during a run. onNew's rejection can return a refused draft.
+    onNew,
     onCancel: stop,
-    queue,
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -129,7 +149,7 @@ export function StudioThread({
                   <p className="st-note">Older messages aren't shown in this preview.</p>
                 )}
                 {state.connection !== 'connecting' && entries.length === 0 && (
-                  <StarterIdeas disabled={noProvider} send={send} />
+                  <StarterIdeas disabled={noProvider || shareStatus !== null} send={send} />
                 )}
                 <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
                 {failure && <div className="st-failure">{failure}</div>}
@@ -138,7 +158,19 @@ export function StudioThread({
                 )}
               </div>
             </ThreadPrimitive.Viewport>
-            <StudioComposer status={status} noProvider={noProvider} sharePaths={sharePaths} />
+            <StudioComposer
+              status={
+                shareStatus === 'starting' && state.sandbox?.state !== 'running'
+                  ? `Starting ${agentName}’s computer…`
+                  : shareStatus
+                    ? 'Sharing…'
+                    : status
+              }
+              noProvider={noProvider}
+              sharePaths={sharePaths}
+              sendingShares={shareStatus !== null}
+              sendError={sendError}
+            />
           </ThreadPrimitive.Root>
         </SendActions.Provider>
       </Presentation.Provider>
@@ -156,7 +188,7 @@ function StarterIdeas({ disabled, send }: { disabled: boolean; send: Props['send
           key={idea}
           type="button"
           disabled={disabled || hasShares}
-          onClick={() => send(idea)}
+          onClick={() => void send(idea)}
         >
           {idea}
         </button>
@@ -173,6 +205,9 @@ const PARTS = { Text: StudioText, tools: { Fallback: StudioTool } };
 function StudioMessage() {
   const entry = useEntry();
   const role = useAuiState((s) => s.message.role);
+  const hasShares = useAuiState(
+    (s) => s.message.role === 'user' && s.message.attachments.length > 0,
+  );
   const { retry, discard } = useContext(SendActions);
   const tool =
     entry?.kind === 'step' ||
@@ -199,7 +234,16 @@ function StudioMessage() {
       }
       aria-busy={live || undefined}
     >
-      {tool || note || user ? (
+      {hasShares ? (
+        <div className="st-bubble">
+          <ul className="st-share-chips st-sent-shares" aria-label="Shared items">
+            <MessagePrimitive.Attachments>
+              {({ attachment }) => <ShareChip name={attachment.name} kind={attachment.type} />}
+            </MessagePrimitive.Attachments>
+          </ul>
+          <MessagePrimitive.Parts components={PARTS} />
+        </div>
+      ) : tool || note || user ? (
         <MessagePrimitive.Parts components={PARTS} />
       ) : (
         <div className="st-agent-body">
@@ -216,7 +260,7 @@ function StudioMessage() {
       {entry?.kind === 'queued' && <span className="st-meta">Waiting for the current answer</span>}
       {entry?.kind === 'pending' && (
         <span className="st-meta">
-          {entry.pending.state === 'sending' ? (
+          {entry.pending.state !== 'failed' ? (
             'Sending…'
           ) : (
             <>
@@ -239,6 +283,10 @@ function StudioText({ text }: TextMessagePartProps) {
   const entry = useEntry();
   const { modelName } = useContext(Presentation);
   const role = useAuiState((s) => s.message.role);
+  const hasShares = useAuiState(
+    (s) => s.message.role === 'user' && s.message.attachments.length > 0,
+  );
+  if (hasShares) return <>{text}</>;
   if (!entry)
     return role === 'user' ? (
       <div className="st-bubble">{text}</div>
@@ -289,14 +337,29 @@ function StudioTool({ artifact }: ToolCallMessagePartProps) {
   return step ? <ActivityLine steps={[step]} agentName={agentName} /> : null;
 }
 
+function ShareChip({ name, kind, children }: { name: string; kind: string; children?: ReactNode }) {
+  return (
+    <li className="st-share-chip">
+      <ShareIcon kind={kind === 'folder' ? 'folder' : 'file'} />
+      <span>{name}</span>
+      {kind === 'folder' && <small>folder</small>}
+      {children}
+    </li>
+  );
+}
+
 function StudioComposer({
   status,
   noProvider,
   sharePaths,
+  sendingShares,
+  sendError,
 }: {
   status: string;
   noProvider: boolean;
   sharePaths: Map<string, string>;
+  sendingShares: boolean;
+  sendError: string | null;
 }) {
   const aui = useAui();
   const running = useAuiState((s) => s.thread.isRunning);
@@ -306,14 +369,13 @@ function StudioComposer({
   const box = useRef<HTMLTextAreaElement>(null);
   const submit = () => {
     const draft = aui.composer.getState();
-    // Sending shares will be enabled once the server can copy them with the message.
-    if (noProvider || draft.attachments.length || !draft.text.trim()) return;
+    if (noProvider || sendingShares || (!draft.attachments.length && !draft.text.trim())) return;
     // A queued message, never a steer (CH-3): the server keeps the queue.
     aui.composer.send({ steer: false });
     box.current?.focus();
   };
   const addShare = (entry: MacEntry) => {
-    if (aui.composer.getState().attachments.length >= MAX_SHARES) return;
+    if (aui.composer.getState().attachments.length >= MAX_MESSAGE_SHARES) return;
     const id = crypto.randomUUID();
     sharePaths.set(id, entry.path);
     setSharing(false);
@@ -343,17 +405,14 @@ function StudioComposer({
           <ul className="st-share-chips" aria-label="Draft shares">
             <ComposerPrimitive.Attachments>
               {({ attachment }) => (
-                <li className="st-share-chip">
-                  <ShareIcon kind={attachment.type === 'folder' ? 'folder' : 'file'} />
-                  <span>{attachment.name}</span>
-                  {attachment.type === 'folder' && <small>folder</small>}
+                <ShareChip name={attachment.name} kind={attachment.type}>
                   <AttachmentPrimitive.Remove
                     aria-label={`Remove ${attachment.name}`}
                     onClick={() => sharePaths.delete(attachment.id)}
                   >
                     ✕
                   </AttachmentPrimitive.Remove>
-                </li>
+                </ShareChip>
               )}
             </ComposerPrimitive.Attachments>
           </ul>
@@ -380,6 +439,7 @@ function StudioComposer({
               ref={box}
               aria-label="Message"
               rows={1}
+              readOnly={sendingShares}
               maxLength={MAX_MESSAGE_LENGTH}
               placeholder={
                 noProvider
@@ -396,7 +456,7 @@ function StudioComposer({
               className="st-share-trigger"
               aria-label={SHARE_LABEL}
               aria-haspopup="dialog"
-              disabled={shareCount >= MAX_SHARES}
+              disabled={noProvider || sendingShares || shareCount >= MAX_MESSAGE_SHARES}
               title={SHARE_LABEL}
               onClick={(event) => {
                 event.currentTarget.focus();
@@ -417,7 +477,7 @@ function StudioComposer({
               <ComposerPrimitive.Send
                 className="btn-send"
                 aria-label="Send"
-                disabled={shareCount > 0}
+                disabled={sendingShares}
                 onClick={(e) => {
                   e.preventDefault();
                   submit();
@@ -435,11 +495,12 @@ function StudioComposer({
           Couldn’t add that item. Try again.
         </p>
       )}
-      <p className="st-hint" aria-live="polite">
-        {shareCount > 0
-          ? 'Sharing comes in the next step. Remove the shares to send your message.'
-          : 'Enter to send · Shift+Enter for a new line · Esc to stop'}
-      </p>
+      {sendError && (
+        <p className="st-hint st-send-error" role="alert">
+          {sendError}
+        </p>
+      )}
+      <p className="st-hint">Enter to send · Shift+Enter for a new line · Esc to stop</p>
     </div>
   );
 }

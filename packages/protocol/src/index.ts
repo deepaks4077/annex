@@ -8,8 +8,9 @@ import { z } from 'zod';
  * 5: build step 4 (budget, settings). 6: the `sandbox` event, `snapshot.sandbox`, and the sandbox pause
  * route (build step 5). 8: release (`"<provider>/<model>"` model ids, stored settings, keys, setup).
  * 9: removed conversation Finish, Apply and undo points.
+ * 10: files and folders shared on send replace the conversation's folder grant.
  */
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 10;
 
 // ---------- models ----------
 
@@ -68,18 +69,6 @@ export type BudgetTotals = {
 export const ConversationStatus = z.enum(['working', 'idle', 'cant-open']);
 export type ConversationStatus = z.infer<typeof ConversationStatus>;
 
-/** The one folder a conversation may work on (MVP: copy mode, read-write). */
-export const Folder = z.object({
-  /** The real folder on your Mac. */
-  path: z.string(),
-  /** Display only: `~/…` inside the home folder; operations always use `path`. */
-  displayPath: z.string().optional(),
-  /** Where the agent sees its copy, inside the sandbox, e.g. `/work/Receipts`. */
-  guestPath: z.string(),
-  grantedAt: z.string(),
-});
-export type Folder = z.infer<typeof Folder>;
-
 export const ConversationSummary = z.object({
   id: z.string(),
   title: z.string(),
@@ -88,8 +77,6 @@ export const ConversationSummary = z.object({
   createdAt: z.string(),
   lastActiveAt: z.string(),
   preview: z.string().nullable(),
-  /** The granted folder, if any. */
-  folder: Folder.nullable().optional(),
   /** What this conversation has cost so far, in US dollars (CS4). */
   spentUsd: z.number().optional(),
   /** A waiting approval, including while a different conversation is open. */
@@ -99,6 +86,7 @@ export type ConversationSummary = z.infer<typeof ConversationSummary>;
 
 export const MAX_TITLE_LENGTH = 120;
 export const MAX_MESSAGE_LENGTH = 20_000;
+export const MAX_MESSAGE_SHARES = 10;
 
 const Title = z.string().trim().min(1).max(MAX_TITLE_LENGTH);
 
@@ -113,11 +101,20 @@ export const UpdateConversationRequest = z
   .refine((v) => v.title !== undefined || v.model !== undefined, 'Nothing to change');
 export type UpdateConversationRequest = z.infer<typeof UpdateConversationRequest>;
 
-export const SendMessageRequest = z.object({
-  requestId: z.uuid(),
-  content: z.string().trim().min(1).max(MAX_MESSAGE_LENGTH),
-  mode: z.enum(['queue', 'steer']).optional(),
-});
+export const SendMessageRequest = z
+  .object({
+    requestId: z.uuid(),
+    content: z.string().trim().max(MAX_MESSAGE_LENGTH),
+    mode: z.enum(['queue', 'steer']).optional(),
+    shares: z
+      .array(z.object({ path: z.string().min(1).max(4096) }))
+      .max(MAX_MESSAGE_SHARES)
+      .optional(),
+  })
+  .refine(
+    (v) => v.content.length > 0 || Boolean(v.shares?.length),
+    'Write a message or share a file',
+  );
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 
 export type SendMessageResponse = { submissionId: string };
@@ -184,6 +181,25 @@ export type MacSearch = {
   denied: MacAccessDenied[];
 };
 
+export const MessageShare = z.object({
+  name: z.string(),
+  kind: z.enum(['folder', 'file']),
+});
+export type MessageShare = z.infer<typeof MessageShare>;
+
+export type SharedEntry = MessageShare & {
+  size: number;
+  modified: string;
+  from: 'you' | 'alex';
+  realPath?: string;
+};
+
+export type SharedListing = {
+  entries: SharedEntry[];
+  /** Milliseconds since the Unix epoch, or null when no clear-away is scheduled. */
+  clearsAt: number | null;
+};
+
 // ---------- conversation view ----------
 
 /**
@@ -237,6 +253,7 @@ export const Message = z.object({
   error: z.string().optional(),
   /** Set on your messages, so the browser can match its "sending…" copy to the saved one. */
   requestId: z.string().optional(),
+  shares: z.array(MessageShare).optional(),
   step: Step.optional(),
 });
 export type Message = z.infer<typeof Message>;
@@ -245,6 +262,7 @@ export const QueuedMessage = z.object({
   id: z.string(),
   text: z.string(),
   requestId: z.string().optional(),
+  shares: z.array(MessageShare).optional(),
 });
 export type QueuedMessage = z.infer<typeof QueuedMessage>;
 
@@ -302,20 +320,6 @@ export const DecideApprovalRequest = z.object({
   note: z.string().trim().max(MAX_NOTE_LENGTH).optional(),
 });
 export type DecideApprovalRequest = z.infer<typeof DecideApprovalRequest>;
-
-// ---------- folder grant ----------
-
-export const GrantFolderRequest = z.object({
-  /** A folder on your Mac, e.g. /Users/you/Receipts. */
-  path: z.string().trim().min(1).max(4096),
-});
-export type GrantFolderRequest = z.infer<typeof GrantFolderRequest>;
-
-export type GrantFolderResponse = {
-  folder: Folder;
-  /** The sandbox is already running: it sees the folder after its next fresh start. */
-  pendingRestart: boolean;
-};
 
 // ---------- sandbox ----------
 

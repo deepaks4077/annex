@@ -25,6 +25,7 @@ export {
   type OpenRouterModel,
 } from './openrouter.ts';
 export {
+  shareNote,
   describeInstructionsChange,
   renderInstructions,
   type InstructionsInput,

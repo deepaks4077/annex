@@ -7,7 +7,7 @@ import type {
   MacSearch,
 } from '@alexagent/protocol';
 import { ApiFailure } from '../../api.ts';
-import { relativeTime } from '../../shared/format.ts';
+import { formatSize, relativeTime } from '../../shared/format.ts';
 import { macAccessDenied, macFiles } from '../../state/mac-files.ts';
 import { ShareIcon } from './ShareIcon.tsx';
 
@@ -439,11 +439,4 @@ function ShareRow({
       )}
     </li>
   );
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1000) return `${bytes} B`;
-  const unit = bytes >= 1e9 ? 'GB' : bytes >= 1e6 ? 'MB' : 'KB';
-  const size = bytes / (unit === 'GB' ? 1e9 : unit === 'MB' ? 1e6 : 1e3);
-  return `${size.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
 }

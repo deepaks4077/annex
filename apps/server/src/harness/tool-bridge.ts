@@ -321,7 +321,7 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
             const args = isBash ? { ...(rawArgs as object), timeout: seconds } : rawArgs;
             const env = new SandboxExecutionEnv(box, {
               agentId: deps.agentOf?.(conversationId) ?? conversationId,
-              cwd: deps.workdirOf?.(conversationId) ?? '/work',
+              cwd: deps.workdirOf?.(conversationId) ?? '/home/alex',
             });
             try {
               // a PDF (by its content) is read here; anything else by Pi.
