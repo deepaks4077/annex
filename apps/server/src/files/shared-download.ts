@@ -2,9 +2,10 @@ import { NotFound, ShareRefused } from '../conversations/errors.ts';
 import {
   MAX_DOWNLOAD_BYTES,
   type ExecBytesResult,
+  type ExecExit,
   type SandboxHandle,
 } from '../tools/sandbox/contract.ts';
-import { DOWNLOAD_MISSING, DOWNLOAD_SHARED, DOWNLOAD_TOO_BIG, ISOLATED } from './shared-guest.ts';
+import { downloadArgv, DOWNLOAD_MISSING, DOWNLOAD_TOO_BIG } from './shared-guest.ts';
 import type { SnapshotEntry } from './shared-snapshot.ts';
 import { limitFileStream } from './zip/index.ts';
 
@@ -20,12 +21,24 @@ const MISSING = 'This item is no longer in Shared.';
 
 export type SharedDownload = { body: ReadableStream<Uint8Array>; filename: string };
 
-async function checkExit(result: ExecBytesResult): Promise<void> {
+export class SharedDownloadFailed extends Error {}
+
+type LogFailure = (exit: ExecExit, stderr: string) => void;
+
+async function checkExit(result: ExecBytesResult, logFailure?: LogFailure): Promise<void> {
   const exit = await result.exited;
   if (exit.code === 0 && !exit.signal) return;
   if (exit.code === DOWNLOAD_TOO_BIG) throw new ShareRefused(TOO_BIG);
   if (exit.code === DOWNLOAD_MISSING) throw new NotFound(MISSING);
-  throw new Error('The download stopped before finishing.');
+  if (logFailure && exit.signal !== 'aborted') {
+    const stderr = await result.stderr.catch(() => '');
+    logFailure(exit, stderr.trim().slice(-2000));
+  }
+  throw new SharedDownloadFailed(
+    exit.code === 127
+      ? "Alex's computer couldn't start the download."
+      : 'The download stopped before finishing.',
+  );
 }
 
 export async function startDownload(
@@ -33,23 +46,13 @@ export async function startDownload(
   entry: SnapshotEntry,
   zip: ZipConverter,
   requestSignal: AbortSignal,
+  logFailure?: LogFailure,
 ): Promise<SharedDownload> {
   if (entry.size > MAX_DOWNLOAD_BYTES) throw new ShareRefused(TOO_BIG);
   const abort = new AbortController();
   const signal = AbortSignal.any([requestSignal, abort.signal]);
   const result = handle.execBytes({
-    argv: [
-      ...ISOLATED,
-      '/usr/bin/python3',
-      '-I',
-      '-S',
-      '-c',
-      DOWNLOAD_SHARED,
-      entry.rawName,
-      entry.kind,
-      String(MAX_DOWNLOAD_BYTES),
-      String(MAX_DOWNLOAD_ENTRIES),
-    ],
+    argv: downloadArgv(entry.rawName, entry.kind, MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_ENTRIES),
     timeoutMs: DOWNLOAD_TIMEOUT_MS,
     signal,
   });
@@ -61,7 +64,7 @@ export async function startDownload(
     // The guest checks for links and limits before writing. Wait for that check before sending HTTP
     // headers, including for empty regular files. Keep at most the first chunk here.
     let next: Awaited<ReturnType<typeof source.read>> | undefined = await source.read();
-    if (next.done) await checkExit(result);
+    if (next.done) await checkExit(result, logFailure);
     const checked = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
@@ -69,7 +72,7 @@ export async function startDownload(
             const chunk = next ?? (await source.read());
             next = undefined;
             if (chunk.done) {
-              await checkExit(result);
+              await checkExit(result, logFailure);
               source.releaseLock();
               controller.close();
             } else {

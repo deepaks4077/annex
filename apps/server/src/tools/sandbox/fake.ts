@@ -38,6 +38,7 @@ import {
   type SandboxStatus,
 } from './contract.ts';
 import {
+  missingGuestProgram,
   noteSharedWrite,
   preserveSharedNameBytes,
   removeDiskTree,
@@ -292,6 +293,8 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
   const guestFreeBytes = options.guestFreeBytes ?? 8 * GIB;
   const commands: Record<string, FakeCommand> = { ...BUILTINS, ...options.commands };
   if (!('bash' in commands)) commands.bash = fakeBash(commands);
+  if (!('/bin/bash' in commands)) commands['/bin/bash'] = commands.bash;
+  if (!('/usr/bin/bash' in commands)) commands['/usr/bin/bash'] = commands.bash;
   if (!('sh' in commands)) commands.sh = fakeBash(commands, 'sh');
   const forbidden = [
     ...(options.forbiddenMounts ?? DEFAULT_FORBIDDEN),
@@ -548,6 +551,13 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
         yield { type: 'exit', code: null, signal: aborted };
         return;
       }
+      const missing = missingGuestProgram(req.argv, 'text');
+      if (missing) {
+        yield { type: 'stderr', data: missing };
+        finished = true;
+        yield { type: 'exit', code: 127 };
+        return;
+      }
       const [name, ...args] = req.argv;
       const cmd = name === undefined ? undefined : commands[name];
       let exitCode = 0;
@@ -634,8 +644,12 @@ export function createFakeSandboxManager(options: FakeSandboxOptions = {}): Fake
       try {
         if (!step.reason()) {
           const [name, ...args] = req.argv;
-          const sharedExit = runSharedBytes(req.argv, box, send);
-          if (sharedExit !== undefined) {
+          const missing = missingGuestProgram(req.argv, 'bytes');
+          const sharedExit = missing ? undefined : runSharedBytes(req.argv, box, send);
+          if (missing) {
+            code = 127;
+            stderr = missing;
+          } else if (sharedExit !== undefined) {
             code = sharedExit;
           } else if (name !== 'cat') {
             code = 127;

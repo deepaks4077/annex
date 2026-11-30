@@ -9,7 +9,7 @@ export const DOWNLOAD_TOO_BIG = 45;
 const COPY_TIMEOUT_MS = 30 * 60_000;
 const SYSTEM_PATH = '/usr/bin:/bin';
 // Binary exec has no cwd or env options. The guest's env sets both before the command starts.
-export const ISOLATED = ['/usr/bin/env', '-i', '-C', '/', `PATH=${SYSTEM_PATH}`] as const;
+const ISOLATED = ['/usr/bin/env', '-i', '-C', '/', `PATH=${SYSTEM_PATH}`] as const;
 
 // Work from the verified directory itself, so a replacement of its name doesn't redirect a command.
 const ENTER_SHARED = `
@@ -51,12 +51,16 @@ if [ -n "$3" ] && [ "$(stat -c '%d:%i' -- "./$2" 2>/dev/null)" = "$3" ]; then
 fi
 `;
 
-export const LIST_SHARED =
+const LIST_SHARED =
   ENTER_SHARED +
   `
 find . -mindepth 1 -maxdepth 1 \\( -type d -o \\( -type f -links 1 \\) \\) \\
   ! -name '.annex-in-*' -printf '%y\\t%s\\t%T@\\t%f\\0'
 `;
+
+export function listArgv(): string[] {
+  return [...ISOLATED, '/bin/sh', '-c', LIST_SHARED, 'annex-share-list'];
+}
 
 export async function runCopyCommand(
   handle: SandboxHandle,
@@ -168,3 +172,24 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.GNU_FORMA
             with os.fdopen(os.dup(item), 'rb') as source:
                 archive.addfile(entry, source)
 `;
+
+export function downloadArgv(
+  rawNameBase64: string,
+  kind: 'file' | 'folder',
+  maxBytes: number,
+  maxEntries: number,
+): string[] {
+  return [
+    ...ISOLATED,
+    // The pinned python:3.12-slim image installs Python under /usr/local.
+    '/usr/local/bin/python3',
+    '-I',
+    '-S',
+    '-c',
+    DOWNLOAD_SHARED,
+    rawNameBase64,
+    kind,
+    String(maxBytes),
+    String(maxEntries),
+  ];
+}

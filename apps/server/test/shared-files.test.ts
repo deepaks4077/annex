@@ -11,11 +11,19 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { SharedListing } from '@alexagent/protocol';
+import { createAlexAgent } from '../src/app.ts';
 import { DOWNLOAD_MISSING, DOWNLOAD_TOO_BIG, SHARED_DIR } from '../src/files/shared-guest.ts';
 import { MAX_DOWNLOAD_BYTES, type AgentId } from '../src/tools/sandbox/contract.ts';
 import { DEFAULT_NEEDS } from '../src/tools/types.ts';
 import { binary, byteChunks, sharingSandbox } from './fakes/shared-sandbox.ts';
-import { isAssistantItem, stagingDirFor, startAgent, tempDir, type TestAgent } from './helpers.ts';
+import {
+  isAssistantItem,
+  stagingDirFor,
+  startAgent,
+  tempDir,
+  testConfig,
+  type TestAgent,
+} from './helpers.ts';
 import { liveStep } from './tool-helpers.ts';
 
 let agent: TestAgent | undefined;
@@ -237,7 +245,7 @@ test('step end records output names as bytes and reset empties the cached list',
       '-C',
       '/',
       'PATH=/usr/bin:/bin',
-      '/usr/bin/python3',
+      '/usr/local/bin/python3',
       '-I',
       '-S',
       '-c',
@@ -267,6 +275,50 @@ test('download rejects traversal, live links, oversized files and oversized fold
     const refused = await download(a, id, name);
     expect(refused.status).toBe(400);
     expect(await refused.text()).toContain('too big');
+  }
+});
+
+test('a missing download interpreter is logged without exposing guest stderr to the browser', async () => {
+  const config = testConfig(tempDir());
+  const fake = sharingSandbox();
+  const failures: unknown[] = [];
+  const app = await createAlexAgent(
+    config,
+    (message, details) => {
+      if (message === 'Shared download command failed') failures.push(details);
+    },
+    fake.parts,
+  );
+  try {
+    await app.boot();
+    const { id } = app.service.create();
+    const folder = join(tempDir(), 'Output');
+    mkdirSync(folder);
+    await app.service.send(id, {
+      requestId: crypto.randomUUID(),
+      content: '',
+      shares: [{ path: file('Report.txt') }, { path: folder }],
+    });
+    const stderr = '/usr/bin/env: /usr/local/bin/python3: No such file or directory';
+    fake.history.download = () => ({
+      ...binary(byteChunks(), 127),
+      stderr: Promise.resolve(stderr + '\n'),
+    });
+    for (const name of ['Report.txt', 'Output']) {
+      const response = await app.app.request(`${baseOf(id)}/shared/download?name=${name}`, {
+        headers: { host: `127.0.0.1:${config.port}` },
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({
+        error: { code: 'internal', message: "Alex's computer couldn't start the download." },
+      });
+    }
+    expect(failures).toEqual([
+      { conversationId: id, exitCode: 127, signal: undefined, stderr },
+      { conversationId: id, exitCode: 127, signal: undefined, stderr },
+    ]);
+  } finally {
+    await app.close({ drainMs: 0 });
   }
 });
 

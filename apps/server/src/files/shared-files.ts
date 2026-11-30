@@ -17,8 +17,7 @@ import {
   COPY_IN,
   HIDDEN_PREFIX,
   INCOMING_DIR,
-  ISOLATED,
-  LIST_SHARED,
+  listArgv,
   MOVE_IN,
   NO_SPACE,
   REMOVE_IN,
@@ -274,7 +273,7 @@ export class SharedFiles {
     this.snapshotVersions.set(id, version);
     try {
       const result = handle.execBytes({
-        argv: [...ISOLATED, '/bin/sh', '-c', LIST_SHARED, 'annex-share-list'],
+        argv: listArgv(),
         timeoutMs: SNAPSHOT_TIMEOUT_MS,
       });
       const [entries, exit] = await Promise.all([
@@ -328,7 +327,14 @@ export class SharedFiles {
       throw new NotFound('This item is no longer in Shared.');
     const handle = await this.ensureRunning(id, agent, false);
     signal.throwIfAborted();
-    const download = await startDownload(handle, entry, this.d.zip, signal);
+    const download = await startDownload(handle, entry, this.d.zip, signal, (exit, stderr) => {
+      this.d.log?.('Shared download command failed', {
+        conversationId: id,
+        exitCode: exit.code,
+        signal: exit.signal,
+        stderr,
+      });
+    });
     this.d.sandboxes.noteUse(agent, this.d.now?.() ?? Date.now());
     return download;
   }

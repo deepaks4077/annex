@@ -11,8 +11,25 @@ const INCOMING = '/work/.in/';
 const HIDDEN = '.annex-in-';
 const PATH = '/usr/bin:/bin';
 const ISOLATED = ['/usr/bin/env', '-i', '-C', '/', `PATH=${PATH}`];
+// The explicit program paths the fake recognizes mirror the pinned guest image (tools/sandbox/image.ts).
+const GUEST_PROGRAM_PATHS = new Set([
+  '/bin/sh',
+  '/bin/bash',
+  '/usr/bin/bash',
+  '/usr/bin/env',
+  '/usr/local/bin/python3',
+]);
 const BLOCK = 512;
 const RAW_NAME_BYTE = /[\uDC80-\uDCFF]/u;
+
+const hasIsolatedEnv = (argv: string[]) => ISOLATED.every((arg, index) => arg === argv[index]);
+
+export function missingGuestProgram(argv: string[], mode: 'text' | 'bytes') {
+  const program = argv[mode === 'bytes' && hasIsolatedEnv(argv) ? ISOLATED.length : 0];
+  if (program?.includes('/') && !GUEST_PROGRAM_PATHS.has(program)) {
+    return `${program}: No such file or directory\n`;
+  }
+}
 
 interface SharedMetadata {
   inode: number;
@@ -341,7 +358,7 @@ export function runSharedBytes(
   disk: Disk,
   send: (bytes: Uint8Array) => void,
 ): number | undefined {
-  if (!ISOLATED.every((arg, index) => arg === argv[index])) return;
+  if (!hasIsolatedEnv(argv)) return;
   const tail = argv.slice(ISOLATED.length);
   const [command, ...args] = tail;
   if (
@@ -354,7 +371,7 @@ export function runSharedBytes(
 
   const [isolated, noSite, inline, , encoded = '', kind, maxBytes = '', maxEntries = ''] = args;
   if (
-    command !== '/usr/bin/python3' ||
+    command !== '/usr/local/bin/python3' ||
     args.length !== 8 ||
     isolated !== '-I' ||
     noSite !== '-S' ||

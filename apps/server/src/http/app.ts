@@ -32,6 +32,7 @@ import {
   type LaunchAuth,
 } from './auth.ts';
 import { Conflict, NotFound, type ConversationService } from '../conversations/service.ts';
+import { SharedDownloadFailed } from '../files/shared-download.ts';
 import type { SharedFiles } from '../files/shared-files.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
 import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
@@ -169,6 +170,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
     if (error instanceof BudgetExceeded)
       return fail(429, 'budget_exceeded', error.message, error.totals);
     if (error instanceof ConversationBroken) return fail(503, 'cant_open', error.message);
+    if (error instanceof SharedDownloadFailed) return fail(500, 'internal', error.message);
     console.error(redactedJson({ error: String(error) }));
     return fail(500, 'internal', 'Something went wrong');
   });

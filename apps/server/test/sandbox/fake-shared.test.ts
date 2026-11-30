@@ -3,6 +3,7 @@ import { rejects } from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { downloadArgv, listArgv } from '../../src/files/shared-guest.ts';
 import {
   asAgentId,
   type ExecBytesResult,
@@ -16,7 +17,6 @@ import {
 
 const agent = asAgentId('fake-shared');
 const handover = '/work/.in';
-const isolated = ['/usr/bin/env', '-i', '-C', '/', 'PATH=/usr/bin:/bin'];
 const script = 'ignored guest script';
 const timeoutMs = 5_000;
 const managers: FakeSandboxManager[] = [];
@@ -64,12 +64,7 @@ async function readOutput({ stdout, exited }: ExecBytesResult) {
 }
 
 function list(handle: SandboxHandle) {
-  return readOutput(
-    handle.execBytes({
-      argv: [...isolated, '/bin/sh', '-c', script, 'annex-share-list'],
-      timeoutMs,
-    }),
-  );
+  return readOutput(handle.execBytes({ argv: listArgv(), timeoutMs }));
 }
 
 function download(
@@ -81,18 +76,7 @@ function download(
 ) {
   return readOutput(
     handle.execBytes({
-      argv: [
-        ...isolated,
-        '/usr/bin/python3',
-        '-I',
-        '-S',
-        '-c',
-        script,
-        Buffer.from(name).toString('base64'),
-        kind,
-        String(maxBytes),
-        String(maxEntries),
-      ],
+      argv: downloadArgv(Buffer.from(name).toString('base64'), kind, maxBytes, maxEntries),
       timeoutMs,
     }),
   );
@@ -186,6 +170,40 @@ test('downloads regular files or returns a refusal before stdout', async () => {
   });
 });
 
+test('refuses Shared downloads with the old Python path', async () => {
+  const { handle } = await setup();
+  await handle.writeFile('shared/report.txt', Uint8Array.of(42));
+  const argv = downloadArgv(Buffer.from('report.txt').toString('base64'), 'file', 100, 1).map(
+    (arg) => (arg === '/usr/local/bin/python3' ? '/usr/bin/python3' : arg),
+  );
+  expect(argv).toContain('/usr/bin/python3');
+  const result = handle.execBytes({ argv, timeoutMs });
+  expect(await readOutput(result)).toEqual({ code: 127, bytes: Buffer.alloc(0) });
+  expect(await result.stderr).toBe('/usr/bin/python3: No such file or directory\n');
+});
+
+test('refuses a text exec with a shell path missing from the guest', async () => {
+  const { handle } = await setup();
+  const events = [];
+  for await (const event of handle.exec({ argv: ['/usr/local/bin/sh', '-c', 'true'], timeoutMs }))
+    events.push(event);
+  expect(events).toEqual([
+    { type: 'stderr', data: '/usr/local/bin/sh: No such file or directory\n' },
+    { type: 'exit', code: 127 },
+  ]);
+});
+
+test.each(['/bin/bash', '/usr/bin/bash'])('runs fake Bash through %s', async (path) => {
+  const { handle } = await setup();
+  const events = [];
+  for await (const event of handle.exec({ argv: [path, '-c', 'echo ok'], timeoutMs }))
+    events.push(event);
+  expect(events).toEqual([
+    { type: 'stdout', data: 'ok\n' },
+    { type: 'exit', code: 0 },
+  ]);
+});
+
 function readTar(tar: Buffer) {
   const entries = [];
   let longName: string | undefined;
@@ -277,11 +295,7 @@ test('leaves binary cat and unrecognized command behavior in place', async () =>
     code: 0,
     bytes: Buffer.of(42),
   });
-  expect(
-    await readOutput(
-      handle.execBytes({ argv: ['/bin/sh', '-c', script, 'annex-share-list'], timeoutMs }),
-    ),
-  ).toEqual({
+  expect(await readOutput(handle.execBytes({ argv: listArgv().slice(5), timeoutMs }))).toEqual({
     code: 127,
     bytes: Buffer.alloc(0),
   });
