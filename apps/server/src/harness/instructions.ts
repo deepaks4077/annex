@@ -54,6 +54,19 @@ export function shareNote(shares: readonly MessageShare[]): string | undefined {
   return `The person shared: ${paths.join(', ')}.`;
 }
 
+/** Current format and the guest-relative format stored before b5050021. */
+export const shareNoteRenderers = [
+  shareNote,
+  (shares: readonly MessageShare[]): string | undefined => {
+    if (!shares.length) return;
+    const paths = shares.map(
+      ({ name, kind }) =>
+        `\`~/shared/${name}\`${kind === 'folder' ? ' (a copy of their folder)' : ''}`,
+    );
+    return `The person shared: ${paths.join(', ')}.`;
+  },
+] as const;
+
 export function renderInstructions(input: InstructionsInput): string {
   const has = (tool: string) => input.tools.includes(tool);
   const webSearch = input.webSearch && has('web_search');

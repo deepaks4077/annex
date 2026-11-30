@@ -16,6 +16,7 @@ import {
   type Provider,
 } from '@earendil-works/pi-ai/models';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
+import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 import type { AssistantMessage, Context, Message } from '@earendil-works/pi-ai';
 import {
   fauxAssistantMessage,
@@ -24,6 +25,7 @@ import {
   type FauxProviderHandle,
   type FauxResponseFactory,
 } from '@earendil-works/pi-ai/providers/faux';
+import { memoryFreeContent } from './memory-hook.ts';
 
 export type ModelRef = { provider: string; modelId: string };
 
@@ -146,9 +148,10 @@ function attemptFor(context: Context): number {
 
 function userText(m: Message | undefined): string {
   if (m?.role !== 'user') return '';
-  return typeof m.content === 'string'
-    ? m.content
-    : m.content.map((p) => (p.type === 'text' ? p.text : '')).join('');
+  const content = memoryFreeContent(m);
+  return typeof content === 'string'
+    ? content
+    : content.map((p) => (p.type === 'text' ? p.text : '')).join('');
 }
 
 /** `hang`: never answers until the request is cancelled, then reports it as stopped. */
@@ -171,9 +174,12 @@ function keepScripted(faux: FauxProviderHandle): void {
     // Pi's request to summarize older messages: one user message, its transcript.
     const summary = users.length === 1 ? scriptedSummary(userText(input)) : undefined;
     if (summary !== undefined) return fauxAssistantMessage(summary);
-    const parts = input?.role === 'user' && Array.isArray(input.content) ? input.content : [];
+    const content = input ? memoryFreeContent(input) : undefined;
+    const parts = Array.isArray(content) ? content : [];
     const first = parts[0];
-    const share = first?.type === 'text' && first.text.startsWith('The person shared: `~/shared/');
+    const share =
+      first?.type === 'text' &&
+      /^The person shared: `(?:\/home\/alex\/|~\/)shared\//.test(first.text);
     const text = share
       ? parts
           .slice(1)
@@ -209,6 +215,11 @@ function keepScripted(faux: FauxProviderHandle): void {
       return fauxAssistantMessage(fauxToolCall('bash', { command: 'ls' }), {
         stopReason: 'toolUse',
       });
+    if (
+      text.trim() === 'web-page' &&
+      getCurrentTools(context.messages).some((tool) => tool.name === 'web_page')
+    )
+      return fauxAssistantMessage(fauxToolCall('web_page', {}), { stopReason: 'toolUse' });
     const call = toolCommand(text);
     if (call)
       return fauxAssistantMessage(fauxToolCall(call.name, call.args), { stopReason: 'toolUse' });

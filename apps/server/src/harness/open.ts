@@ -19,6 +19,8 @@ import {
   type ExtraReserve,
   type SummaryFailure,
 } from './compaction.ts';
+import { createMemoryHook, type MemoryReportCode } from './memory-hook.ts';
+import type { MemoryPort } from './memory-port.ts';
 import {
   COMPACTION_ENTRY_KIND,
   projectView,
@@ -31,6 +33,7 @@ import { toolExtension, type ToolBridgeDeps } from './tool-bridge.ts';
 const ctx = BACKGROUND_CONTEXT;
 
 export type RunState = { running: boolean; queued: number; lastText: string | null };
+type HarnessReport = Report | { kind: MemoryReportCode };
 
 /**
  * a summary was placed in the record (`compacted`), or one
@@ -84,7 +87,8 @@ export type OpenOptions = {
   retryBaseDelayMs?: number;
   /** The tools this conversation may use, behind the permission check. None if absent. */
   tools?: ToolBridgeDeps;
-  onReport?: (report: Report) => void;
+  onReport?: (report: HarnessReport) => void;
+  memory?: MemoryPort;
   /** The agent's instructions (harness/instructions.ts). */
   instructions?: string;
   sharesFor?: (requestId: string) => MessageShare[];
@@ -97,6 +101,15 @@ export type OpenOptions = {
 export async function openConversationHarness(opts: OpenOptions): Promise<ConversationHarness> {
   const registry = createRegistry();
   if (opts.tools) registry.install(toolExtension(opts.conversationId, opts.tools));
+  const memory = opts.memory
+    ? createMemoryHook({
+        conversationId: opts.conversationId,
+        memory: opts.memory,
+        ...(opts.sharesFor ? { sharesFor: opts.sharesFor } : {}),
+        onReport: (kind) => opts.onReport?.({ kind }),
+      })
+    : undefined;
+  if (memory) registry.install(memory.extension);
   // never open Pi files read-only on Bun.
   const storage = await openNodeSqliteStorage(opts.storagePath);
   // Q5, D-HA5: 5 retries, each wait twice the last (2 s first: about a minute in all).
@@ -227,6 +240,7 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
     )
       return;
     state = next;
+    if (!state.running && state.queued === 0) memory?.clearFrozen();
     for (const cb of runListeners) cb(state);
   };
   handle.start((call) => {
@@ -320,6 +334,7 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
       runListeners.clear();
       compactionListeners.clear();
       await harness.close(ctx);
+      memory?.clearFrozen();
     },
   };
 }

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { MessageShare, ModelId } from '@alexagent/protocol';
 import type { Models } from '@earendil-works/pi-ai/models';
 import type { ExtraReserve } from './compaction.ts';
+import type { MemoryPort } from './memory-port.ts';
 import {
   openConversationHarness,
   type ConversationHarness,
@@ -48,6 +49,7 @@ export type PoolDeps = {
   /** `compaction.roomCap`, lowered by `ALEXAGENT_COMPACTION_ROOM_CAP`. */
   compactionRoomCap?: number;
   compactionExtraReserve?: ExtraReserve;
+  memory?: MemoryPort;
   tools?: ToolBridgeDeps;
   /** The agent's instructions for a conversation, from its current state. */
   instructionsOf?: (conversationId: string) => string;
@@ -96,6 +98,7 @@ export class HarnessPool {
           models: this.deps.models,
           model,
           ...(this.deps.onReport ? { onReport: this.deps.onReport } : {}),
+          ...(this.deps.memory ? { memory: this.deps.memory } : {}),
           ...(sharesFor
             ? { sharesFor: (requestId: string) => sharesFor(conversationId, requestId) }
             : {}),
