@@ -25,7 +25,7 @@ import {
 } from './harness/index.ts';
 import { LaunchAuth } from './http/auth.ts';
 import { migrateMemory } from './memory/migrate.ts';
-import { createMemoryStub } from './memory/stub.ts';
+import { createMemoryService } from './memory/service.ts';
 import {
   bunKeychain,
   KeyStore,
@@ -292,7 +292,7 @@ export async function createAlexAgent(
   const now = overrides.now;
   const clock = now ? () => now().getTime() : undefined;
   const memoryNow = now ?? (() => new Date());
-  const memory = createMemoryStub({
+  const memory = createMemoryService({
     db,
     limits: 'memoryLimits' in config ? config.memoryLimits : undefined,
     settings: () => ({

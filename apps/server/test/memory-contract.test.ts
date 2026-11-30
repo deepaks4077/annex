@@ -158,7 +158,13 @@ test('app.sqlite migration adds the memory schema and preserves its metadata rev
     tableNames.filter((name) => /^(memories|memory_|conversation_memory|topics)/.test(name)),
   ).toEqual(tables);
   for (const [table, key] of Object.entries(primaryKeys)) {
-    if (table !== 'memory_meta')
+    if (table === 'topics') {
+      expect(reopened.db.query('SELECT id, reserved FROM topics ORDER BY sort').all()).toEqual(
+        ['personal', 'family', 'work', 'home', 'health', 'money', 'interests', 'preferences'].map(
+          (id) => ({ id, reserved: 1 }),
+        ),
+      );
+    } else if (table !== 'memory_meta')
       expect(reopened.db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
     const columns = reopened.db
       .query<{ name: string }, [string]>(
@@ -454,23 +460,26 @@ test('the Memory sweep runs at boot, every minute, and stops on close', async ()
   }
 });
 
-test('the Memory stub refuses edits and emits no changes', async () => {
+test('page edits emit list changes and wave 2 operations are refused', async () => {
   const { memory } = await openAgent(tempDir());
   const conversationListener = mock(() => undefined);
   const listListener = mock(() => undefined);
   const stopConversation = memory.subscribe('conversation', conversationListener);
   const stopList = memory.onChange(listListener);
-  expect(memory.apply({ kind: 'add', text: 'An example', topics: ['personal'] })).toEqual({
-    refused: 'memory_off',
+  expect(memory.apply({ kind: 'add', text: 'An example', topics: ['personal'] })).toMatchObject({
+    ok: true,
+    item: { text: 'An example' },
   });
+  expect(listListener).toHaveBeenCalledTimes(1);
+  expect(listListener).toHaveBeenCalledWith(memory.view());
   expect(memory.undo('undo')).toEqual({ refused: 'memory_off' });
   expect(memory.decide('conversation', 'card', { revision: 1, accept: true })).toEqual({
     refused: 'memory_off',
   });
   expect(memory.forgetAll('forget')).toBeUndefined();
-  expect(memory.topics()).toEqual([]);
   expect(conversationListener).not.toHaveBeenCalled();
-  expect(listListener).not.toHaveBeenCalled();
+  expect(listListener).toHaveBeenCalledTimes(2);
+  expect(listListener).toHaveBeenLastCalledWith({ revision: 2, items: [] });
   stopConversation();
   stopList();
 });

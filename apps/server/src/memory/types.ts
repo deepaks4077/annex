@@ -46,6 +46,7 @@ export type MemoryPersonApi = {
   forgetAll(confirm: 'forget'): void;
   view(): MemoryView;
   topics(): Topic[];
+  usage(): { tokens: number; limitTokens: number };
   conversationState(conversationId: string): { cards: MemoryCard[]; lines: MemoryLine[] };
   subscribe(
     conversationId: string,
