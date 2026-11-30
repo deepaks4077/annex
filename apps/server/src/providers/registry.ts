@@ -91,6 +91,10 @@ export class ProviderRegistry {
     return this.list?.models.find((m) => m.slug === model);
   }
 
+  contextWindow(id: ModelId): number | undefined {
+    return this.info(id)?.contextWindow;
+  }
+
   /** Whether a conversation may use `id` now. */
   isOffered(id: ModelId): boolean {
     if (!this.hasKey()) return this.allowScriptedModels && isScriptedModel(id);

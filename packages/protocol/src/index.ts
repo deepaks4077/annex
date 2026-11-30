@@ -3,14 +3,16 @@
  * Both sides import only this package; neither sees the other's internals or Pi Durable's types.
  */
 import { z } from 'zod';
+import { MemoryCard, MemoryCount, MemoryLine } from './memory.ts';
 
 /**
  * 5: build step 4 (budget, settings). 6: the `sandbox` event, `snapshot.sandbox`, and the sandbox pause
  * route (build step 5). 8: release (`"<provider>/<model>"` model ids, stored settings, keys, setup).
  * 9: removed conversation Finish, Apply and undo points.
  * 10: files and folders shared on send replace the conversation's folder grant.
+ * 11: memory cards and lines in conversation events, and the memory count in list events.
  */
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 11;
 
 // ---------- models ----------
 
@@ -380,12 +382,16 @@ export const ConversationEvent = z.discriminatedUnion('type', [
     pendingApprovals: z.array(Approval),
     /** The sandbox, or null before the agent's first step. */
     sandbox: SandboxView.nullable(),
+    memoryCards: z.array(MemoryCard),
+    memoryLines: z.array(MemoryLine),
   }),
   z.object({ type: z.literal('item'), item: Message }),
   /** The sandbox changed (sent from the SandboxManager's `onStatusChange`). */
   z.object({ type: z.literal('sandbox'), sandbox: SandboxView }),
   /** An approval was created or changed. */
   z.object({ type: z.literal('approval'), approval: Approval }),
+  z.object({ type: z.literal('memory.card'), card: MemoryCard }),
+  z.object({ type: z.literal('memory.line'), line: MemoryLine }),
   z.object({ type: z.literal('live'), live: LiveState, queued: z.array(QueuedMessage) }),
   z.object({ type: z.literal('conversation'), conversation: ConversationSummary }),
   z.object({ type: z.literal('deleted') }),
@@ -394,11 +400,18 @@ export type ConversationEvent = z.infer<typeof ConversationEvent>;
 
 /** Events on GET /api/events (the conversation list) */
 export const ListEvent = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('snapshot'), conversations: z.array(ConversationSummary) }),
+  z.object({
+    type: z.literal('snapshot'),
+    conversations: z.array(ConversationSummary),
+    protocolVersion: z.number(),
+    memory: MemoryCount,
+  }),
+  MemoryCount.extend({ type: z.literal('memory') }),
   z.object({ type: z.literal('upsert'), conversation: ConversationSummary }),
   z.object({ type: z.literal('remove'), id: z.string() }),
 ]);
 export type ListEvent = z.infer<typeof ListEvent>;
 
 export { normalizeMathDelimiters, answerPlainText } from './answer-text.ts';
+export * from './memory.ts';
 export * from './release.ts';

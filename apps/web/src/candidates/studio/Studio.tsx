@@ -30,7 +30,7 @@ import { useAccount } from './use-account.ts';
 import { type KeyService, type KeyCard, type SettingsSection } from './account-types.ts';
 import { listStore, settingsStore } from '../../state/stores.ts';
 import { dataRemovalState } from '../../state/data-removal.ts';
-import { SidebarLayout, SidebarToggle } from './SidebarLayout.tsx';
+import { SidebarLayout, SidebarToggle, useSidebarExpanded } from './SidebarLayout.tsx';
 import './studio.css';
 import { StudioThread } from './StudioThread.tsx';
 import {
@@ -45,6 +45,21 @@ import { setupGate, useSetupGate } from '../../setup/gate.ts';
 import { needsProvider, SetupBanners } from '../../setup/Banners.tsx';
 import type { SetupState } from '../../setup/contract.ts';
 import './account.css';
+
+function ReloadNotice({ className = 'st-banner' }: { className?: string }) {
+  return (
+    <div className={className}>
+      Annex was updated.{' '}
+      <button className="st-ghost st-sm" onClick={() => window.location.reload()}>
+        Reload
+      </button>
+    </div>
+  );
+}
+
+function ListReloadNoticeWhenSidebarClosed() {
+  return useSidebarExpanded() ? null : <ReloadNotice />;
+}
 
 export function Studio() {
   const list = useConversationList();
@@ -276,11 +291,16 @@ export function Studio() {
               }}
             />
           </div>
-          {!list.online && list.ready && <div className="st-offline">Reconnecting…</div>}
+          {list.outdated ? (
+            <ReloadNotice className="st-offline" />
+          ) : !list.online && list.ready ? (
+            <div className="st-offline">Reconnecting…</div>
+          ) : null}
         </>
       )}
     >
       <main className="st-main">
+        {list.outdated && <ListReloadNoticeWhenSidebarClosed />}
         {screen?.kind === 'privacy' ? (
           <PrivacyScreen
             onDone={() => {
@@ -363,6 +383,7 @@ export function Studio() {
           <Chat
             key={current.id}
             c={current}
+            listOutdated={list.outdated}
             theme={resolvedTheme}
             onTheme={chooseTheme}
             onNew={() => void newConversation()}
@@ -546,6 +567,7 @@ function Welcome({
 
 function Chat({
   c,
+  listOutdated,
   theme,
   onTheme,
   onNew,
@@ -558,6 +580,7 @@ function Chat({
   onModels,
 }: {
   c: ConversationSummary;
+  listOutdated: boolean;
   theme: 'light' | 'dark';
   onTheme: (theme: PaperTheme) => void;
   onNew: () => void;
@@ -696,14 +719,7 @@ function Chat({
       {state.connection === 'reconnecting' && (
         <div className="st-banner">Reconnecting… your conversation is safe.</div>
       )}
-      {state.connection === 'outdated' && (
-        <div className="st-banner">
-          Annex was updated.{' '}
-          <button className="st-ghost st-sm" onClick={() => window.location.reload()}>
-            Reload
-          </button>
-        </div>
-      )}
+      {state.connection === 'outdated' && !listOutdated && <ReloadNotice />}
       <div className="st-chat-body">
         <StudioThread
           state={state}

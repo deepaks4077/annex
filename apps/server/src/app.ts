@@ -24,6 +24,8 @@ import {
   HarnessPool,
 } from './harness/index.ts';
 import { LaunchAuth } from './http/auth.ts';
+import { migrateMemory } from './memory/migrate.ts';
+import { createMemoryStub } from './memory/stub.ts';
 import {
   bunKeychain,
   KeyStore,
@@ -36,7 +38,7 @@ import { migrateSettings, SettingsStore } from './settings/store.ts';
 import { SetupService, type Preparer } from './setup/service.ts';
 import { removeLiveData } from './setup/remove-all.ts';
 import type { PlatformProbes } from './tools/sandbox/platform.ts';
-import type { HostToolDefinition } from './tools/types.ts';
+import { defineHostTool, hostToolRegistration, type RegisteredHostTool } from './tools/types.ts';
 import { createWebSearchTool } from './tools/web-search.ts';
 import { createHttpApp } from './http/app.ts';
 import { MacFiles } from './runtime/mac-files.ts';
@@ -70,6 +72,8 @@ export type AlexAgentOverrides = {
   createSandboxManager?: CreateSandboxManager;
   sandboxConfig?: Partial<SandboxManagerConfig>;
   gate?: PermissionGate;
+  /** Additional host tools for tests. */
+  hostTools?: readonly RegisteredHostTool[];
   /** Tests: network presets before the app exposes them. */
   sandboxPolicyOf?(conversationId: string): Pick<InstructionsInput, 'network'>;
   zip?: ZipConverter;
@@ -104,6 +108,8 @@ export async function createAlexAgent(
   log: Log = jsonLog,
   overrides: AlexAgentOverrides = {},
 ) {
+  const additionalHostTools = [...(overrides.hostTools ?? [])];
+  const additionalRegistrations = additionalHostTools.map(hostToolRegistration);
   log(`policy: ${config.policy}`);
   mkdirSync(config.dataDir, { recursive: true });
   const db = openDatabase(join(config.dataDir, 'app.sqlite'));
@@ -115,6 +121,7 @@ export async function createAlexAgent(
   const shares = new Shares(db);
   migrateBudget(db);
   migrateSettings(db);
+  migrateMemory(db);
   const userSettings = new SettingsStore(db, config);
   const auth =
     overrides.auth === true ? new LaunchAuth({ db, secret: config.launchSecret }) : overrides.auth;
@@ -203,22 +210,19 @@ export async function createAlexAgent(
       ? { retryDelayMs: overrides.searchRetryDelayMs }
       : {}),
   });
-  const hostTools: HostToolDefinition<never>[] = [
-    {
-      ...searchTool,
-      run: (
-        args: Parameters<typeof searchTool.run>[0],
-        ctx: Parameters<typeof searchTool.run>[1],
-      ) =>
-        webSearchReady()
-          ? searchTool.run(args, ctx)
-          : Promise.resolve({
-              ok: false,
-              text: WEB_SEARCH_OFF,
-              details: { query: args.query, off: true },
-            }),
-    } as unknown as HostToolDefinition<never>,
-  ];
+  const webSearch = defineHostTool({
+    ...searchTool,
+    run: (args, ctx) =>
+      webSearchReady()
+        ? searchTool.run(args, ctx)
+        : Promise.resolve({
+            ok: false,
+            text: WEB_SEARCH_OFF,
+            details: { query: args.query, off: true },
+          }),
+  });
+  const hostTools = [webSearch, ...additionalHostTools];
+  const hostToolRegistrations = [hostToolRegistration(webSearch), ...additionalRegistrations];
   // everything the instructions depend on, from the conversation's state.
   const toolNames = () => [
     'read',
@@ -277,6 +281,33 @@ export async function createAlexAgent(
   };
   const now = overrides.now;
   const clock = now ? () => now().getTime() : undefined;
+  const memoryNow = now ?? (() => new Date());
+  const memory = createMemoryStub({
+    db,
+    limits: 'memoryLimits' in config ? config.memoryLimits : undefined,
+    settings: () => ({
+      enabled: userSettings.get<boolean>('user.memoryEnabled') ?? true,
+      askFirst: userSettings.get<boolean>('user.memoryAskFirst') ?? true,
+    }),
+    windowOf: (model) => registry.contextWindow(model),
+    defaultModel: () => registry.defaultModel(),
+    modelOf: (id) => service.modelOf(id),
+    titleOf: (id) => service.titleOf(id),
+    isLive: (id) => service.isLive(id),
+    secretPatterns: undefined,
+    now: memoryNow,
+    log,
+  });
+  let memorySweepTimer: ReturnType<typeof setInterval> | undefined;
+  let closing = false;
+  const sweepMemory = () => {
+    if (closing) return;
+    try {
+      memory.sweep(memoryNow());
+    } catch {
+      log('memory_unavailable');
+    }
+  };
   // The pool, the runner and the service need each other; the closures break the cycle.
   const runner = new ToolRunner({
     db,
@@ -315,7 +346,7 @@ export async function createAlexAgent(
     models,
     modelOf: (id) => service.modelOf(id),
     onRunState: (id, s) => {
-      if (!s.running && s.queued === 0) for (const t of hostTools) t.endAnswer?.(id);
+      if (!s.running && s.queued === 0) for (const t of hostToolRegistrations) t.endAnswer?.(id);
       service.onRunState(id, s);
       signals.update(id, {
         working: s.running || s.queued > 0,
@@ -325,6 +356,7 @@ export async function createAlexAgent(
     idleCloseMs: config.idleCloseMs,
     retryBaseDelayMs: config.retryBaseDelayMs,
     compactionRoomCap: config.compactionRoomCap,
+    onReport: ({ kind }) => log('harness report', { kind }),
     instructionsOf: (id) => renderInstructions(instructionsInputOf(id)),
     sharesFor: (id, requestId) => shares.messageShares(id, requestId),
     tools: {
@@ -361,6 +393,7 @@ export async function createAlexAgent(
     sharePolicy: resolveSharePolicy(sharePaths),
     needsApproval: (id) => approvals.hasPending(id),
     onForget: async (id) => {
+      memory.forgetConversation(id);
       approvals.deleteFor(id);
       await sharedFiles.deleteFor(id);
       signals.forget(id);
@@ -393,6 +426,8 @@ export async function createAlexAgent(
   const macFiles = new MacFiles({ ...sharePaths, recentShares: () => shares.recent() });
   const app = createHttpApp({
     service,
+    memory,
+    log,
     pool,
     approvals,
     sharedFiles,
@@ -423,6 +458,7 @@ export async function createAlexAgent(
     app,
     auth,
     service,
+    memory,
     pool,
     runner,
     sandboxes,
@@ -442,6 +478,7 @@ export async function createAlexAgent(
     async boot() {
       // The retired undo points have their own storage, separate from the staging copies.
       await rm(join(config.dataDir, 'checkpoints'), { recursive: true, force: true });
+      sweepMemory();
       const swept = runner.sweepOrphansOnBoot();
       const report = await sandboxes.reconcileOnBoot();
       if (report.broken.length || report.removedOrphans.length)
@@ -453,6 +490,10 @@ export async function createAlexAgent(
       // A decision whose follow-up message a crash cut off gets it now.
       await approvals.resendFollowUps();
       pool.startIdleTimer();
+      if (!closing && memorySweepTimer === undefined) {
+        memorySweepTimer = setInterval(sweepMemory, 60_000);
+        memorySweepTimer.unref();
+      }
       return { swept };
     },
     /**
@@ -461,6 +502,8 @@ export async function createAlexAgent(
      * next start. Last, the SandboxManager pauses the sandboxes (nothing is running by then).
      */
     async close(opts: { drainMs?: number } = {}) {
+      closing = true;
+      clearInterval(memorySweepTimer);
       const drainMs = opts.drainMs ?? 10_000;
       await runner.waitIdle(drainMs);
       await pool.drain();

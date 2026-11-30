@@ -15,6 +15,8 @@ export type AllowedCall = {
   readonly args: unknown;
   /** Set when the call was allowed by your approval (which it has now used up). */
   readonly approvalId?: string;
+  /** Set when ApprovalService handed the person's OK for this call to Memory. */
+  readonly handedTo?: 'memory';
   readonly [allowedBrand]: true;
 };
 
@@ -37,15 +39,26 @@ export interface PermissionGate {
   check(request: PermissionRequest): Promise<PermissionDecision>;
 }
 
+const handedToMemory = new WeakSet<AllowedCall>();
+
+export const isHandedToMemory = (ticket: AllowedCall): boolean => handedToMemory.has(ticket);
+
 /** Only for code in approvals/. */
-export const issueTicket = (r: PermissionRequest, approvalId?: string) =>
-  ({
+export function issueTicket(
+  r: PermissionRequest,
+  { approvalId, handedTo }: { approvalId?: string; handedTo?: 'memory' } = {},
+): AllowedCall {
+  const ticket = Object.freeze({
     conversationId: r.conversationId,
     toolCallId: r.toolCallId,
     tool: r.tool,
     args: r.args,
     ...(approvalId ? { approvalId } : {}),
+    ...(handedTo ? { handedTo } : {}),
   }) as AllowedCall;
+  if (handedTo === 'memory') handedToMemory.add(ticket);
+  return ticket;
+}
 
 /**
  * Test stand-in: allows everything. Never used by the app since build step 2.

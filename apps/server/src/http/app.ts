@@ -36,12 +36,15 @@ import { SharedDownloadFailed } from '../files/shared-download.ts';
 import type { SharedFiles } from '../files/shared-files.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
 import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
+import type { MemoryPersonApi } from '../memory/types.ts';
 import { redactedJson } from '../runtime/log.ts';
 import { MacPermissionDenied, MacPrivateFolder, type MacFiles } from '../runtime/mac-files.ts';
 import { addReleaseRoutes, type ReleaseDeps } from './release-routes.ts';
 
 export type HttpDeps = {
   service: ConversationService;
+  memory: MemoryPersonApi;
+  log?: (code: string) => void;
   pool: HarnessPool;
   approvals: ApprovalService;
   sharedFiles: SharedFiles;
@@ -87,7 +90,7 @@ function allowedLists(port: number, devOrigin: string | undefined) {
 }
 
 export function createHttpApp(deps: HttpDeps): Hono {
-  const { service, pool, approvals, sharedFiles, macFiles, sandbox } = deps;
+  const { service, pool, approvals, sharedFiles, macFiles, sandbox, memory } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
   const { hosts, origins } = allowedLists(deps.port, deps.devOrigin);
   // Browsers share cookies across ports. Use the server port even through the dev proxy.
@@ -295,6 +298,16 @@ export function createHttpApp(deps: HttpDeps): Hono {
 
   // ----- live updates -----
 
+  // A memory error can include private text. Keep the stream open with empty memory state.
+  function readMemory<T>(read: () => T): T | undefined {
+    try {
+      return read();
+    } catch {
+      deps.log?.('memory_unavailable');
+      return undefined;
+    }
+  }
+
   function sse(
     c: Context,
     run: (
@@ -327,10 +340,31 @@ export function createHttpApp(deps: HttpDeps): Hono {
 
   app.get('/api/events', (c) =>
     sse(c, async (send, _stream, closed) => {
-      const unsubscribe = service.subscribe((e: ListEvent) => send(e));
-      send({ type: 'snapshot', conversations: service.list() } satisfies ListEvent);
-      await closed;
-      unsubscribe();
+      let snapshotSent = false;
+      const unsubscribe = service.subscribe((e) => {
+        if (snapshotSent) send(e);
+      });
+      const unsubMemory = readMemory<() => void>(() =>
+        memory.onChange(({ revision, items }) => {
+          if (snapshotSent && unsubMemory)
+            send({ type: 'memory', revision, count: items.length } satisfies ListEvent);
+        }),
+      );
+      try {
+        const view = unsubMemory ? readMemory(() => memory.view()) : undefined;
+        send({
+          type: 'snapshot',
+          protocolVersion: PROTOCOL_VERSION,
+          conversations: service.list(),
+          memory: { revision: view?.revision ?? 0, count: view?.items.length ?? 0 },
+        } satisfies ListEvent);
+        snapshotSent = true;
+        await closed;
+      } finally {
+        snapshotSent = false;
+        unsubscribe();
+        if (unsubMemory) readMemory(unsubMemory);
+      }
     }),
   );
 
@@ -343,12 +377,12 @@ export function createHttpApp(deps: HttpDeps): Hono {
         emit({ type: 'deleted' });
         close();
       });
+      let snapshotSent = false;
       const unsubList = service.subscribe((e) => {
-        if (e.type === 'upsert' && e.conversation.id === id)
+        if (snapshotSent && e.type === 'upsert' && e.conversation.id === id)
           emit({ type: 'conversation', conversation: e.conversation });
       });
       // Approvals that change before the snapshot is sent are already in it; later ones follow.
-      let snapshotSent = false;
       const unsubApprovals = approvals.subscribe(id, (approval) => {
         if (snapshotSent) emit({ type: 'approval', approval });
       });
@@ -356,6 +390,13 @@ export function createHttpApp(deps: HttpDeps): Hono {
       const unsubSandbox = sandbox.subscribe(id, (view) => {
         if (snapshotSent) emit({ type: 'sandbox', sandbox: view });
       });
+      const unsubMemory = readMemory<() => void>(() =>
+        memory.subscribe(id, (event) => {
+          if (!snapshotSent || !unsubMemory) return;
+          if ('card' in event) emit({ type: 'memory.card', card: event.card });
+          else emit({ type: 'memory.line', line: event.line });
+        }),
+      );
       let lease: Awaited<ReturnType<HarnessPool['lease']>> | undefined;
       let stopWatch: (() => Promise<void>) | undefined;
       try {
@@ -369,6 +410,9 @@ export function createHttpApp(deps: HttpDeps): Hono {
             first = false;
             for (const item of view.items) sent.add(item.id);
             lastLive = liveKey;
+            const memoryState = unsubMemory
+              ? readMemory(() => memory.conversationState(id))
+              : undefined;
             emit({
               type: 'snapshot',
               protocolVersion: PROTOCOL_VERSION,
@@ -379,6 +423,8 @@ export function createHttpApp(deps: HttpDeps): Hono {
               queued: view.queued,
               pendingApprovals: approvals.list(id, 'pending'),
               sandbox: sandbox.view(id),
+              memoryCards: memoryState?.cards ?? [],
+              memoryLines: memoryState?.lines ?? [],
             });
             snapshotSent = true;
             return;
@@ -393,18 +439,21 @@ export function createHttpApp(deps: HttpDeps): Hono {
             emit({ type: 'live', live: view.live, queued: view.queued });
           }
         });
+        await closed;
       } catch (error) {
         if (!(error instanceof ConversationBroken)) throw error;
         emit({ type: 'conversation', conversation: service.get(id) });
         close();
+      } finally {
+        snapshotSent = false;
+        unsubDeleted();
+        unsubList();
+        unsubApprovals();
+        unsubSandbox();
+        if (unsubMemory) readMemory(unsubMemory);
+        await stopWatch?.().catch(() => undefined);
+        lease?.release();
       }
-      await closed;
-      unsubDeleted();
-      unsubList();
-      unsubApprovals();
-      unsubSandbox();
-      await stopWatch?.().catch(() => undefined);
-      lease?.release();
     });
   });
 

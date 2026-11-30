@@ -21,12 +21,15 @@ import {
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
-import type {
-  ConversationSummary,
-  MacEntry,
-  MacListing,
-  MacSearch,
-  SendMessageRequest,
+import {
+  IDLE_LIVE,
+  PROTOCOL_VERSION,
+  type ConversationSummary,
+  type ListEvent,
+  type MacEntry,
+  type MacListing,
+  type MacSearch,
+  type SendMessageRequest,
 } from '@alexagent/protocol';
 import {
   FakeEventSource,
@@ -117,12 +120,140 @@ async function openChat(
     root.render(<Studio />);
   });
   await settle();
-  await act(async () => server.emitList({ type: 'snapshot', conversations: [c] }));
+  await act(async () =>
+    server.emitList({
+      type: 'snapshot',
+      protocolVersion: PROTOCOL_VERSION,
+      conversations: [c],
+      memory: { revision: 0, count: 0 },
+    }),
+  );
   await settle();
   await act(async () => server.snapshot(c, state));
   await settle();
   return c;
 }
+
+test('memory events leave the conversation page and list unchanged', async () => {
+  const existing = 'This existing message stays visible.';
+  const c = await openChat({ items: [message('assistant', existing)] });
+  const before = win.document.body.textContent;
+  await act(async () => {
+    server.emitList({ type: 'memory', revision: 1, count: 1 });
+    server.emit(c.id, {
+      type: 'memory.card',
+      card: {
+        id: 'card1',
+        conversationId: c.id,
+        toolCallId: 'call1',
+        revision: 1,
+        kind: 'single',
+        webPage: false,
+        sensitive: false,
+        flaggedByAlex: false,
+        status: 'open',
+        items: [{ itemId: 'item1', kind: 'add', text: 'Memory card example' }],
+      },
+    });
+    server.emit(c.id, {
+      type: 'memory.line',
+      line: {
+        kind: 'auto',
+        id: 'line1',
+        toolCallId: 'call2',
+        memoryId: 'memory1',
+        state: 'saved',
+        text: 'Memory line example',
+      },
+    });
+  });
+  await settle();
+  expect(win.document.body.textContent).toContain(existing);
+  expect(win.document.body.textContent).toBe(before);
+});
+
+test('a legacy list snapshot shows the reload prompt in the sidebar', async () => {
+  const c = await openChat();
+  expect(win.document.body.textContent).not.toContain('Annex was updated.');
+  const source = FakeEventSource.open.find(({ url }) => url === '/api/events');
+  if (!source) throw new Error('Expected a list stream');
+  await act(async () => source.push({ type: 'snapshot', conversations: [c] }));
+  expect(win.document.body.textContent).toContain('Annex was updated.');
+  expect(button('Reload')).toBeDefined();
+  await act(async () =>
+    server.emitList({
+      type: 'snapshot',
+      protocolVersion: PROTOCOL_VERSION,
+      conversations: [c],
+      memory: { revision: 0, count: 0 },
+    }),
+  );
+  expect(win.document.body.textContent).not.toContain('Annex was updated.');
+});
+
+test.each([
+  { layout: 'a wide window with a collapsed sidebar', width: 1024, collapsed: true },
+  { layout: 'a narrow window with a closed overlay', width: 480, collapsed: false },
+])(
+  'a legacy list snapshot shows the reload prompt in the main area on $layout',
+  async ({ width, collapsed }) => {
+    const preference = 'alexagent.studio.sidebar';
+    const savedPreference = win.localStorage.getItem(preference);
+    const savedWidth = win.innerWidth;
+    win.happyDOM.setViewport({ width });
+    win.localStorage.setItem(preference, JSON.stringify({ width: null, collapsed }));
+    try {
+      const c = await openChat();
+      const emptyList = {
+        type: 'snapshot',
+        protocolVersion: PROTOCOL_VERSION,
+        conversations: [],
+        memory: { revision: 0, count: 0 },
+      } satisfies ListEvent;
+      await act(async () => server.emitList(emptyList));
+      expect(button('Show conversations').getAttribute('aria-expanded')).toBe('false');
+      expect(
+        FakeEventSource.open.some(({ url }) => url === `/api/conversations/${c.id}/events`),
+      ).toBe(false);
+      expect(page()).not.toContain('Annex was updated.');
+      const source = FakeEventSource.open.find(({ url }) => url === '/api/events');
+      if (!source) throw new Error('Expected a list stream');
+      await act(async () => source.push({ type: 'snapshot', conversations: [c] }));
+      expect(page()).toContain('Annex was updated.');
+      expect(button('Reload').closest('main')).not.toBeNull();
+      await act(async () => server.emitList(emptyList));
+      expect(page()).not.toContain('Annex was updated.');
+    } finally {
+      await act(async () => win.happyDOM.setViewport({ width: savedWidth }));
+      if (savedPreference === null) win.localStorage.removeItem(preference);
+      else win.localStorage.setItem(preference, savedPreference);
+    }
+  },
+);
+
+test('a v10 conversation snapshot without memory fields shows the reload prompt', async () => {
+  const c = await openChat();
+  const source = FakeEventSource.open.find(
+    ({ url }) => url === `/api/conversations/${c.id}/events`,
+  );
+  if (!source) throw new Error('Expected a conversation stream');
+  expect(win.document.body.textContent).not.toContain('Annex was updated.');
+  await act(async () =>
+    source.push({
+      type: 'snapshot',
+      protocolVersion: 10,
+      conversation: c,
+      items: [],
+      hasEarlier: false,
+      live: IDLE_LIVE,
+      queued: [],
+      pendingApprovals: [],
+      sandbox: null,
+    }),
+  );
+  expect(win.document.body.textContent).toContain('Annex was updated.');
+  expect(button('Reload')).toBeDefined();
+});
 
 /** Lets the page's requests answer and React redraw. */
 async function settle() {

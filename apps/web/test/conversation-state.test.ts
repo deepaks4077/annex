@@ -44,6 +44,8 @@ const snapshot = (items: Message[] = []): ConversationState =>
       queued: [],
       pendingApprovals: [],
       sandbox: null,
+      memoryCards: [],
+      memoryLines: [],
     },
   });
 
@@ -73,23 +75,28 @@ describe('conversation state', () => {
     expect(snapshot().connection).toBe('live');
   });
 
-  test('an unknown protocol version asks for a reload', () => {
-    const s = reduce(initialState, {
-      type: 'event',
-      event: {
-        type: 'snapshot',
-        protocolVersion: 999,
-        conversation,
-        items: [],
-        hasEarlier: false,
-        live: IDLE_LIVE,
-        queued: [],
-        pendingApprovals: [],
-        sandbox: null,
-      },
-    });
-    expect(s.connection).toBe('outdated');
-  });
+  test.each([PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1])(
+    'protocol version %s asks for a reload',
+    (protocolVersion) => {
+      const s = reduce(initialState, {
+        type: 'event',
+        event: {
+          type: 'snapshot',
+          protocolVersion,
+          conversation,
+          items: [],
+          hasEarlier: false,
+          live: IDLE_LIVE,
+          queued: [],
+          pendingApprovals: [],
+          sandbox: null,
+          memoryCards: [],
+          memoryLines: [],
+        },
+      });
+      expect(s.connection).toBe('outdated');
+    },
+  );
 
   test('a sending message disappears once the saved one arrives (same requestId)', () => {
     let s = reduce(snapshot(), {
@@ -183,6 +190,8 @@ describe('conversation state', () => {
         queued: [],
         pendingApprovals: [],
         sandbox: null,
+        memoryCards: [],
+        memoryLines: [],
       },
     });
     expect(s.pending).toEqual([]);

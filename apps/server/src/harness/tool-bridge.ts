@@ -12,8 +12,9 @@
  * must be safe to repeat (D-HA2 for the approval case).
  * The hook checks every tool: one it doesn't know is blocked.
  *
- * An allowed call's ticket is handed to the tool by Pi's call id; a tool without one refuses to run.
- * Hook and execute run in the same task phase, so a ticket never has to survive a restart.
+ * The bridge passes the ticket by Pi's call id. Sandbox tools refuse to run without one. A ticket
+ * never has to survive a restart: Pi reruns a replay-safe host tool in execute without beforeTool,
+ * so the bridge repeats the permission check there to get a fresh ticket.
  */
 import {
   defineExtension,
@@ -44,7 +45,12 @@ import { resultText } from '../tools/result-text.ts';
 import { sandboxErrorResult, StepStopped, type ToolRunner } from '../tools/runner.ts';
 import { SandboxError, type ExecEvent } from '../tools/sandbox/contract.ts';
 import { stepSummary } from '../tools/summary.ts';
-import type { HostToolDefinition, RunsIn, ToolResult } from '../tools/types.ts';
+import {
+  hostToolRegistration,
+  type RegisteredHostTool,
+  type RunsIn,
+  type ToolResult,
+} from '../tools/types.ts';
 import {
   isPdf,
   PAGES_PARAMETER,
@@ -62,7 +68,7 @@ export type ToolBridgeDeps = {
   workdirOf?: (conversationId: string) => string;
   agentOf?: (conversationId: string) => string | undefined;
   /** Tools that run on the host and start no process, e.g. `web_search`. */
-  hostTools?: readonly HostToolDefinition<never>[];
+  hostTools?: readonly RegisteredHostTool[];
   /** Prepares page pictures for the model. Default: Pi's Photon, made once. */
   images?: () => Promise<ImageProcessor>;
   /** PDF reading limits and paths (pdf-read.ts PDF_READ_DEFAULTS). */
@@ -172,8 +178,8 @@ export const BASH_OUTPUT_BYTES = 32 * 1024;
 const BASH_MAX_TIMEOUT_S = 60 * 60;
 const SANDBOX_HOME = '/home/alex';
 
-function jsonSchema(def: { parameters: z.ZodType<never> }): object {
-  const { $schema: _ignored, ...schema } = z.toJSONSchema(def.parameters as z.ZodType) as Record<
+function jsonSchema(def: { parameters: z.ZodType }): object {
+  const { $schema: _ignored, ...schema } = z.toJSONSchema(def.parameters) as Record<
     string,
     unknown
   >;
@@ -242,8 +248,9 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
     }),
   );
 
-  // ----- host tools, e.g. web_search (runsIn "none", replay-safe: no side effects) -----
-  const host = (deps.hostTools ?? []).map((def) => {
+  // ----- replay-safe host tools, e.g. web_search (runsIn "none") -----
+  const host = (deps.hostTools ?? []).map((tool) => {
+    const def = hostToolRegistration(tool);
     runsIn.set(def.name, 'none');
     return defineTool({
       name: def.name,
@@ -251,16 +258,40 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
       parameters: jsonSchema(def),
       replay: 'safe',
       execute: async (args, api, context) => {
-        const ticket = take(api.callId);
-        if (!ticket) return refused;
+        const toolCallId = api.callId;
+        let ticket = take(toolCallId);
+        if (!ticket) {
+          const decision = await deps.gate.check({
+            conversationId,
+            toolCallId,
+            tool: def.name,
+            args,
+            runsIn: def.runsIn,
+          });
+          if (decision.kind === 'block') {
+            // Match Pi's beforeTool refusal in both the model result and the saved step.
+            return {
+              isError: true,
+              output: [],
+              diagnostics: [
+                {
+                  severity: 'error',
+                  code: 'blocked',
+                  message: `Tool call blocked: ${decision.message}`,
+                },
+              ],
+            };
+          }
+          ticket = decision.ticket;
+        }
         const started = performance.now();
-        const parsed = def.parameters.safeParse(args);
-        const command = parsed.success ? def.summary(parsed.data) : stepSummary(def.name, args);
+        const parsed = def.prepare(args);
+        const command = parsed.success ? parsed.summary() : stepSummary(def.name, args);
         const running: RunningDetails = { tool: def.name, command };
         await api.details(running, context);
         const signal = context.abortSignal ?? new AbortController().signal;
         const result = parsed.success
-          ? await def.run(parsed.data, { conversationId, signal })
+          ? await parsed.run({ conversationId, toolCallId, ticket, signal })
           : {
               ok: false,
               text: `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`,

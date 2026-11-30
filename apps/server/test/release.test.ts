@@ -666,6 +666,7 @@ test('model list: only models with pictures, tools, a ZDR host, prices and >= 64
     price: { inputPerMTokUsd: 3, outputPerMTokUsd: 15 },
     tested: false,
   });
+  expect(a.registry.contextWindow(vision.id)).toBe(200000);
   // 4,000 tokens in at $3/M + 667 out at $15/M ≈ 2.2¢; $5 buys about 222.
   expect(vision.priceHint?.perAnswerUsd).toBeCloseTo(0.022005, 5);
   expect(vision.priceHint?.answersPerFiveUsd).toBe(227);

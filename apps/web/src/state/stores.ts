@@ -5,6 +5,7 @@
 import {
   ConversationEvent,
   ListEvent,
+  PROTOCOL_VERSION,
   type AppSettings,
   type ConversationSummary,
   type SendMessageRequest,
@@ -19,6 +20,13 @@ import {
 } from './conversation-state.ts';
 
 type Listener = () => void;
+
+function isOutdatedSnapshot(event: unknown, unversionedIsOutdated = false): boolean {
+  if (!event || typeof event !== 'object' || !('type' in event) || event.type !== 'snapshot')
+    return false;
+  if (!('protocolVersion' in event)) return unversionedIsOutdated;
+  return typeof event.protocolVersion === 'number' && event.protocolVersion !== PROTOCOL_VERSION;
+}
 
 class Emitter<S> {
   protected state: S;
@@ -58,7 +66,12 @@ export class SettingsStore extends Emitter<AppSettings | undefined> {
   }
 }
 
-export type ListState = { ready: boolean; online: boolean; conversations: ConversationSummary[] };
+export type ListState = {
+  ready: boolean;
+  online: boolean;
+  outdated: boolean;
+  conversations: ConversationSummary[];
+};
 
 function sortList(list: ConversationSummary[]): ConversationSummary[] {
   return [...list].sort(
@@ -76,7 +89,7 @@ export class ListStore extends Emitter<ListState> {
     refreshSettings = () => void settingsStore.refresh(),
     makeSource = (url: string) => new EventSource(url),
   ) {
-    super({ ready: false, online: false, conversations: [] });
+    super({ ready: false, online: false, outdated: false, conversations: [] });
     this.refreshSettings = refreshSettings;
     this.makeSource = makeSource;
   }
@@ -91,12 +104,24 @@ export class ListStore extends Emitter<ListState> {
     };
     source.onerror = () => this.set({ ...this.state, online: false });
     source.onmessage = (m: MessageEvent<string>) => {
-      const parsed = ListEvent.safeParse(JSON.parse(m.data));
+      const payload: unknown = JSON.parse(m.data);
+      // List snapshots before v11 had no version field.
+      if (isOutdatedSnapshot(payload, true)) {
+        this.set({ ...this.state, outdated: true });
+        return;
+      }
+      const parsed = ListEvent.safeParse(payload);
       if (!parsed.success) return; // unknown event: ignore
       const e = parsed.data;
       const list = this.state.conversations;
       if (e.type === 'snapshot')
-        this.set({ ready: true, online: true, conversations: sortList(e.conversations) });
+        this.set({
+          ready: true,
+          online: true,
+          outdated: false,
+          conversations: sortList(e.conversations),
+        });
+      else if (this.state.outdated) return;
       else if (e.type === 'upsert')
         this.set({
           ...this.state,
@@ -105,7 +130,8 @@ export class ListStore extends Emitter<ListState> {
             e.conversation,
           ]),
         });
-      else this.set({ ...this.state, conversations: list.filter((c) => c.id !== e.id) });
+      else if (e.type === 'remove')
+        this.set({ ...this.state, conversations: list.filter((c) => c.id !== e.id) });
     };
   }
 
@@ -189,9 +215,16 @@ export class ConversationStore extends Emitter<ConversationState> {
       this.backoffMs = 500;
     };
     source.onmessage = (m: MessageEvent<string>) => {
-      const parsed = ConversationEvent.safeParse(JSON.parse(m.data));
-      if (parsed.success) this.dispatch({ type: 'event', event: parsed.data });
-      if (parsed.success && parsed.data.type === 'deleted') this.disconnect();
+      const payload: unknown = JSON.parse(m.data);
+      const parsed = ConversationEvent.safeParse(payload);
+      if (!parsed.success) {
+        if (isOutdatedSnapshot(payload))
+          this.dispatch({ type: 'connection', connection: 'outdated' });
+        return;
+      }
+      if (this.state.connection === 'outdated' && parsed.data.type !== 'snapshot') return;
+      this.dispatch({ type: 'event', event: parsed.data });
+      if (parsed.data.type === 'deleted') this.disconnect();
     };
     source.onerror = () => {
       // Reconnect ourselves with backoff (0.5 s → 10 s); every connect starts with a fresh snapshot.

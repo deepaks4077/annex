@@ -3,6 +3,7 @@
  * Nothing here imports Pi: the harness bridge (harness/tool-bridge.ts) turns these into Pi tools.
  */
 import type { z } from 'zod';
+import type { AllowedCall } from '../approvals/gate.ts';
 import type { ExecEvent, SandboxNeeds } from './sandbox/contract.ts';
 
 /** Where a tool's work runs (TR1). Only `vm` exists in the MVP. */
@@ -49,13 +50,83 @@ export interface HostToolDefinition<A = unknown> {
   description: string;
   parameters: z.ZodType<A>;
   runsIn: 'none';
-  /** It has no side effects, so Pi may repeat it after a crash (invariant 4). */
+  /** Safe to repeat after a crash: no side effects, or the same result for the same toolCallId. */
   replaySafe: true;
-  /** A one-line summary for the step card, e.g. the search words. */
-  summary(args: A): string;
-  run(args: A, ctx: { conversationId: string; signal: AbortSignal }): Promise<HostToolResult>;
+  /** Whether the tool reads a whole web page. */
+  content: 'web-page' | 'other';
+  /** A one-line summary for the step card. Never stringify the arguments. */
+  summary: (args: NoInfer<A>) => string;
+  run: (args: NoInfer<A>, ctx: HostToolContext) => Promise<HostToolResult>;
   /** Called when an answer ends, e.g. to reset a per-answer limit. */
   endAnswer?(conversationId: string): void;
+}
+
+type HostToolContext = {
+  conversationId: string;
+  toolCallId: string;
+  ticket: AllowedCall;
+  signal: AbortSignal;
+};
+
+const registeredHostTool = Symbol('registered host tool');
+
+export type RegisteredHostTool = {
+  readonly [registeredHostTool]: true;
+};
+
+type HostToolRegistration = Readonly<Omit<HostToolDefinition, 'summary' | 'run'>> & {
+  prepare(
+    args: unknown,
+  ):
+    | { success: true; summary(): string; run(ctx: HostToolContext): Promise<HostToolResult> }
+    | { success: false; error: z.ZodError };
+};
+
+const registrations = new WeakMap<RegisteredHostTool, HostToolRegistration>();
+
+export function hostToolRegistration(tool: RegisteredHostTool): HostToolRegistration {
+  const registration = registrations.get(tool);
+  if (!registration) throw new Error('Host tools must be registered with defineHostTool');
+  return registration;
+}
+
+/** Keep the parsed arguments paired with the callbacks when registering tools with different schemas. */
+export function defineHostTool<A>(
+  def: HostToolDefinition<A>,
+): Readonly<HostToolDefinition<A>> & RegisteredHostTool {
+  // Capture the schema and callbacks while letting methods update state on their receiver.
+  const parameters = def.parameters;
+  const summary = def.summary.bind(def);
+  const run = def.run.bind(def);
+  const endAnswer = def.endAnswer?.bind(def);
+  const tool = Object.freeze({
+    ...def,
+    [registeredHostTool]: true as const,
+    parameters,
+    summary,
+    run,
+    ...(endAnswer ? { endAnswer } : {}),
+  });
+  const registration: HostToolRegistration = {
+    name: def.name,
+    description: def.description,
+    parameters,
+    runsIn: def.runsIn,
+    replaySafe: def.replaySafe,
+    content: def.content,
+    ...(endAnswer ? { endAnswer } : {}),
+    prepare(args) {
+      const parsed = parameters.safeParse(args);
+      if (!parsed.success) return parsed;
+      return {
+        success: true,
+        summary: () => summary(parsed.data),
+        run: (ctx) => run(parsed.data, ctx),
+      };
+    },
+  };
+  registrations.set(tool, Object.freeze(registration));
+  return tool;
 }
 
 export type HostToolResult = {

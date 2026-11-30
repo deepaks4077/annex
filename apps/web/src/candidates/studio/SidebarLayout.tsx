@@ -55,6 +55,8 @@ const SidebarContext = createContext<{
   toggle: () => void;
 } | null>(null);
 
+export const useSidebarExpanded = () => useContext(SidebarContext)?.expanded ?? false;
+
 export function SidebarToggle() {
   const sidebar = useContext(SidebarContext);
   if (!sidebar) return null;

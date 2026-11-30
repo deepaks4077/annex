@@ -175,6 +175,8 @@ export class FakeServer {
       queued: state.queued ?? [],
       pendingApprovals: state.approvals ?? [],
       sandbox: state.sandbox ?? null,
+      memoryCards: [],
+      memoryLines: [],
     });
   }
 

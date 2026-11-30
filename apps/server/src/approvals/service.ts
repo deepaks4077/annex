@@ -149,7 +149,7 @@ export class ApprovalService implements PermissionGate {
     const used = this.consumeGrant(call.conversationId, hash);
     if (used) {
       this.emit(used);
-      return Promise.resolve({ kind: 'allow', ticket: issueTicket(call, used.id) });
+      return Promise.resolve({ kind: 'allow', ticket: issueTicket(call, { approvalId: used.id }) });
     }
 
     const { row, created } = this.ask(call, hash, ws);

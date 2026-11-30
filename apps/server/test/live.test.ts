@@ -9,6 +9,7 @@
  */
 import { expect, test } from 'bun:test';
 import type { ConversationEvent } from '@alexagent/protocol';
+import { issueTicket } from '../src/approvals/gate.ts';
 import { loadConfig } from '../src/config.ts';
 import { OPENROUTER_ROUTING } from '../src/harness/index.ts';
 import { bunKeychain, KeyStore, type AppSecrets } from '../src/runtime/secrets.ts';
@@ -111,10 +112,22 @@ test.skipIf(!LIVE)(
       timeoutMs: config.webSearch.timeoutMs,
       maxPerAnswer: 1,
     });
-    const r = await tool.run(
-      { query: 'Bun JavaScript runtime' },
-      { conversationId: 'live', signal: new AbortController().signal },
-    );
+    const args = { query: 'Bun JavaScript runtime' };
+    const conversationId = 'live';
+    const toolCallId = crypto.randomUUID();
+    const ticket = issueTicket({
+      conversationId,
+      toolCallId,
+      tool: tool.name,
+      args,
+      runsIn: tool.runsIn,
+    });
+    const r = await tool.run(args, {
+      conversationId,
+      toolCallId,
+      ticket,
+      signal: new AbortController().signal,
+    });
     console.log(r.text.slice(0, 1200));
     expect(r.ok).toBe(true);
     expect((r.details.results as unknown[]).length).toBeGreaterThan(0);

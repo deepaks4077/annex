@@ -5,7 +5,12 @@
 import type { MessageShare, ModelId } from '@alexagent/protocol';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
-import { createRegistry, Harness, type Conversation } from '@earendil-works/pi-durable';
+import {
+  createRegistry,
+  Harness,
+  type Conversation,
+  type Report,
+} from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import {
   COMPACTION_ROOM_CAP,
@@ -79,7 +84,7 @@ export type OpenOptions = {
   retryBaseDelayMs?: number;
   /** The tools this conversation may use, behind the permission check. None if absent. */
   tools?: ToolBridgeDeps;
-  onReport?: (report: unknown) => void;
+  onReport?: (report: Report) => void;
   /** The agent's instructions (harness/instructions.ts). */
   instructions?: string;
   sharesFor?: (requestId: string) => MessageShare[];

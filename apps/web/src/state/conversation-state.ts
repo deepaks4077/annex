@@ -155,6 +155,9 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
     }
     case 'sandbox':
       return { ...state, sandbox: event.sandbox };
+    case 'memory.card':
+    case 'memory.line':
+      return state;
     case 'deleted':
       return { ...state, connection: 'deleted' };
   }

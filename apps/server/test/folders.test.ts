@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from 'bun:test';
-import { allowEverything } from '../src/approvals/gate.ts';
+import { afterEach, expect, mock, test } from 'bun:test';
+import { allowEverything, type PermissionGate } from '../src/approvals/gate.ts';
 import { toolExtension } from '../src/harness/tool-bridge.ts';
 import { startAgent, type TestAgent } from './helpers.ts';
 import { assistantText, spiedSandbox, stepItem } from './tool-helpers.ts';
@@ -68,7 +68,8 @@ test('file tools expand a home-relative path before checking permissions and ope
 
 test('(b) a call without a ticket is refused; an unknown tool is blocked', async () => {
   const { agent } = await open();
-  const ext = toolExtension('c1', { gate: allowEverything, runner: agent.runner });
+  const check = mock<PermissionGate['check']>((request) => allowEverything.check(request));
+  const ext = toolExtension('c1', { gate: { check }, runner: agent.runner });
   const tools = (
     ext as unknown as {
       tools: { name: string; execute: (...args: unknown[]) => Promise<unknown> }[];
@@ -95,4 +96,5 @@ test('(b) a call without a ticket is refused; an unknown tool is blocked', async
     arguments: {},
   });
   expect(blocked).toEqual({ block: 'There is no tool called launch_rocket.' });
+  expect(check).not.toHaveBeenCalled();
 });

@@ -7,6 +7,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApiError, AppSettings, ConversationEvent } from '@alexagent/protocol';
 import { createAlexAgent } from '../src/app.ts';
+import { issueTicket } from '../src/approvals/gate.ts';
 import { budgetMessage } from '../src/conversations/budget.ts';
 import { NO_PRIVATE_HOST, OPENROUTER_ROUTING } from '../src/harness/index.ts';
 import { KEY_REFUSED } from '../src/harness/models.ts';
@@ -555,11 +556,16 @@ function tool(
     ...extra,
   });
 }
-const ctx = { conversationId: 'c1', signal: new AbortController().signal };
-const run = (t: ReturnType<typeof tool>, args: WebSearchArgs) => t.run(args, ctx);
+const run = (t: ReturnType<typeof tool>, args: WebSearchArgs) => {
+  const conversationId = 'c1';
+  const toolCallId = crypto.randomUUID();
+  const ticket = issueTicket({ conversationId, toolCallId, tool: t.name, args, runsIn: t.runsIn });
+  return t.run(args, { conversationId, toolCallId, ticket, signal: new AbortController().signal });
+};
 
 test('web_search: the request (params, key header, never `purpose`) and the results the model sees', async () => {
   const net = fakeNet({});
+  expect(tool(net.fetch).content).toBe('other');
   const t = tool(net.fetch, { location: 'US', language: 'en' });
   const r = await run(t, {
     query: 'Bun JavaScript runtime',
@@ -770,7 +776,7 @@ test('keys never appear in logs, HTTP responses, events, or anything saved to di
       timeoutMs: 1000,
       maxPerAnswer: 5,
     });
-    const results = [await t.run({ query: 'a' }, ctx), await t.run({ query: 'b' }, ctx)];
+    const results = [await run(t, { query: 'a' }), await run(t, { query: 'b' })];
     bodies.push(JSON.stringify(results));
     const all = [
       ...lines,

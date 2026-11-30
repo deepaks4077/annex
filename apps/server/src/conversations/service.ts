@@ -227,6 +227,14 @@ export class ConversationService {
     );
   }
 
+  titleOf(id: string): string | undefined {
+    return this.row(id)?.title;
+  }
+
+  isLive(id: string): boolean {
+    return this.row(id) !== undefined;
+  }
+
   private toSummary(row: Row): ConversationSummary {
     let status: ConversationStatus = 'idle';
     if (this.pool.isBroken(row.id)) status = 'cant-open';
