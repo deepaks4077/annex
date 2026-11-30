@@ -5,6 +5,14 @@ import type { MessageShare } from '@alexagent/protocol';
 import type { LiveState, Message, QueuedMessage, Step, StepStatus } from '@alexagent/protocol';
 import type { ConversationView, EntryRecord } from '@earendil-works/pi-durable';
 import { stepSummary } from '../tools/summary.ts';
+import {
+  isCompactionFailure,
+  isOverflowError,
+  SUMMARIZED_NOTE,
+  SUMMARY_FAILED,
+  summaryOf,
+  TOO_LONG,
+} from './compaction.ts';
 import { describeInstructionsChange } from './instructions.ts';
 import {
   isKeyRefusedError,
@@ -17,7 +25,8 @@ import {
 
 /**
  * OpenRouter's "no endpoints", a refused key and no credit
- * become plain messages; other errors are shown as they are.
+ * become plain messages.: a summary that failed, and a conversation still too long for the
+ * model, too (the raw error isn't shown). Other errors are shown as they are.
  */
 export const modelErrorForYou = (text: string): string =>
   isNoEndpointsError(text)
@@ -26,10 +35,17 @@ export const modelErrorForYou = (text: string): string =>
       ? KEY_REFUSED
       : isNoCreditError(text)
         ? NO_CREDIT
-        : text;
+        : isCompactionFailure(text)
+          ? SUMMARY_FAILED
+          : isOverflowError(text)
+            ? TOO_LONG
+            : text;
 
 /** Entry kind for user messages, so the entry carries the browser's requestId. */
 export const USER_ENTRY_KIND = 'app.user';
+
+/** Pi's summary entry: it heads what the model sees from then on. */
+export const COMPACTION_ENTRY_KIND = 'pi.compaction';
 
 export type ProjectedView = {
   items: Message[];
@@ -176,6 +192,16 @@ export function projectEntry(entry: EntryRecord, calls: CallArgs = new Map()): M
   }
   const message = entry.model?.[0] as PiMessage | undefined;
   if (!message) return undefined;
+  if (entry.kind === COMPACTION_ENTRY_KIND) {
+    return {
+      id: String(entry.id),
+      role: 'note',
+      text: SUMMARIZED_NOTE,
+      createdAt: message.timestamp ?? 0,
+      status: 'done',
+      summary: summaryOf(textOf(message.content)),
+    };
+  }
   collectCalls(entry, calls);
   if (entry.kind === 'pi.tool-result') {
     return {
@@ -225,6 +251,7 @@ type PiToolSlot = {
 };
 type PiLive = {
   run?: unknown;
+  compactions?: { trigger?: string; blocking?: boolean }[];
   tools?: PiToolSlot[];
   generation?: { message?: PiMessage; retry?: { at: number; error: string } };
   runFailure?: { reason: string; detail?: string };
@@ -260,6 +287,10 @@ export function projectLive(
           }
         : null,
       retry: live.generation?.retry ?? null,
+      // also while no answer runs, since a background summary can outlast its turn.
+      ...(live.compactions?.length
+        ? { summarizing: { waiting: live.compactions.some((c) => c.blocking === true) } }
+        : {}),
       steps:
         live.run === undefined
           ? []
@@ -324,6 +355,27 @@ function instructionsNote(
   };
 }
 
+/**
+ * when the model refuses a request as too long, Pi saves that failed attempt,
+ * summarizes and tries again. The attempt isn't shown while that summary runs or once it's placed
+ * (the next entry); if the retry fails too, the run's failure says so in plain words.
+ */
+function overflowBeforeSummary(
+  entry: EntryRecord,
+  next: EntryRecord | undefined,
+  live: PiLive,
+): boolean {
+  if (entry.kind !== 'pi.assistant') return false;
+  const message = entry.model?.[0] as PiMessage | undefined;
+  if (message?.stopReason !== 'error' || !isOverflowError(message.errorMessage ?? '')) return false;
+  if (next)
+    return (
+      next.kind === COMPACTION_ENTRY_KIND &&
+      (next.data as { reason?: unknown } | undefined)?.reason === 'overflow'
+    );
+  return live.compactions?.some((c) => c.trigger === 'overflow') ?? false;
+}
+
 export function projectView(
   view: ConversationView,
   sharesFor?: (requestId: string) => MessageShare[],
@@ -331,7 +383,12 @@ export function projectView(
   const items: Message[] = [];
   const calls: CallArgs = new Map();
   const previous = { text: undefined as string | undefined, seen: false };
-  for (const entry of view.entries) {
+  const live = (view.docs['pi.live'] ?? {}) as PiLive;
+  for (const [index, entry] of view.entries.entries()) {
+    if (overflowBeforeSummary(entry, view.entries[index + 1], live)) {
+      collectCalls(entry, calls);
+      continue;
+    }
     const item =
       instructionsNote(entry, previous, view.before !== undefined) ?? projectEntry(entry, calls);
     if (item) {

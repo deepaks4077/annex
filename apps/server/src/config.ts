@@ -1,6 +1,7 @@
 import type { SettingField } from '@alexagent/protocol';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { compactionRoomCapOf } from './harness/compaction.ts';
 import { SANDBOX_IMPLEMENTATIONS, type SandboxImplementation } from './sandbox-choice.ts';
 import { defaultDataDir, defaultRuntimeDir } from './runtime/sandbox-paths.ts';
 import rootPackage from '../../../package.json' with { type: 'json' };
@@ -21,6 +22,11 @@ export type Config = {
   idleCloseMs: number;
   /** First wait before retrying a failed model call; it doubles each time. */
   retryBaseDelayMs: number;
+  /**
+   * `compaction.roomCap`: the most of the model's room used before summarizing,
+   * 200,000 tokens. `ALEXAGENT_COMPACTION_ROOM_CAP` (hand testing only) can only lower it.
+   */
+  compactionRoomCap: number;
   /**
    * Which SandboxManager to use (`ALEXAGENT_SANDBOX`): `real`, `fake`, or `auto`
    * (the default: real when smolvm and the sandbox image are found and verify, else fake).
@@ -154,6 +160,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     idleCloseMs: Number(env.ALEXAGENT_IDLE_CLOSE_MS ?? 10 * 60_000),
     retryBaseDelayMs: Number(env.ALEXAGENT_RETRY_DELAY_MS ?? 2000), // Q5: 5 retries, ~1 min in all
+    compactionRoomCap: compactionRoomCapOf(env.ALEXAGENT_COMPACTION_ROOM_CAP),
     sandbox: sandboxChoice(env.ALEXAGENT_SANDBOX),
     policy: approvalPolicy(env.ALEXAGENT_POLICY),
     runtimeDir: resolve(env.ALEXAGENT_RUNTIME_DIR ?? defaultRuntimeDir(dataDir)),

@@ -324,6 +324,7 @@ export async function createAlexAgent(
     },
     idleCloseMs: config.idleCloseMs,
     retryBaseDelayMs: config.retryBaseDelayMs,
+    compactionRoomCap: config.compactionRoomCap,
     instructionsOf: (id) => renderInstructions(instructionsInputOf(id)),
     sharesFor: (id, requestId) => shares.messageShares(id, requestId),
     tools: {

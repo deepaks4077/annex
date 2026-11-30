@@ -61,7 +61,7 @@ export function createScriptedModels(speed: { normal: number; slow: number }): M
  * The faux provider always reports zero cost, even for a model with prices. Real providers price
  * each response with `calculateCost`, so do the same here on the final message of every stream.
  */
-function withCost(provider: Provider): Provider {
+export function withCost(provider: Provider): Provider {
   const priced = (model: Parameters<typeof calculateCost>[0], message: AssistantMessage) => ({
     ...message,
     usage: { ...message.usage, cost: calculateCost(model, message.usage) },
@@ -168,6 +168,9 @@ function keepScripted(faux: FauxProviderHandle): void {
     const last = context.messages.at(-1);
     const users = context.messages.filter((m) => m.role === 'user');
     const input = users.at(-1);
+    // Pi's request to summarize older messages: one user message, its transcript.
+    const summary = users.length === 1 ? scriptedSummary(userText(input)) : undefined;
+    if (summary !== undefined) return fauxAssistantMessage(summary);
     const parts = input?.role === 'user' && Array.isArray(input.content) ? input.content : [];
     const first = parts[0];
     const share = first?.type === 'text' && first.text.startsWith('The person shared: `~/shared/');
@@ -233,6 +236,45 @@ function keepScripted(faux: FauxProviderHandle): void {
     }
   };
   faux.setResponses(Array<typeof step>(1000).fill(step));
+}
+
+/**
+ * The scripted answer to Pi's summary request (compaction.js `summaryPrompt`): the outline Pi asks
+ * for, filled from the transcript's own lines. Undefined for anything else.
+ */
+export function scriptedSummary(prompt: string): string | undefined {
+  const m = /^<conversation>\n([\s\S]*)\n<\/conversation>\n\n[\s\S]*Use this EXACT format/.exec(
+    prompt,
+  );
+  if (!m) return undefined;
+  const asked = [...(m[1] ?? '').matchAll(/^\[User\]: (.+)$/gm)].map((x) => (x[1] ?? '').trim());
+  const shorten = (t: string) => (t.length > 80 ? `${t.slice(0, 80)}…` : t);
+  return [
+    '## Goal',
+    '- Try out the scripted stand-in (this summary is scripted too).',
+    '',
+    '## Constraints & Preferences',
+    '- (none)',
+    '',
+    '## Progress',
+    '### Done',
+    ...(asked.length ? asked.map((t) => `- [x] Answered: "${shorten(t)}"`) : ['- (nothing yet)']),
+    '',
+    '### In Progress',
+    '- [ ] (none)',
+    '',
+    '### Blocked',
+    '- (none)',
+    '',
+    '## Key Decisions',
+    '- **Scripted replies only**: no AI service is called.',
+    '',
+    '## Next Steps',
+    '1. Answer the next message.',
+    '',
+    '## Critical Context',
+    '- (none)',
+  ].join('\n');
 }
 
 /**

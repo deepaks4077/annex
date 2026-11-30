@@ -257,6 +257,11 @@ export const Message = z.object({
   requestId: z.string().optional(),
   shares: z.array(MessageShare).optional(),
   step: Step.optional(),
+  /**
+   * On the note "Older messages summarized for Alex…": the summary Alex works
+   * from instead of the older messages. Plain text: never render it as HTML.
+   */
+  summary: z.string().optional(),
 });
 export type Message = z.infer<typeof Message>;
 
@@ -278,6 +283,11 @@ export const LiveState = z.object({
   retry: z.object({ at: z.number(), error: z.string() }).nullable(),
   /** Steps of the current round that haven't finished yet, with their output so far (provisional). */
   steps: z.array(Step),
+  /**
+   * Set while older messages are being summarized, also between answers.
+   * `waiting`: the next answer waits for the summary.
+   */
+  summarizing: z.object({ waiting: z.boolean() }).optional(),
 });
 export type LiveState = z.infer<typeof LiveState>;
 

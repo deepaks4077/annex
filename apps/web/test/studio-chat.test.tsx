@@ -1199,3 +1199,67 @@ describe('the empty conversation and setup', () => {
     expect(sends()).toHaveLength(0);
   });
 });
+
+// ---------- summarizing long conversations ----------
+
+describe('summarizing older messages (harness.md §10.4, CP-1)', () => {
+  const NOTE = 'Older messages summarized for Alex. You still see everything here.';
+  const SUMMARY = '## Goal\n- Keep the code word marigold.\n\n<b>not bold</b>';
+  const statusLine = () =>
+    [...win.document.querySelectorAll('[role="status"]')].map((el) => el.textContent);
+
+  test('a progress line while Alex keeps going, and the waiting wording when the answer waits', async () => {
+    const c = await openChat({
+      items: [message('user', 'Write a long story'), message('assistant', 'Once upon a time')],
+      live: { ...running(), summarizing: { waiting: false } },
+    });
+    expect(statusLine()).toContain('Summarizing older messages so Alex can keep going…');
+    await serverSays(c, {
+      type: 'live',
+      live: { ...running(), summarizing: { waiting: true } },
+      queued: [],
+    });
+    expect(statusLine()).toContain('Summarizing older messages before Alex continues…');
+    expect(page()).not.toContain('so Alex can keep going');
+    // Shown between answers too: a background summary can outlast its turn.
+    await serverSays(c, {
+      type: 'live',
+      live: { ...running(), running: false, summarizing: { waiting: false } },
+      queued: [],
+    });
+    expect(statusLine()).toContain('Summarizing older messages so Alex can keep going…');
+    await serverSays(c, { type: 'live', live: { ...running(), running: false }, queued: [] });
+    expect(page()).not.toContain('Summarizing older messages');
+  });
+
+  test('the note stays among the messages and opens to show the summary as plain text', async () => {
+    const c = await openChat({
+      items: [message('user', 'The code word is marigold'), message('assistant', 'OK')],
+    });
+    await serverSays(c, {
+      type: 'item',
+      item: message('note', NOTE, { summary: SUMMARY }),
+    });
+    expectInOrder('The code word is marigold', 'OK', NOTE);
+    const toggle = button(NOTE);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(page()).not.toContain('Keep the code word');
+    await click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const region = win.document.querySelector('[role="region"][aria-label="Summary for Alex"]');
+    expect(region?.textContent).toBe(SUMMARY);
+    expect(region?.querySelector('b')).toBeNull(); // never turned into HTML
+    expect(toggle.getAttribute('aria-controls')).toBe(region?.id ?? '');
+    await click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(page()).not.toContain('Keep the code word');
+  });
+
+  test('an ordinary note has no summary to open', async () => {
+    await openChat({
+      items: [message('note', 'Instructions updated: folder Receipts added')],
+    });
+    expect(log()).toContain('Instructions updated: folder Receipts added');
+    expect(buttons(/Instructions updated/)).toHaveLength(0);
+  });
+});

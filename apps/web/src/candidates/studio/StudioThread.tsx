@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AssistantRuntimeProvider,
   AttachmentPrimitive,
@@ -159,6 +159,13 @@ export function StudioThread({
                   />
                 )}
                 <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
+                {state.live.summarizing && (
+                  <div className="st-note st-summarizing" role="status">
+                    {state.live.summarizing.waiting
+                      ? `Summarizing older messages before ${agentName} continues…`
+                      : `Summarizing older messages so ${agentName} can keep going…`}
+                  </div>
+                )}
                 {failure && <div className="st-failure">{failure}</div>}
                 {state.live.retry && (
                   <div className="st-note">The model call failed; trying again…</div>
@@ -335,7 +342,12 @@ function StudioText({ text }: TextMessagePartProps) {
     (entry.kind === 'message' && entry.message.step)
   )
     return null;
-  if (entry.kind === 'message' && entry.message.role === 'note') return <>{text}</>;
+  if (entry.kind === 'message' && entry.message.role === 'note')
+    return entry.message.summary === undefined ? (
+      <>{text}</>
+    ) : (
+      <SummaryNote summary={entry.message.summary} />
+    );
   if (entry.kind === 'live')
     return text ? <Markdown text={text} live /> : <span className="st-thinking">Thinking…</span>;
   if (entry.kind === 'message' && entry.message.role === 'assistant')
@@ -352,6 +364,34 @@ function StudioText({ text }: TextMessagePartProps) {
     </p>
   ) : (
     <div className="st-bubble">{text}</div>
+  );
+}
+
+/**
+ * older messages were summarized for the agent. Everything stays on the page; the
+ * note opens to show the summary it now works from, as plain text.
+ */
+function SummaryNote({ summary }: { summary: string }) {
+  const { agentName } = useContext(Presentation);
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <>
+      <button
+        type="button"
+        className="st-summary-toggle"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        Older messages summarized for {agentName}. You still see everything here.
+      </button>
+      {open && (
+        <div id={id} className="st-summary" role="region" aria-label={`Summary for ${agentName}`}>
+          {summary}
+        </div>
+      )}
+    </>
   );
 }
 

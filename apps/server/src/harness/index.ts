@@ -2,7 +2,8 @@
 export type { ConversationHarness, RunState } from './open.ts';
 export type { ProjectedView } from './projection.ts';
 export { approvalTextForYou } from './projection.ts';
-export { ConversationBroken, HarnessPool, conversationFile } from './pool.ts';
+export { ConversationBroken, HarnessPool, conversationFile, type RunEvent } from './pool.ts';
+export { COMPACTION_ROOM_CAP, compactionRoomCapOf } from './compaction.ts';
 export { createScriptedModels } from './scripted-model.ts';
 export {
   addOpenRouter,

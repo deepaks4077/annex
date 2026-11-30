@@ -5,6 +5,7 @@
 import { join } from 'node:path';
 import type { MessageShare, ModelId } from '@alexagent/protocol';
 import type { Models } from '@earendil-works/pi-ai/models';
+import type { ExtraReserve } from './compaction.ts';
 import { openConversationHarness, type ConversationHarness, type RunState } from './open.ts';
 import type { ToolBridgeDeps } from './tool-bridge.ts';
 
@@ -15,6 +16,12 @@ export class ConversationBroken extends Error {
     this.conversationId = conversationId;
   }
 }
+
+/**
+ * Only `compacted` is built so far: a summary of older
+ * messages was placed. Nobody writes anything for it; the UI shows the note from the record.
+ */
+export type RunEvent = { type: 'compacted'; entryId: string; reason: string };
 
 type Entry = {
   state: 'opening' | 'open' | 'broken';
@@ -30,8 +37,12 @@ export type PoolDeps = {
   models: Models;
   modelOf(conversationId: string): ModelId | undefined;
   onRunState(conversationId: string, state: RunState): void;
+  onRunEvent?(conversationId: string, event: RunEvent): void;
   idleCloseMs: number;
   retryBaseDelayMs?: number;
+  /** `compaction.roomCap`, lowered by `ALEXAGENT_COMPACTION_ROOM_CAP`. */
+  compactionRoomCap?: number;
+  compactionExtraReserve?: ExtraReserve;
   tools?: ToolBridgeDeps;
   /** The agent's instructions for a conversation, from its current state. */
   instructionsOf?: (conversationId: string) => string;
@@ -88,10 +99,26 @@ export class HarnessPool {
           ...(this.deps.retryBaseDelayMs === undefined
             ? {}
             : { retryBaseDelayMs: this.deps.retryBaseDelayMs }),
+          ...(this.deps.compactionRoomCap === undefined
+            ? {}
+            : { compactionRoomCap: this.deps.compactionRoomCap }),
+          ...(this.deps.compactionExtraReserve
+            ? { compactionExtraReserve: this.deps.compactionExtraReserve }
+            : {}),
         });
         entry.state = 'open';
         entry.harness = harness;
         harness.onRunState((s) => this.deps.onRunState(conversationId, s));
+        harness.onCompaction((e) => {
+          if (e.type === 'compacted') {
+            this.deps.log?.('older messages summarized', { conversationId, reason: e.reason });
+            this.deps.onRunEvent?.(conversationId, e);
+            return;
+          }
+          // the kind and status code only, never the provider's error text.
+          const { type: _, ...failure } = e;
+          this.deps.log?.('summarizing older messages failed', { conversationId, ...failure });
+        });
         harness.resume(); // continues anything a crash cut off (HP2)
         this.deps.log?.('conversation opened', { conversationId });
         return harness;

@@ -933,6 +933,36 @@
   font-size: 13px;
   text-align: center;
 }
+/* the "summarized" note opens to show the summary (plain text). */
+.ui-studio .st-summary-toggle {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ui-studio .st-summary-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.ui-studio .st-summary {
+  margin: 8px auto 0;
+  max-width: 640px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .ui-studio .st-user {
   display: flex;
   flex-direction: column;

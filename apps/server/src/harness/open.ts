@@ -7,13 +7,33 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
 import { createRegistry, Harness, type Conversation } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { projectView, USER_ENTRY_KIND, type ProjectedView } from './projection.ts';
+import {
+  COMPACTION_ROOM_CAP,
+  liveCompactionSettings,
+  summaryFailureOf,
+  type ExtraReserve,
+  type SummaryFailure,
+} from './compaction.ts';
+import {
+  COMPACTION_ENTRY_KIND,
+  projectView,
+  USER_ENTRY_KIND,
+  type ProjectedView,
+} from './projection.ts';
 import { modelIdFromRef, modelRefOf } from './scripted-model.ts';
 import { toolExtension, type ToolBridgeDeps } from './tool-bridge.ts';
 
 const ctx = BACKGROUND_CONTEXT;
 
 export type RunState = { running: boolean; queued: number; lastText: string | null };
+
+/**
+ * a summary was placed in the record (`compacted`), or one
+ * failed (`blocking`: an answer waited for it). A failure carries only its kind and status code.
+ */
+export type CompactionEvent =
+  | { type: 'compacted'; entryId: string; reason: string }
+  | ({ type: 'failed'; trigger: string; blocking: boolean } & SummaryFailure);
 
 export interface ConversationHarness {
   readonly conversationId: string;
@@ -41,6 +61,8 @@ export interface ConversationHarness {
   /** Called on every change of whether an answer is running; the first call is the current state. */
   onRunState(cb: (state: RunState) => void): () => void;
   runState(): RunState;
+  /** Called once for each summary placed, or failed, while the conversation is open. */
+  onCompaction(cb: (event: CompactionEvent) => void): () => void;
   /** Start (or continue) background work, including answers cut off by a crash. */
   resume(): void;
   /** What this conversation has spent so far, as Pi counts it. */
@@ -61,6 +83,10 @@ export type OpenOptions = {
   /** The agent's instructions (harness/instructions.ts). */
   instructions?: string;
   sharesFor?: (requestId: string) => MessageShare[];
+  /** room cap in tokens; `ALEXAGENT_COMPACTION_ROOM_CAP` can lower it. */
+  compactionRoomCap?: number;
+  /** Tokens added to a model's `reserveTokens` (compaction.ts `ExtraReserve`); none by default. */
+  compactionExtraReserve?: ExtraReserve;
 };
 
 export async function openConversationHarness(opts: OpenOptions): Promise<ConversationHarness> {
@@ -68,14 +94,27 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
   if (opts.tools) registry.install(toolExtension(opts.conversationId, opts.tools));
   // never open Pi files read-only on Bun.
   const storage = await openNodeSqliteStorage(opts.storagePath);
+  // Q5, D-HA5: 5 retries, each wait twice the last (2 s first: about a minute in all).
+  const retry = { maxRetries: 5, baseDelayMs: opts.retryBaseDelayMs ?? 2000 };
+  // one override per model the set knows now, so a model added later gets one.
+  const compaction = liveCompactionSettings(
+    opts.models,
+    opts.compactionRoomCap ?? COMPACTION_ROOM_CAP,
+    opts.compactionExtraReserve,
+  );
   const harness = await Harness.open(
     storage,
     {
       models: opts.models,
       registry,
       identity: { attribution: null }, // Q6
-      // Q5, D-HA5: 5 retries, each wait twice the last (2 s first: about a minute in all).
-      settings: { retry: { maxRetries: 5, baseDelayMs: opts.retryBaseDelayMs ?? 2000 } },
+      // Pi reads settings at each use; `compaction` is a getter, built only when Pi reads it.
+      settings: () => ({
+        retry,
+        get compaction() {
+          return compaction();
+        },
+      }),
       ...(opts.onReport ? { onReport: opts.onReport } : {}),
     },
     ctx,
@@ -100,6 +139,10 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
 
   let state: RunState = { running: false, queued: 0, lastText: null };
   const runListeners = new Set<(s: RunState) => void>();
+  const compactionListeners = new Set<(e: CompactionEvent) => void>();
+  const emit = (event: CompactionEvent) => {
+    for (const cb of compactionListeners) cb(event);
+  };
   const watches = new Set<() => Promise<void>>();
 
   async function watch(onView: (view: ProjectedView) => void, window = { min: 200, max: 400 }) {
@@ -117,26 +160,80 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
     return stop;
   }
 
-  // Internal watch over the newest entry only: tracks running/idle for the pool and the list.
-  await watch(
-    (view) => {
-      const last = view.items.at(-1);
-      const next: RunState = {
-        running: view.live.running,
-        queued: view.queued.length,
-        lastText: last ? last.text : state.lastText,
-      };
-      if (
-        next.running === state.running &&
-        next.queued === state.queued &&
-        next.lastText === state.lastText
-      )
-        return;
-      state = next;
-      for (const cb of runListeners) cb(state);
-    },
-    { min: 1, max: 2 },
-  );
+  // Internal watch over the newest entries: tracks running/idle for the pool and the list, and
+  // each placed summary. Every entry committed after it attached is appended (one commit adds a
+  // few at most), so a window of 16 sees each new summary entry.
+  let newestSeen: number | undefined;
+  let failureSeen: number | undefined;
+  const blockingOf = new Map<number, boolean>();
+  const handle = await root.watch(ctx, { min: 1, max: 16 });
+  const track = (view: Parameters<typeof projectView>[0]) => {
+    const first = newestSeen === undefined;
+    const newest = view.entries.at(-1)?.id;
+    if (!first)
+      for (const entry of view.entries)
+        if (entry.id > (newestSeen ?? 0) && entry.kind === COMPACTION_ENTRY_KIND) {
+          const reason = (entry.data as { reason?: unknown } | undefined)?.reason;
+          emit({
+            type: 'compacted',
+            entryId: String(entry.id),
+            reason: typeof reason === 'string' ? reason : '',
+          });
+        }
+    if (newest !== undefined && (newestSeen === undefined || newest > newestSeen))
+      newestSeen = newest;
+    const live = view.docs['pi.live'] as
+      | {
+          compactions?: { taskId: number; blocking: boolean }[];
+          compactionFailure?: { taskId: number; trigger: string; error: string };
+        }
+      | undefined;
+    for (const c of live?.compactions ?? []) blockingOf.set(c.taskId, c.blocking);
+    const failure = live?.compactionFailure;
+    if (failure && failure.taskId !== failureSeen) {
+      failureSeen = failure.taskId;
+      if (!first)
+        emit({
+          type: 'failed',
+          trigger: failure.trigger,
+          blocking: blockingOf.get(failure.taskId) ?? false,
+          ...summaryFailureOf(failure.error),
+        });
+    }
+    if (!live?.compactions?.length) blockingOf.clear();
+    const tail = view.entries.slice(-2);
+    const cut = view.entries.length > tail.length ? view.entries.at(-3) : undefined;
+    const before = cut ? cut.id : view.before;
+    const projected = projectView({
+      ...view,
+      entries: tail,
+      ...(before === undefined ? {} : { before }),
+    });
+    const last = projected.items.at(-1);
+    const next: RunState = {
+      running: projected.live.running,
+      queued: projected.queued.length,
+      lastText: last ? last.text : state.lastText,
+    };
+    if (
+      next.running === state.running &&
+      next.queued === state.queued &&
+      next.lastText === state.lastText
+    )
+      return;
+    state = next;
+    for (const cb of runListeners) cb(state);
+  };
+  handle.start((call) => {
+    if (call.kind === 'value') track(call.value);
+    return Promise.resolve();
+  });
+  track(handle.value);
+  // An entry id the first value didn't hold still counts as new.
+  newestSeen ??= 0;
+  watches.add(async () => {
+    await handle.stop();
+  });
 
   return {
     conversationId: opts.conversationId,
@@ -198,6 +295,10 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
       return () => runListeners.delete(cb);
     },
     runState: () => state,
+    onCompaction(cb) {
+      compactionListeners.add(cb);
+      return () => compactionListeners.delete(cb);
+    },
     resume: () => harness.resume(),
     async usage() {
       const all = await harness.usage(ctx);
@@ -212,6 +313,7 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
     async close() {
       await Promise.all([...watches].map((stop) => stop()));
       runListeners.clear();
+      compactionListeners.clear();
       await harness.close(ctx);
     },
   };
