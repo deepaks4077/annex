@@ -3,7 +3,7 @@
 Annex is an AI helper for your Mac. You give its assistant, Alex, a folder and a task in plain
 words, and Alex does the work and shows you what changed.
 
-![Annex: a conversation where Alex sums up four receipts from a folder copy in a table, saves summary.csv, and waits for you to apply the new file to your folder](.github/assets/annex-conversation.png)
+![Annex: a new conversation, with a sidebar of conversations, Shared and the model picker at the top, and suggestions such as "Summarise a PDF" and "Tidy a folder of receipts"](.github/assets/annex-new-conversation.png)
 
 - **Alex works on its own computer:** a small, separate one inside your Mac.
 - **It works on copies of your folders.** Nothing of yours changes until you say so.
