@@ -1,21 +1,24 @@
 import { Database } from 'bun:sqlite';
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   DEFAULT_MEMORY_LIMITS,
+  type MemoryCard,
   type MemoryItem,
   type MemoryLine,
   type MemoryLimits,
   type MemoryView,
+  type RefusalCode,
 } from '@alexagent/protocol';
 import { estimateTextTokens } from '@earendil-works/pi-ai/utils/estimate';
+import { allowEverything, issueTicket } from '../src/approvals/gate.ts';
 import { loadConfig } from '../src/config.ts';
 import { estimateTokens } from '../src/memory/estimate.ts';
 import { migrateMemory } from '../src/memory/migrate.ts';
 import { createMemoryService } from '../src/memory/service.ts';
-import type { MemoryDeps } from '../src/memory/types.ts';
+import type { MemoryDeps, MemoryWriteInput } from '../src/memory/types.ts';
 import { openDatabase } from '../src/runtime/sqlite.ts';
 
 const FIRST = 'conversation-a';
@@ -1141,4 +1144,1147 @@ test('events isolate failures and log only fixed codes', () => {
     },
   );
   expect(fixture.logs).toEqual(['memory_listener_failed', 'memory_listener_failed']);
+});
+
+const suggestion = {
+  kind: 'add',
+  text: 'Prefers to read short replies.',
+  topics: ['preferences'],
+} satisfies MemoryWriteInput['changes'][number];
+
+function toolRequest(toolCallId: string, conversationId = FIRST, tool = 'memory_write') {
+  return { conversationId, toolCallId, tool, args: {}, runsIn: 'none' as const };
+}
+
+function propose(memory: Memory, input: MemoryWriteInput, call = 'call', conversation = FIRST) {
+  return memory.propose(
+    issueTicket(toolRequest(call, conversation), { handedTo: 'memory' }),
+    input,
+  );
+}
+
+function suggest(memory: Memory, input: MemoryWriteInput, call = 'call'): MemoryCard {
+  const result = propose(memory, input, call);
+  if (!('cardId' in result)) throw new Error('Expected a memory card');
+  const card = memory.conversationState(FIRST).cards.find(({ id }) => id === result.cardId);
+  if (!card) throw new Error('Expected a memory card in the conversation');
+  return card;
+}
+
+function autoLine(memory: Memory, call = 'call') {
+  const line = memory
+    .conversationState(FIRST)
+    .lines.find((line) => line.kind === 'auto' && line.toolCallId === call);
+  if (line?.kind !== 'auto') throw new Error('Expected an automatic memory line');
+  return line;
+}
+
+function undoId(memory: Memory, call = 'call'): string {
+  const id = autoLine(memory, call).undoId;
+  if (!id) throw new Error('Expected a pending Undo');
+  return id;
+}
+
+function automaticAdd(memory: Memory, call = 'call'): MemoryItem {
+  const result = propose(memory, { changes: [suggestion] }, call);
+  if (!('saved' in result)) throw new Error('Expected an automatic save');
+  const item = memory.view().items.find(({ id }) => id === result.saved);
+  if (!item) throw new Error('Expected the saved memory in the list');
+  return item;
+}
+
+test('rule table: a tidy-up creates one card with every applicable reason', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const target = add(memory, 'Walks home on weekday afternoons.');
+  const merged = add(memory, 'Prefers low-impact exercise.', ['health']);
+  show(memory, 'before');
+  memory.markWebPage(FIRST, AT);
+  const card = suggest(memory, {
+    changes: [
+      {
+        kind: 'change',
+        memoryId: target.id,
+        text: 'Walks home for exercise.',
+        merges: [merged.id],
+      },
+      suggestion,
+    ],
+    makesRoomFor: 1,
+    askFirst: true,
+    reason: 'These memories overlap.',
+  });
+  expect(card).toMatchObject({
+    kind: 'tidy-up',
+    makesRoomFor: card.items[2]?.itemId,
+    sensitive: true,
+    webPage: true,
+    flaggedByAlex: true,
+    reason: 'These memories overlap.',
+    items: [
+      { kind: 'change', memoryId: target.id, mergedFrom: [merged.id] },
+      { kind: 'forget', memoryId: merged.id, memoryVersion: merged.version, oldText: merged.text },
+      { kind: 'add', text: suggestion.text },
+    ],
+  });
+  expect(memory.conversationState(FIRST).cards).toHaveLength(1);
+  expect(memory.view().items).toHaveLength(2);
+});
+
+test('rule table: Ask before saving creates a card for each single operation', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const target = add(memory, 'Prefers the first train in the morning.');
+  show(memory, 'before');
+  const changes: MemoryWriteInput['changes'] = [
+    suggestion,
+    { kind: 'change', memoryId: target.id, text: 'Prefers the last train at night.' },
+    { kind: 'forget', memoryId: target.id },
+  ];
+  for (const [index, change] of changes.entries()) {
+    const card = suggest(memory, { changes: [change] }, `call-${index}`);
+    expect(card.status).toBe('open');
+    expect(card.items[0]?.kind).toBe(change.kind);
+  }
+  expect(memory.view().items).toEqual([target]);
+});
+
+test('rule table: sensitive old and new topics each force a card', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const target = add(memory, 'Budgets weekly for the household.', ['money']);
+  show(memory, 'before');
+  const changed = suggest(memory, {
+    changes: [
+      { kind: 'change', memoryId: target.id, text: 'Reviews costs monthly.', topics: ['home'] },
+    ],
+  });
+  const added = suggest(
+    memory,
+    {
+      changes: [{ ...suggestion, topics: ['health'] }],
+    },
+    'second',
+  );
+  expect(changed.sensitive).toBe(true);
+  expect(added.sensitive).toBe(true);
+  expect(memory.view().items).toEqual([target]);
+});
+
+test('rule table: Alex can request a card and show its reason', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const card = suggest(memory, {
+    changes: [suggestion],
+    askFirst: true,
+    reason: 'It may be a one-off.',
+  });
+  expect(card).toMatchObject({
+    kind: 'single',
+    flaggedByAlex: true,
+    reason: 'It may be a one-off.',
+  });
+  expect(memory.view().items).toEqual([]);
+});
+
+test('rule table: a whole-page mark forces later cards in its own conversation', () => {
+  using fixture = setup();
+  const { memory, settings, deps } = fixture;
+  settings.askFirst = false;
+  memory.markWebPage(FIRST, AT);
+  const reopened = createMemoryService(deps);
+  const card = suggest(reopened, { changes: [suggestion], askFirst: false });
+  expect(card).toMatchObject({ webPage: true, flaggedByAlex: false });
+  expect(propose(reopened, { changes: [suggestion] }, 'call', SECOND)).toHaveProperty('saved');
+});
+
+test('rule table: a plain single proposal saves immediately and emits an Undo line', () => {
+  using fixture = setup();
+  const { db, memory, settings } = fixture;
+  settings.askFirst = false;
+  const lines: MemoryLine[] = [];
+  memory.subscribe(FIRST, (event) => {
+    expect(db.inTransaction).toBe(false);
+    if ('line' in event) lines.push(event.line);
+  });
+  // Outside content is determined by Memory's own record, even with a forged input flag.
+  const input = { changes: [suggestion], outsideSince: AT, webPage: true, askFirst: false };
+  const result = propose(memory, input);
+  expect(result).toHaveProperty('saved');
+  expect(memory.conversationState(FIRST).cards).toEqual([]);
+  expect(lines).toEqual(memory.conversationState(FIRST).lines);
+  expect(lines[0]).toMatchObject({
+    kind: 'auto',
+    action: 'add',
+    state: 'saved',
+    toolCallId: 'call',
+    text: suggestion.text,
+    undoUntil: '2026-11-30T12:00:30.000Z',
+  });
+});
+
+test('propose requires the original hand-off ticket for memory_write', async () => {
+  using fixture = setup();
+  const { db, memory } = fixture;
+  const request = toolRequest('call');
+  const plain = await allowEverything.check(request);
+  if (plain.kind !== 'allow') throw new Error('Expected a plain ticket');
+  const handed = issueTicket(request, { handedTo: 'memory' });
+  const otherTool = issueTicket({ ...request, tool: 'web_search' });
+  for (const candidate of [
+    plain.ticket,
+    issueTicket(request),
+    { ...handed },
+    issueTicket({ ...request, tool: 'web_search' }, { handedTo: 'memory' }),
+    { ...otherTool, handedTo: 'memory' as const },
+  ]) {
+    expect(memory.propose(candidate, { changes: [suggestion] })).toEqual({
+      refused: 'not_handed_off',
+    });
+  }
+  expect(db.query('SELECT * FROM memory_tool_results').all()).toEqual([]);
+});
+
+test('tool results survive restart and are replayed before settings or argument checks', () => {
+  using temp = tempDatabase();
+  let saved: string;
+  {
+    using first = setup({ path: temp.path });
+    first.settings.askFirst = false;
+    saved = automaticAdd(first.memory).id;
+  }
+  using second = setup({ path: temp.path });
+  second.settings.enabled = false;
+  expect(propose(second.memory, { changes: [] })).toEqual({ saved });
+  expect(propose(second.memory, { changes: [suggestion] }, 'call', SECOND)).toEqual({
+    refused: 'memory_off',
+  });
+  second.settings.enabled = true;
+  expect(propose(second.memory, { changes: [] }, 'call', SECOND)).toEqual({
+    refused: 'memory_off',
+  });
+  expect(
+    propose(
+      second.memory,
+      {
+        changes: [{ ...suggestion, text: '  PREFERS to READ\tshort replies.  ' }],
+      },
+      'duplicate',
+    ),
+  ).toEqual({ refused: 'already_saved', memoryId: saved });
+  expect(second.memory.view().items).toHaveLength(1);
+  expect(second.memory.conversationState(FIRST).lines).toHaveLength(1);
+  expect(
+    JSON.stringify(second.db.query('SELECT result FROM memory_tool_results').all()),
+  ).not.toContain(suggestion.text);
+});
+
+test('proposal validation rejects invalid targets, tidy-up indices, topics, lengths, and secrets', () => {
+  using fixture = setup();
+  const { memory, db } = fixture;
+  const target = add(memory, 'Lives close to two primary schools.');
+  const forgotten = add(memory, 'Keeps a red bicycle in the garage.');
+  show(memory, 'before');
+  expect(forget(memory, forgotten)).toEqual({ ok: true });
+  const remove = { kind: 'forget', memoryId: target.id } as const;
+  const change = {
+    kind: 'change',
+    memoryId: target.id,
+    text: 'Moved close to a middle school.',
+  } as const;
+  const key = 'sk-or-v1-TESTKEY' + 'a'.repeat(57);
+  const cases: [
+    MemoryWriteInput,
+    Exclude<RefusalCode, 'already_saved' | 'memory_full' | 'still_too_full'>,
+  ][] = [
+    [{ changes: [] }, 'bad_input'],
+    [{ changes: [suggestion, remove], makesRoomFor: 2 }, 'bad_input'],
+    [{ changes: [change, remove] }, 'bad_input'],
+    [{ changes: [{ ...change, merges: [] }] }, 'bad_input'],
+    [{ changes: [{ ...change, merges: [target.id] }] }, 'bad_input'],
+    [{ changes: [{ ...change, merges: ['unknown'] }] }, 'unknown_memory'],
+    [{ changes: [{ ...remove, memoryId: forgotten.id }] }, 'no_longer_exists'],
+    [{ changes: [{ ...remove, memoryId: '' }] }, 'bad_input'],
+    [{ changes: [{ ...suggestion, topics: ['made-up'] }] }, 'unknown_topic'],
+    [{ changes: [{ ...suggestion, topics: ['home', 'home'] }] }, 'bad_input'],
+    [{ changes: [{ ...suggestion, topics: [] }] }, 'bad_input'],
+    [{ changes: [{ ...suggestion, topics: ['home', 'work', 'family', 'personal'] }] }, 'bad_input'],
+    [{ changes: [{ ...suggestion, text: '123456789' }] }, 'too_short'],
+    [{ changes: [{ ...suggestion, text: 'x'.repeat(301) }] }, 'too_long'],
+    [{ changes: [{ ...suggestion, text: key }] }, 'looks_like_secret'],
+    [{ changes: [suggestion], reason: key }, 'looks_like_secret'],
+    [{ changes: [suggestion], reason: 'x'.repeat(121) }, 'too_long'],
+  ];
+  for (const [index, [input, refused]] of cases.entries()) {
+    expect(propose(memory, input, `bad-${index}`)).toEqual({ refused });
+  }
+  expect(db.query('SELECT * FROM memory_card_items').all()).toEqual([]);
+  expect(db.query('SELECT * FROM memory_undo').all()).toEqual([]);
+  expect(JSON.stringify(db.query('SELECT result FROM memory_tool_results').all())).not.toContain(
+    key,
+  );
+  expect(memory.view().items).toEqual([target]);
+});
+
+test('proposal caps count open cards and items after merge expansion', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  for (const call of ['one', 'two', 'three']) suggest(memory, { changes: [suggestion] }, call);
+  expect(propose(memory, { changes: [suggestion] }, 'four')).toEqual({
+    refused: 'too_many_open_cards',
+  });
+  expect(
+    propose(
+      memory,
+      {
+        changes: [
+          {
+            kind: 'change',
+            memoryId: 'target',
+            text: suggestion.text,
+            merges: Array.from({ length: 20 }, (_, index) => `merged-${index}`),
+          },
+        ],
+      },
+      'oversized',
+    ),
+  ).toEqual({ refused: 'card_too_large' });
+});
+
+test('card edits are validated and decisions publish and persist without text', () => {
+  using temp = tempDatabase();
+  using fixture = setup({ path: temp.path });
+  const { db, memory, deps } = fixture;
+  const events: MemoryCard[] = [];
+  memory.subscribe(FIRST, (event) => {
+    expect(db.inTransaction).toBe(false);
+    if ('card' in event) events.push(event.card);
+  });
+  const card = suggest(memory, { changes: [suggestion] });
+  expect(events).toHaveLength(1);
+  const [item] = card.items;
+  if (!item) throw new Error('Expected a card item');
+  const reopened = createMemoryService(deps);
+  const decision = { revision: card.revision, accept: true };
+  expect(reopened.decide(SECOND, card.id, decision)).toEqual({ refused: 'no_longer_exists' });
+  expect(
+    reopened.decide(FIRST, card.id, {
+      ...decision,
+      items: [{ itemId: item.itemId, include: true, text: 'sk-ant-TESTKEY' + 'a'.repeat(45) }],
+    }),
+  ).toEqual({ refused: 'looks_like_secret' });
+  expect(
+    memory.decide(FIRST, card.id, {
+      ...decision,
+      items: [
+        {
+          itemId: item.itemId,
+          include: true,
+          text: 'Prefers a short answer and a link.',
+          topics: ['work'],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    ok: true,
+    card: { status: 'accepted', items: [{ kind: 'add', itemId: item.itemId }] },
+  });
+  expect(events).toHaveLength(2);
+  const accepted = events[1];
+  if (!accepted) throw new Error('Expected a card event after acceptance');
+  expect(accepted.items[0]?.text).toBeUndefined();
+  expect(reopened.conversationState(FIRST).cards).toEqual([accepted]);
+  expect(memory.view().items[0]).toMatchObject({
+    text: 'Prefers a short answer and a link.',
+    topics: ['work'],
+    source: 'from Lisbon trip plan · edited by you',
+  });
+  expect(memory.decide(FIRST, card.id, decision)).toEqual({ conflict: true, card: accepted });
+  expect(bytes(temp.path).includes(suggestion.text)).toBe(false);
+  expect(bytes(temp.path + '-wal').includes(suggestion.text)).toBe(false);
+});
+
+test('stale tool versions force a card, and later edits and deletes require a fresh revision', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const before = add(memory, 'Keeps a red bicycle in the garage.');
+  show(memory, 'before');
+  const middle = edit(memory, before, 'Keeps a blue bicycle in the garage.');
+  const input = {
+    changes: [{ kind: 'change', memoryId: before.id, text: 'Parks the bicycle in the shed.' }],
+  } satisfies MemoryWriteInput;
+  const card = suggest(memory, input);
+  expect(card.items[0]).toMatchObject({ oldText: middle.text, memoryVersion: middle.version });
+  const latest = edit(memory, middle, 'Keeps a green bicycle in the garage.', ['home']);
+  const result = memory.decide(FIRST, card.id, { revision: card.revision, accept: true });
+  expect(result).toMatchObject({
+    conflict: true,
+    card: {
+      revision: card.revision + 1,
+      items: [{ oldText: latest.text, memoryVersion: latest.version, topics: ['home'] }],
+    },
+  });
+  expect(memory.decide(FIRST, card.id, { revision: card.revision, accept: true })).toEqual(result);
+  expect(
+    memory.decide(FIRST, card.id, { revision: card.revision + 1, accept: true }),
+  ).toMatchObject({ ok: true });
+  expect(memory.view().items[0]?.topics).toEqual(['home']);
+  expect(
+    propose(
+      memory,
+      {
+        changes: [{ kind: 'change', memoryId: before.id, text: 'Now parks the bicycle outside.' }],
+      },
+      'own-change',
+    ),
+  ).toEqual({ saved: before.id });
+
+  const open = suggest(memory, { ...input, askFirst: true }, 'to-delete');
+  const current = memory.view().items[0];
+  if (!current) throw new Error('Expected a saved memory');
+  expect(forget(memory, current)).toEqual({ ok: true });
+  expect(memory.decide(FIRST, open.id, { revision: open.revision, accept: true })).toMatchObject({
+    conflict: true,
+    card: { status: 'gone', revision: open.revision + 1 },
+  });
+  expect(memory.conversationState(FIRST).cards.at(-1)?.items[0]?.oldText).toBeUndefined();
+});
+
+test('memory off disables card decisions until it is turned back on', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  const card = suggest(memory, { changes: [suggestion] });
+  const choice = { revision: card.revision, accept: true };
+  settings.enabled = false;
+  expect(memory.decide(FIRST, card.id, choice)).toEqual({ refused: 'memory_off' });
+  expect(memory.conversationState(FIRST).cards[0]).toEqual(card);
+  settings.enabled = true;
+  expect(memory.decide(FIRST, card.id, choice)).toMatchObject({ ok: true });
+});
+
+test('competing cards touching one memory refresh the losing card', () => {
+  using fixture = setup();
+  const { memory, deps } = fixture;
+  const secondService = createMemoryService(deps);
+  const item = add(memory, 'Likes to travel on early trains.');
+  show(memory, 'before');
+  const cards = ['Likes to travel on early boats.', 'Likes to travel on early buses.'].map(
+    (text, index) =>
+      suggest(memory, { changes: [{ kind: 'change', memoryId: item.id, text }] }, `call-${index}`),
+  );
+  const [first, second] = cards;
+  if (!first || !second) throw new Error('Expected two cards');
+  expect(memory.decide(FIRST, first.id, { revision: first.revision, accept: true })).toMatchObject({
+    ok: true,
+  });
+  expect(
+    secondService.decide(FIRST, second.id, { revision: second.revision, accept: true }),
+  ).toMatchObject({ conflict: true, card: { items: [{ oldText: first.items[0]?.text }] } });
+});
+
+test('tidy-up preview and Review each use projected tokens and apply atomically', () => {
+  using fixture = setup();
+  const { memory, settings, windows } = fixture;
+  settings.askFirst = false;
+  const long = add(memory, 'Keeps paper sketches in the cabinet. '.repeat(7));
+  const keep = add(memory, 'Likes to keep reference books nearby.');
+  show(memory, 'before');
+  const before = memory.view();
+  const cap = memory.usage().tokens;
+  windows.set(DEFAULT, cap * 20);
+  const input = { changes: [suggestion] };
+  const full = propose(memory, input);
+  expect(full).toMatchObject({ refused: 'memory_full', limit: cap });
+  if (!('wouldUse' in full)) throw new Error('Expected projected token usage');
+  expect(full.wouldUse).toBeGreaterThan(cap);
+  expect(memory.conversationState(FIRST).cards).toEqual([]);
+  const card = suggest(
+    memory,
+    {
+      changes: [
+        {
+          kind: 'change',
+          text: 'Stores paper sketches at home.',
+          memoryId: keep.id,
+          merges: [long.id],
+        },
+        suggestion,
+      ],
+      makesRoomFor: 1,
+    },
+    'tidy-up',
+  );
+  const mergedItem = card.items.find(({ memoryId }) => memoryId === long.id);
+  if (!mergedItem) throw new Error('Expected a merged item');
+  const decision = { revision: card.revision, accept: true };
+  expect(
+    memory.decide(FIRST, card.id, {
+      ...decision,
+      items: [{ itemId: mergedItem.itemId, include: false }],
+    }),
+  ).toEqual({ refused: 'still_too_full' });
+  expect(memory.view()).toEqual(before);
+  expect(memory.decide(FIRST, card.id, decision)).toMatchObject({ ok: true });
+  expect(
+    memory
+      .view()
+      .items.map(({ text }) => text)
+      .sort(),
+  ).toEqual(['Stores paper sketches at home.', suggestion.text].sort());
+  expect(propose(memory, input)).toEqual(full);
+});
+
+test('a tidy-up that reduces an over-limit list can keep an unticked merged memory', () => {
+  using fixture = setup();
+  const { memory, windows } = fixture;
+  const first = add(memory, 'Keeps paper sketches in the cabinet. '.repeat(7));
+  const second = add(memory, 'Stores watercolour sketches in the hall. '.repeat(5));
+  show(memory, 'before');
+  windows.set(DEFAULT, 20 * 20);
+  const card = suggest(memory, {
+    changes: [
+      {
+        kind: 'change',
+        text: 'Stores paper sketches at home.',
+        memoryId: first.id,
+        merges: [second.id],
+      },
+    ],
+  });
+  const merged = card.items.find(({ memoryId }) => memoryId === second.id);
+  if (!merged) throw new Error('Expected a merged item');
+  expect(
+    memory.decide(FIRST, card.id, {
+      revision: card.revision,
+      accept: true,
+      items: [{ itemId: merged.itemId, include: false }],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(memory.view().items).toContainEqual(second);
+  const usage = memory.usage();
+  expect(usage.tokens).toBeGreaterThan(usage.limitTokens);
+});
+
+test('declined and edited card outcomes are text-free and stable on retries', () => {
+  using temp = tempDatabase();
+  using first = setup({ path: temp.path });
+  const { db, memory } = first;
+  show(memory, 'previous');
+  const marker = 'Alex wondered whether to save the weekend habit.';
+  const rejected = suggest(memory, { changes: [{ ...suggestion, text: marker }] }, 'decline');
+  expect(
+    memory.decide(FIRST, rejected.id, { revision: rejected.revision, accept: false }),
+  ).toMatchObject({ ok: true, card: { status: 'declined' } });
+  expect(bytes(temp.path).includes(marker)).toBe(false);
+  expect(bytes(temp.path + '-wal').includes(marker)).toBe(false);
+  const card = suggest(memory, { changes: [suggestion] }, 'edit');
+  const item = card.items[0];
+  if (!item) throw new Error('Expected a card item');
+  expect(
+    memory.decide(FIRST, card.id, {
+      revision: card.revision,
+      accept: true,
+      items: [
+        { itemId: item.itemId, include: true, text: 'Prefers to read answers with examples.' },
+      ],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(show(memory, 'other', SECOND).changes).toBeUndefined();
+  expect(show(memory, 'previous').changes).toBeUndefined();
+  const next = show(memory, 'next').changes;
+  expect(next).toContain('declined a memory you suggested here');
+  expect(next).toContain('accepted a memory suggestion here with edits');
+  expect(next).not.toContain(marker);
+  expect(next).not.toContain('Prefers to read answers');
+  expect(db.query('SELECT outcome_noted_request FROM memory_cards ORDER BY rowid').all()).toEqual([
+    { outcome_noted_request: 'next' },
+    { outcome_noted_request: 'next' },
+  ]);
+  const reopened = createMemoryService(first.deps);
+  expect(show(reopened, 'next').changes).toBe(next);
+  expect(show(reopened, 'later').changes).toBeUndefined();
+});
+
+test('Undo of an add erases it and tells its conversation on the next person message', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  show(memory, 'before');
+  const saved = automaticAdd(memory);
+  const id = undoId(memory);
+  fixture.time('2026-11-30T12:00:29.999Z');
+  expect(memory.undo(id)).toEqual({ ok: true });
+  expect(memory.undo(id)).toEqual({ refused: 'no_longer_exists' });
+  expect(memory.view().items).toEqual([]);
+  expect(autoLine(memory)).toMatchObject({ action: 'add', state: 'undone' });
+  expect(autoLine(memory).text).toBeUndefined();
+  expect(show(memory, 'before').changes).toBeUndefined();
+  const next = show(memory, 'next').changes;
+  expect(next).toContain('Forgotten: [' + saved.id + ']');
+  expect(next).not.toContain(saved.text);
+  expect(show(memory, 'next').changes).toBe(next);
+  expect(show(memory, 'later').changes).toBeUndefined();
+});
+
+test('Undo of a change restores its previous content and refuses after a later edit', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const original = add(memory, 'Prefers to travel by train.', ['interests', 'personal']);
+  show(memory, 'before');
+  const change = {
+    kind: 'change',
+    memoryId: original.id,
+    text: 'Prefers to travel by ferry.',
+    topics: ['preferences'],
+  } as const;
+  const input = { changes: [{ ...change, topics: [...change.topics] }] };
+  expect(propose(memory, input)).toEqual({ saved: original.id });
+  expect(autoLine(memory)).toMatchObject({ action: 'change', text: change.text });
+  expect(memory.undo(undoId(memory))).toEqual({ ok: true });
+  const restored = memory.view().items[0];
+  expect(restored).toMatchObject({ ...original, version: original.version + 2 });
+  show(memory, 'after-undo');
+  expect(propose(memory, input, 'second')).toEqual({ saved: original.id });
+  const secondUndo = undoId(memory, 'second');
+  const current = memory.view().items[0];
+  if (!current) throw new Error('Expected a memory to remain');
+  const updated = edit(memory, current, 'Prefers to travel by tram.');
+  expect(memory.undo(secondUndo)).toEqual({ refused: 'no_longer_exists' });
+  expect(memory.view().items).toEqual([updated]);
+});
+
+test('Undo of a forget restores source and approval dates with a new version', () => {
+  using fixture = setup();
+  const { db, memory, settings } = fixture;
+  const card = suggest(memory, { changes: [suggestion] }, 'add-with-card');
+  expect(memory.decide(FIRST, card.id, { revision: card.revision, accept: true })).toMatchObject({
+    ok: true,
+  });
+  const original = db.query('SELECT * FROM memories').get();
+  const saved = memory.view().items[0];
+  if (!saved) throw new Error('Expected a memory to remain');
+  const input = { changes: [{ kind: 'forget', memoryId: saved.id }] } satisfies MemoryWriteInput;
+  const olderCard = suggest(memory, input, 'older-forget');
+  settings.askFirst = false;
+  fixture.time(LATER);
+  expect(propose(memory, input)).toEqual({ saved: saved.id });
+  expect(memory.view().items).toEqual([]);
+  expect(autoLine(memory)).toMatchObject({ action: 'forget', text: saved.text });
+  expect(memory.undo(undoId(memory))).toEqual({ ok: true });
+  expect(db.query('SELECT * FROM memories').get()).toMatchObject({
+    ...(original as Record<string, unknown>),
+    last_revision: 3,
+    version: saved.version + 1,
+    updated_at: LATER,
+  });
+  expect(memory.view().items[0]?.topics).toEqual(saved.topics);
+  expect(
+    memory.decide(FIRST, olderCard.id, { revision: olderCard.revision, accept: true }),
+  ).toMatchObject({ conflict: true });
+  show(memory, 'before-second-forget');
+  expect(propose(memory, input, 'second-forget')).toEqual({ saved: saved.id });
+  const secondUndo = undoId(memory, 'second-forget');
+  memory.forgetAll('forget');
+  expect(memory.undo(secondUndo)).toEqual({ refused: 'no_longer_exists' });
+});
+
+test('Undo refuses at the exact deadline and the timer erases forgotten text', () => {
+  using temp = tempDatabase();
+  using fixture = setup({ path: temp.path });
+  const { db, memory, settings } = fixture;
+  const pending = spyOn(globalThis, 'setTimeout');
+  try {
+    settings.askFirst = false;
+    const saved = add(memory, 'Stores the only paper copy in a drawer.');
+    show(memory, 'before');
+    const input = { changes: [{ kind: 'forget', memoryId: saved.id }] } satisfies MemoryWriteInput;
+    expect(propose(memory, input)).toEqual({ saved: saved.id });
+    const id = undoId(memory);
+    expect(
+      bytes(temp.path).includes(saved.text) || bytes(temp.path + '-wal').includes(saved.text),
+    ).toBe(true);
+    const callback = pending.mock.calls.find(([, delay]) => delay === 30_000)?.[0];
+    if (typeof callback !== 'function')
+      throw new Error('Expected the service to schedule the expiry');
+    fixture.time('2026-11-30T12:00:30.000Z');
+    expect(autoLine(memory).undoId).toBeUndefined();
+    const events: MemoryLine[] = [];
+    memory.subscribe(FIRST, (event) => {
+      if ('line' in event) events.push(event.line);
+    });
+    callback();
+    expect(events.at(-1)).toMatchObject({ action: 'forget', state: 'expired' });
+    expect(db.query('SELECT * FROM memory_undo').all()).toEqual([]);
+    expect(autoLine(memory).text).toBeUndefined();
+    expect(memory.undo(id)).toEqual({ refused: 'no_longer_exists' });
+    expect(bytes(temp.path).includes(saved.text)).toBe(false);
+    expect(bytes(temp.path + '-wal').includes(saved.text)).toBe(false);
+  } finally {
+    pending.mockRestore();
+  }
+});
+
+test('startup sweep expires overdue Undo and a quick restart can still undo', () => {
+  using temp = tempDatabase();
+  let id: string;
+  {
+    using first = setup({ path: temp.path });
+    first.settings.askFirst = false;
+    automaticAdd(first.memory);
+    id = undoId(first.memory);
+  }
+  {
+    using second = setup({ path: temp.path });
+    second.time(LATER);
+    second.memory.sweep(new Date(LATER));
+    expect(second.memory.undo(id)).toEqual({ ok: true });
+    second.settings.askFirst = false;
+    automaticAdd(second.memory, 'another');
+    id = undoId(second.memory, 'another');
+  }
+  using third = setup({ path: temp.path });
+  const future = '2026-11-30T12:00:31.000Z';
+  third.time(future);
+  third.memory.sweep(new Date(future));
+  expect(third.db.query('SELECT * FROM memory_undo').all()).toEqual([]);
+  expect(autoLine(third.memory, 'another')).toMatchObject({ state: 'expired', action: 'add' });
+  expect(third.memory.undo(id)).toEqual({ refused: 'no_longer_exists' });
+  expect(third.memory.view().items[0]?.text).toBe(suggestion.text);
+});
+
+test('editing and forgetting on the page republish automatic lines after the Undo window', () => {
+  using temp = tempDatabase();
+  using fixture = setup({ path: temp.path });
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const saved = automaticAdd(memory);
+  const future = '2026-11-30T12:00:31.000Z';
+  fixture.time(future);
+  memory.sweep(new Date(future));
+  const events: MemoryLine[] = [];
+  memory.subscribe(FIRST, (event) => {
+    if ('line' in event) events.push(event.line);
+  });
+  const changed = edit(memory, saved, 'Prefers answers with plain language.');
+  expect(events.at(-1)).toMatchObject({ action: 'add', text: changed.text, state: 'expired' });
+  expect(forget(memory, changed)).toEqual({ ok: true });
+  expect(events).toHaveLength(2);
+  expect(events.at(-1)).toEqual(autoLine(memory));
+  expect(events.at(-1)).not.toHaveProperty('text');
+  for (const text of [saved.text, changed.text]) {
+    expect(bytes(temp.path).includes(text)).toBe(false);
+    expect(bytes(temp.path + '-wal').includes(text)).toBe(false);
+  }
+});
+
+test('Forget everything closes open cards and removes pending Undo text in every conversation', () => {
+  using fixture = setup();
+  const { db, memory, settings } = fixture;
+  const card = suggest(memory, { changes: [suggestion] });
+  const saved = add(memory, 'Keeps the postal receipts in a drawer.');
+  show(memory, 'before', SECOND);
+  settings.askFirst = false;
+  expect(
+    propose(memory, { changes: [{ kind: 'forget', memoryId: saved.id }] }, 'forget', SECOND),
+  ).toEqual({ saved: saved.id });
+  const events: unknown[] = [];
+  memory.subscribe(FIRST, (event) => events.push(event));
+  memory.subscribe(SECOND, (event) => events.push(event));
+  memory.forgetAll('forget');
+  expect(events).toMatchObject([
+    { card: { id: card.id, status: 'closed' } },
+    { line: { action: 'forget', state: 'expired' } },
+  ]);
+  expect(events).toEqual([
+    { card: memory.conversationState(FIRST).cards[0] },
+    { line: memory.conversationState(SECOND).lines[0] },
+  ]);
+  expect(JSON.stringify(events)).not.toContain(saved.text);
+  expect(JSON.stringify(events)).not.toContain(suggestion.text);
+  expect(db.query('SELECT * FROM memory_undo').all()).toEqual([]);
+});
+
+test('conversation deletion refuses proposals, decisions, and Undo before cleanup runs', () => {
+  using fixture = setup();
+  const { db, memory, settings, titles } = fixture;
+  settings.askFirst = false;
+  const saved = automaticAdd(memory);
+  const undo = undoId(memory);
+  settings.askFirst = true;
+  const card = suggest(
+    memory,
+    { changes: [{ ...suggestion, text: 'Prefers paper notebooks.' }] },
+    'card',
+  );
+  titles.delete(FIRST);
+  expect(memory.decide(FIRST, card.id, { revision: card.revision, accept: true })).toEqual({
+    refused: 'conversation_gone',
+  });
+  expect(memory.undo(undo)).toEqual({ refused: 'conversation_gone' });
+  expect(propose(memory, { changes: [] })).toEqual({ refused: 'conversation_gone' });
+  memory.forgetConversation(FIRST);
+  memory.forgetConversation(FIRST);
+  for (const table of [
+    'memory_cards',
+    'memory_card_items',
+    'memory_undo',
+    'memory_lines',
+    'memory_tool_results',
+  ])
+    expect(db.query('SELECT * FROM ' + table).all()).toEqual([]);
+  expect(memory.view().items).toMatchObject([
+    { id: saved.id, source: 'saved by Alex · from a deleted conversation' },
+  ]);
+});
+
+test('a failed tool-result write rolls back the save and Undo before a clean retry', () => {
+  using fixture = setup();
+  const { db, memory, settings, logs } = fixture;
+  settings.askFirst = false;
+  const events: unknown[] = [];
+  memory.subscribe(FIRST, (event) => events.push(event));
+  memory.onChange((view) => events.push(view));
+  db.run(`
+    CREATE TRIGGER reject_tool_result BEFORE INSERT ON memory_tool_results
+    BEGIN SELECT RAISE(ABORT, 'Private text from a failed write'); END;
+  `);
+  expect(() => propose(memory, { changes: [suggestion] })).toThrow('memory_write_failed');
+  expect(memory.view()).toEqual({ revision: 0, items: [] });
+  expect(db.query('SELECT * FROM memory_undo').all()).toEqual([]);
+  expect(db.query('SELECT * FROM memory_tool_results').all()).toEqual([]);
+  expect(events).toEqual([]);
+  expect(logs).toEqual([]);
+  db.run('DROP TRIGGER reject_tool_result');
+  expect(propose(memory, { changes: [suggestion] })).toHaveProperty('saved');
+  expect(events).toHaveLength(2);
+});
+
+test('a single card refuses when the limit drops between proposal and acceptance', () => {
+  using fixture = setup();
+  const { memory, windows } = fixture;
+  const card = suggest(memory, { changes: [suggestion] });
+  const decision = { revision: card.revision, accept: true };
+  windows.set(DEFAULT, 20 * 20);
+  expect(memory.decide(FIRST, card.id, decision)).toEqual({ refused: 'memory_full' });
+  expect(memory.view().items).toEqual([]);
+  expect(memory.conversationState(FIRST).cards).toEqual([card]);
+});
+
+test('Undo restores an exact write even if the restored list now exceeds the limit', () => {
+  using fixture = setup();
+  const { memory, settings, windows } = fixture;
+  settings.askFirst = false;
+  const saved = add(memory, 'Keeps the only copy of the calendar in a drawer.');
+  show(memory, 'before');
+  expect(propose(memory, { changes: [{ kind: 'forget', memoryId: saved.id }] })).toEqual({
+    saved: saved.id,
+  });
+  const id = undoId(memory);
+  windows.set(DEFAULT, 20 * 20);
+  expect(memory.undo(id)).toEqual({ ok: true });
+  expect(memory.view().items[0]).toMatchObject({ id: saved.id, text: saved.text });
+  const usage = memory.usage();
+  expect(usage.tokens).toBeGreaterThan(usage.limitTokens);
+});
+
+test('two ordinary additions give exactly one tidy-up card with automatic saves enabled', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const card = suggest(memory, {
+    changes: [suggestion, { ...suggestion, text: 'Likes to start work after breakfast.' }],
+  });
+  expect(card).toMatchObject({ kind: 'tidy-up', items: [{ kind: 'add' }, { kind: 'add' }] });
+  expect(memory.conversationState(FIRST)).toEqual({ cards: [card], lines: [] });
+  expect(memory.view()).toEqual({ revision: 0, items: [] });
+});
+
+test('a single ordinary merge gives exactly one tidy-up card with automatic saves enabled', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const first = add(memory, 'Keeps the paper sketches in the hall.');
+  const second = add(memory, 'Keeps the paper diagrams in the hall.');
+  show(memory, 'seen');
+  const before = memory.view();
+  const card = suggest(memory, {
+    changes: [
+      {
+        kind: 'change',
+        memoryId: first.id,
+        merges: [second.id],
+        text: 'Stores sketches and diagrams in the hall.',
+      },
+    ],
+  });
+  expect(card).toMatchObject({
+    kind: 'tidy-up',
+    items: [
+      { kind: 'change', memoryId: first.id, mergedFrom: [second.id] },
+      { kind: 'forget', memoryId: second.id },
+    ],
+  });
+  expect(memory.conversationState(FIRST)).toEqual({ cards: [card], lines: [] });
+  expect(memory.view()).toEqual(before);
+});
+
+test('a real memory ID is unknown to a conversation that has never seen it', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const item = automaticAdd(memory);
+  const before = memory.view();
+  expect(
+    propose(memory, { changes: [{ kind: 'forget', memoryId: item.id }] }, 'unknown', SECOND),
+  ).toEqual({ refused: 'unknown_memory' });
+  expect(memory.conversationState(SECOND)).toEqual({ cards: [], lines: [] });
+  expect(memory.view()).toEqual(before);
+});
+
+test('a card-creating tool call replays after restart with memory off and emits no event', () => {
+  using temp = tempDatabase();
+  let card: MemoryCard;
+  {
+    using first = setup({ path: temp.path });
+    card = suggest(first.memory, { changes: [suggestion] });
+  }
+  using second = setup({ path: temp.path });
+  const { memory, settings } = second;
+  settings.enabled = false;
+  const events: unknown[] = [];
+  memory.subscribe(FIRST, (event) => events.push(event));
+  expect(propose(memory, { changes: [] })).toEqual({ cardId: card.id });
+  expect(memory.conversationState(FIRST)).toEqual({ cards: [card], lines: [] });
+  expect(events).toEqual([]);
+});
+
+test('a stale expanded merge target refreshes the whole card without applying any item', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const first = add(memory, 'Keeps the paper sketches in the hall.');
+  const second = add(memory, 'Keeps the paper diagrams in the hall.');
+  show(memory, 'seen');
+  const card = suggest(memory, {
+    changes: [
+      {
+        kind: 'change',
+        memoryId: first.id,
+        merges: [second.id],
+        text: 'Stores drawings in the hall.',
+      },
+      suggestion,
+    ],
+  });
+  const updated = edit(memory, second, 'Keeps paper diagrams in the garage.');
+  const before = memory.view();
+  const decision = { revision: card.revision, accept: true };
+  expect(memory.decide(FIRST, card.id, decision)).toMatchObject({
+    conflict: true,
+    card: {
+      revision: card.revision + 1,
+      items: [
+        { memoryId: first.id, memoryVersion: first.version },
+        { memoryId: second.id, memoryVersion: updated.version, oldText: updated.text },
+        { kind: 'add', text: suggestion.text },
+      ],
+    },
+  });
+  expect(memory.view()).toEqual(before);
+  expect(memory.decide(FIRST, card.id, decision)).toMatchObject({ conflict: true });
+  expect(memory.view()).toEqual(before);
+  expect(memory.decide(FIRST, card.id, { ...decision, revision: card.revision + 1 })).toMatchObject(
+    { ok: true },
+  );
+});
+
+test('a failed second tidy-up write rolls back the first item, revision, and events', () => {
+  using fixture = setup();
+  const { db, memory } = fixture;
+  const first = add(memory, 'Keeps the paper sketches in the hall.');
+  show(memory, 'seen');
+  const card = suggest(memory, {
+    changes: [
+      { kind: 'change', memoryId: first.id, text: 'Stores drawings in the hall.' },
+      { ...suggestion, topics: ['home'] },
+    ],
+  });
+  const before = memory.view();
+  const events: unknown[] = [];
+  memory.onChange((view) => events.push(view));
+  memory.subscribe(FIRST, (event) => events.push(event));
+  db.run(`
+    CREATE TRIGGER reject_second_card_write BEFORE INSERT ON memory_topics
+    WHEN NEW.topic_id = 'home'
+    BEGIN SELECT RAISE(ABORT, 'test transaction failure'); END;
+  `);
+  expect(() => memory.decide(FIRST, card.id, { revision: card.revision, accept: true })).toThrow(
+    'memory_write_failed',
+  );
+  expect(memory.view()).toEqual(before);
+  expect(memory.conversationState(FIRST).cards).toEqual([card]);
+  expect(events).toEqual([]);
+});
+
+test.each(['add', 'change', 'forget'] as const)(
+  'Undo refuses an unswept %s at exactly 30 seconds',
+  (action) => {
+    using fixture = setup();
+    const { db, memory, settings } = fixture;
+    settings.askFirst = false;
+    if (action === 'add') automaticAdd(memory);
+    else {
+      const before = add(memory, 'Keeps the paper sketches in the hall.');
+      show(memory, 'seen');
+      const change =
+        action === 'forget'
+          ? { kind: action, memoryId: before.id }
+          : { kind: action, memoryId: before.id, text: 'Stores drawings in the hall.' };
+      expect(propose(memory, { changes: [change] })).toEqual({ saved: before.id });
+    }
+    const id = undoId(memory);
+    const before = memory.view();
+    fixture.time('2026-11-30T12:00:30.000Z');
+    expect(db.query('SELECT id FROM memory_undo').get()).toEqual({ id });
+    expect(memory.undo(id)).toEqual({ refused: 'no_longer_exists' });
+    expect(memory.view()).toEqual(before);
+  },
+);
+
+test.each(['page', 'forget-all', 'card', 'automatic', 'undo-add'] as const)(
+  'forget via %s closes a target card in another conversation',
+  (method) => {
+    using fixture = setup();
+    const { memory, settings } = fixture;
+    settings.askFirst = method !== 'undo-add';
+    const saved =
+      method === 'undo-add'
+        ? automaticAdd(memory)
+        : add(memory, 'Keeps the paper sketches in the hall.');
+    settings.askFirst = true;
+    show(memory, 'first-seen');
+    show(memory, 'second-seen', SECOND);
+
+    const created = propose(
+      memory,
+      {
+        changes: [{ kind: 'change', memoryId: saved.id, text: saved.text, topics: ['work'] }],
+      },
+      'change',
+      SECOND,
+    );
+    if (!('cardId' in created)) throw new Error('Expected an open card');
+    const card = memory.conversationState(SECOND).cards[0];
+    if (!card) throw new Error('Expected the proposed card');
+    const events: MemoryCard[] = [];
+    memory.subscribe(SECOND, (event) => {
+      if ('card' in event) events.push(event.card);
+    });
+    const forgetInput = {
+      changes: [{ kind: 'forget', memoryId: saved.id }],
+    } satisfies MemoryWriteInput;
+    switch (method) {
+      case 'page':
+        expect(forget(memory, saved)).toEqual({ ok: true });
+        break;
+      case 'forget-all':
+        memory.forgetAll('forget');
+        break;
+      case 'card': {
+        const forgetCard = suggest(memory, forgetInput);
+        expect(
+          memory.decide(FIRST, forgetCard.id, { revision: forgetCard.revision, accept: true }),
+        ).toMatchObject({ ok: true, card: { status: 'accepted' } });
+        break;
+      }
+      case 'automatic':
+        settings.askFirst = false;
+        expect(propose(memory, forgetInput)).toEqual({ saved: saved.id });
+        break;
+      case 'undo-add':
+        expect(memory.undo(undoId(memory))).toEqual({ ok: true });
+        break;
+    }
+    const gone = events[0];
+    expect(events).toHaveLength(1);
+    expect(gone).toMatchObject({ id: created.cardId, status: 'gone', revision: card.revision + 1 });
+    expect(memory.conversationState(SECOND).cards).toEqual(events);
+    expect(memory.decide(SECOND, card.id, { revision: card.revision, accept: true })).toMatchObject(
+      { conflict: true, card: { status: 'gone' } },
+    );
+    expect(
+      memory.decide(SECOND, card.id, { revision: card.revision + 1, accept: true }),
+    ).toMatchObject({ conflict: true, card: { status: 'gone' } });
+    expect(memory.view().items).toEqual([]);
+  },
+);
+
+test('topic-only edits count in card outcomes and preserve the wording-based source label', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const card = suggest(memory, { changes: [suggestion] });
+  const item = card.items[0];
+  if (!item) throw new Error('Expected a card item');
+  expect(
+    memory.decide(FIRST, card.id, {
+      revision: card.revision,
+      accept: true,
+      items: [{ itemId: item.itemId, include: true, topics: ['work'] }],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(memory.view().items[0]).toMatchObject({
+    text: suggestion.text,
+    topics: ['work'],
+    source: 'from Lisbon trip plan',
+  });
+  expect(show(memory, 'next').changes).toContain('with edits');
+});
+
+test('normalized duplicates in one tidy-up are refused at proposal and decision time', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const duplicate = '  Prefers to read\tSHORT replies.  ';
+  expect(propose(memory, { changes: [suggestion, { ...suggestion, text: duplicate }] })).toEqual({
+    refused: 'bad_input',
+  });
+  const card = suggest(
+    memory,
+    {
+      changes: [suggestion, { ...suggestion, text: 'Keeps the paper sketches in the hall.' }],
+    },
+    'review',
+  );
+  const second = card.items[1];
+  if (!second) throw new Error('Expected the second card item');
+  expect(
+    memory.decide(FIRST, card.id, {
+      revision: card.revision,
+      accept: true,
+      items: [{ itemId: second.itemId, include: true, text: duplicate }],
+    }),
+  ).toEqual({ refused: 'bad_input' });
+  expect(memory.view()).toEqual({ revision: 0, items: [] });
+  expect(memory.conversationState(FIRST).cards).toEqual([card]);
+});
+
+test('card outcomes over the change-note budget are summarized once and on retry', () => {
+  using fixture = setup({ limits: { maxTokens: 200 } });
+  const { memory } = fixture;
+  show(memory, 'before');
+  for (let index = 0; index < 5; index++) {
+    const card = suggest(memory, { changes: [suggestion] }, `card-${index}`);
+    expect(memory.decide(FIRST, card.id, { revision: card.revision, accept: false })).toMatchObject(
+      { ok: true },
+    );
+  }
+  const changes = show(memory, 'next').changes;
+  expect(changes).toContain('declined 5');
+  expect(changes).not.toContain('declined a memory you suggested');
+  expect(estimateTokens(changes ?? '')).toBeLessThanOrEqual(50);
+  expect(show(memory, 'next').changes).toBe(changes);
+  expect(show(memory, 'after').changes).toBeUndefined();
 });

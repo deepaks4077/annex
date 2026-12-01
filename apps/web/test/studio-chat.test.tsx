@@ -163,6 +163,7 @@ test('memory events leave the conversation page and list unchanged', async () =>
       type: 'memory.line',
       line: {
         kind: 'auto',
+        action: 'add',
         id: 'line1',
         toolCallId: 'call2',
         memoryId: 'memory1',

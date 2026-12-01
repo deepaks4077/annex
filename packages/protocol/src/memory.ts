@@ -148,6 +148,7 @@ export type UndoResult = z.infer<typeof UndoResult>;
 export const MemoryLine = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('auto'),
+    action: z.enum(['add', 'change', 'forget']),
     id: z.string(),
     toolCallId: z.string(),
     memoryId: z.string(),

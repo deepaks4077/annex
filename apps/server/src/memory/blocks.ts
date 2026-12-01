@@ -7,6 +7,7 @@ import {
   memorySnapshotTopicSuffix,
 } from '../config.ts';
 import type { LineCounts, SeenSet } from '../harness/memory-port.ts';
+import type { CardOutcome } from './cards.ts';
 import { countCodePoints, estimateTokens } from './estimate.ts';
 import type { SeenVersions } from './seen.ts';
 
@@ -123,6 +124,21 @@ function changeBlock(lines: readonly string[]): string {
   return [CHANGES_START, ...lines, CHANGES_END].join('\n');
 }
 
+const CARD_OUTCOME_TEXT: Record<CardOutcome, string> = {
+  declined: '- The person declined a memory you suggested here.',
+  edited: '- The person accepted a memory suggestion here with edits.',
+  accepted: '- The person accepted a memory suggestion here.',
+};
+
+function summarizeOutcomes(outcomes: readonly CardOutcome[]): string[] {
+  if (!outcomes.length) return [];
+  const counts = { accepted: 0, edited: 0, declined: 0 };
+  for (const outcome of outcomes) counts[outcome]++;
+  return [
+    `For memory suggestions here, the person accepted ${counts.accepted}, accepted ${counts.edited} with edits, and declined ${counts.declined}.`,
+  ];
+}
+
 export function memoryOffNote(
   previous: SeenSet | undefined,
   showedMemory: boolean,
@@ -137,14 +153,15 @@ export function changeNote(
   noted: SeenVersions,
   limit: number,
   charsPerToken: number,
+  undoneAdds: readonly string[] = [],
+  outcomes: readonly CardOutcome[] = [],
 ): { changes?: string; line?: LineCounts } {
-  if (previous === undefined || previous === 'off') return {};
-
+  const baseline = previous === 'off' ? undefined : previous;
   const line: LineCounts = { added: 0, changed: 0, forgotten: 0 };
   const changes: string[] = [];
   for (const { id, version, text } of shown) {
     if (noted[id] !== version) continue;
-    if (previous[id] === undefined) {
+    if (baseline?.[id] === undefined) {
       line.added++;
       changes.push(`- New: [${escape(id)}] ${text}`);
     } else {
@@ -152,20 +169,30 @@ export function changeNote(
       changes.push(`- Changed: [${escape(id)}] now says: ${text}`);
     }
   }
-  const previousIds = Object.keys(previous);
-  const forgotten = previousIds.filter((id) => !currentIds.has(id));
-  line.forgotten = forgotten.length;
-  const allForgotten = forgotten.length > 0 && forgotten.length === previousIds.length;
+  const previousIds = Object.keys(baseline ?? {});
+  const forgotten = new Set(previousIds.filter((id) => !currentIds.has(id)));
+  const allForgotten = forgotten.size > 0 && forgotten.size === previousIds.length;
+  const unshownUndone = undoneAdds.filter((id) => !forgotten.has(id) && !currentIds.has(id));
+  line.forgotten = forgotten.size + unshownUndone.length;
   const required = allForgotten ? [ALL_FORGOTTEN] : [];
-  if (!allForgotten)
-    for (const id of forgotten)
-      changes.push(`- Forgotten: [${escape(id)}]. Don't use it any more.`);
-  if (!changes.length) return allForgotten ? { changes: changeBlock(required), line } : {};
+  for (const id of [...(allForgotten ? [] : forgotten), ...unshownUndone])
+    changes.push(`- Forgotten: [${escape(id)}]. Don't use it any more.`);
+  const hasMemoryChanges = changes.length > 0 || allForgotten;
+  if (!hasMemoryChanges && !outcomes.length) return {};
 
-  const intro = shown.length ? CHANGES_INTRO : CHANGES_INTRO_WITHOUT_LIST;
+  const intro =
+    changes.length === 0
+      ? "From Annex, about the person's memory decisions."
+      : shown.length
+        ? CHANGES_INTRO
+        : CHANGES_INTRO_WITHOUT_LIST;
   const fallback = shown.length ? MANY_CHANGES : MANY_CHANGES_WITHOUT_LIST;
-  const itemised = changeBlock([intro, ...changes]);
+  const outcomeLines = outcomes.map((outcome) => CARD_OUTCOME_TEXT[outcome]);
+  const itemised = changeBlock([intro, ...changes, ...outcomeLines]);
   const fits = estimateTokens(itemised, charsPerToken) <= Math.floor(limit / 4);
-  const note = fits ? [intro, ...required, ...changes] : [...required, fallback];
-  return { changes: changeBlock(note), line };
+  const note =
+    fits && (changes.length || outcomes.length)
+      ? [intro, ...required, ...changes, ...outcomeLines]
+      : [...required, ...(changes.length ? [fallback] : []), ...summarizeOutcomes(outcomes)];
+  return { changes: changeBlock(note), ...(hasMemoryChanges ? { line } : {}) };
 }

@@ -113,5 +113,18 @@ export function migrateMemory(db: SqlDatabase): void {
       CREATE INDEX IF NOT EXISTS memory_undo_expires ON memory_undo (expires_at);
       CREATE INDEX IF NOT EXISTS memory_lines_conversation ON memory_lines (conversation_id);
     `);
-  })();
+    // Wave 2 records which operation an automatic line describes, even after Undo expires.
+    const hasAction = db
+      .query("SELECT 1 FROM pragma_table_info('memory_lines') WHERE name = 'action'")
+      .get();
+    if (!hasAction) db.run('ALTER TABLE memory_lines ADD COLUMN action TEXT');
+    const hasLineOutcome = db
+      .query("SELECT 1 FROM pragma_table_info('memory_lines') WHERE name = 'outcome_noted_request'")
+      .get();
+    if (!hasLineOutcome) db.run('ALTER TABLE memory_lines ADD COLUMN outcome_noted_request TEXT');
+    const hasEdited = db
+      .query("SELECT 1 FROM pragma_table_info('memory_cards') WHERE name = 'edited'")
+      .get();
+    if (!hasEdited) db.run('ALTER TABLE memory_cards ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
+  }).immediate();
 }

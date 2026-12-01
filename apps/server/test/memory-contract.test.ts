@@ -460,7 +460,7 @@ test('the Memory sweep runs at boot, every minute, and stops on close', async ()
   }
 });
 
-test('page edits emit list changes and wave 2 operations are refused', async () => {
+test('page edits emit list changes and missing Undo or conversation is refused', async () => {
   const { memory } = await openAgent(tempDir());
   const conversationListener = mock(() => undefined);
   const listListener = mock(() => undefined);
@@ -472,9 +472,9 @@ test('page edits emit list changes and wave 2 operations are refused', async () 
   });
   expect(listListener).toHaveBeenCalledTimes(1);
   expect(listListener).toHaveBeenCalledWith(memory.view());
-  expect(memory.undo('undo')).toEqual({ refused: 'memory_off' });
+  expect(memory.undo('undo')).toEqual({ refused: 'no_longer_exists' });
   expect(memory.decide('conversation', 'card', { revision: 1, accept: true })).toEqual({
-    refused: 'memory_off',
+    refused: 'conversation_gone',
   });
   expect(memory.forgetAll('forget')).toBeUndefined();
   expect(conversationListener).not.toHaveBeenCalled();

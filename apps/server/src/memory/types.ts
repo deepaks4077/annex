@@ -33,7 +33,8 @@ export type ProposeResult =
   | { cardId: string }
   | { saved: string }
   | { refused: 'already_saved'; memoryId: string }
-  | { refused: Exclude<RefusalCode, 'already_saved'> };
+  | { refused: 'memory_full' | 'still_too_full'; wouldUse: number; limit: number }
+  | { refused: Exclude<RefusalCode, 'already_saved' | 'memory_full' | 'still_too_full'> };
 
 export type MemoryToolPort = {
   propose(ticket: AllowedCall, input: MemoryWriteInput): ProposeResult;

@@ -2,6 +2,7 @@ import type { MemoryItem, MemoryView, TopicId } from '@alexagent/protocol';
 import type { LineCounts, SeenSet } from '../harness/memory-port.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 import { hasShownMemory, noteVersions, type SeenHistory, type SeenRecord } from './seen.ts';
+import type { ProposeResult } from './types.ts';
 
 type MemoryRow = {
   id: string;
@@ -14,6 +15,17 @@ type MemoryRow = {
   updated_at: string;
   topic_id: string | null;
 };
+
+export type StoredMemory = Omit<MemoryRow, 'topic_id'> & {
+  source_card_id: string | null;
+  approved_at: string | null;
+  last_revision: number;
+  topics: readonly TopicId[];
+};
+
+export type SaveSource =
+  | { by: 'alex'; conversation: string }
+  | { by: 'card'; conversation: string; card: string; edited: boolean };
 
 export type ChangedLine = { kind: 'changed'; id: string; requestId: string } & LineCounts;
 
@@ -80,16 +92,70 @@ export class MemoryStore {
     return row.revision;
   }
 
-  add(item: MemoryItem, revision: number): void {
+  add(item: MemoryItem, revision: number, source?: SaveSource): void {
+    this.restore({
+      id: item.id,
+      text: item.text,
+      source_by: source?.by ?? 'person',
+      source_conversation_id: source?.conversation ?? null,
+      source_card_id: source?.by === 'card' ? source.card : null,
+      edited_by_person: Number(source?.by === 'card' && source.edited),
+      created_at: item.createdAt,
+      approved_at: source?.by === 'alex' ? null : item.updatedAt,
+      updated_at: item.updatedAt,
+      version: item.version,
+      last_revision: revision,
+      topics: item.topics,
+    });
+  }
+
+  before(item: MemoryItem): StoredMemory {
+    const row = this.db
+      .query<Omit<StoredMemory, 'topics'>, [string]>('SELECT * FROM memories WHERE id = ?')
+      .get(item.id);
+    if (!row) throw new Error('memory_row_unavailable');
+    return { ...row, topics: item.topics };
+  }
+
+  stamp(id: string): { version: number; last_revision: number } | null {
+    return this.db
+      .query<{ version: number; last_revision: number }, [string]>(
+        'SELECT version, last_revision FROM memories WHERE id = ?',
+      )
+      .get(id);
+  }
+
+  restore(row: StoredMemory): void {
     this.db
       .query(
         `
-      INSERT INTO memories (id, text, source_by, created_at, approved_at, updated_at, last_revision)
-      VALUES (?, ?, 'person', ?, ?, ?, ?)
+      INSERT INTO memories
+        (id, text, source_by, source_conversation_id, source_card_id, edited_by_person,
+         created_at, approved_at, updated_at, version, last_revision)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        text = excluded.text, source_by = excluded.source_by,
+        source_conversation_id = excluded.source_conversation_id,
+        source_card_id = excluded.source_card_id, edited_by_person = excluded.edited_by_person,
+        created_at = excluded.created_at, approved_at = excluded.approved_at,
+        updated_at = excluded.updated_at, version = excluded.version,
+        last_revision = excluded.last_revision
     `,
       )
-      .run(item.id, item.text, item.createdAt, item.createdAt, item.updatedAt, revision);
-    this.replaceTopics(item.id, item.topics);
+      .run(
+        row.id,
+        row.text,
+        row.source_by,
+        row.source_conversation_id,
+        row.source_card_id,
+        row.edited_by_person,
+        row.created_at,
+        row.approved_at,
+        row.updated_at,
+        row.version,
+        row.last_revision,
+      );
+    this.replaceTopics(row.id, row.topics);
   }
 
   change(item: MemoryItem, revision: number): void {
@@ -116,13 +182,47 @@ export class MemoryStore {
 
   forget(id: string): void {
     this.db.query('DELETE FROM memories WHERE id = ?').run(id);
-    this.db.query('DELETE FROM memory_undo WHERE memory_id = ?').run(id);
+  }
+
+  memoryIds(): string[] {
+    return this.db
+      .query<{ id: string }, []>('SELECT id FROM memories')
+      .all()
+      .map(({ id }) => id);
   }
 
   forgetAll(): boolean {
-    const { changes } = this.db.query('DELETE FROM memories').run();
-    this.db.query('DELETE FROM memory_undo').run();
-    return changes > 0;
+    return this.db.query('DELETE FROM memories').run().changes > 0;
+  }
+
+  hasUsedId(id: string): boolean {
+    return !!this.db
+      .query(
+        `SELECT 1 FROM memories WHERE id = ?
+       UNION ALL SELECT 1 FROM memory_known WHERE memory_id = ?
+       UNION ALL SELECT 1 FROM memory_lines WHERE memory_id = ?
+       LIMIT 1`,
+      )
+      .get(id, id, id);
+  }
+
+  toolResult(conversation: string, call: string): ProposeResult | undefined {
+    const row = this.db
+      .query<{ result: string }, [string, string]>(
+        'SELECT result FROM memory_tool_results WHERE conversation_id = ? AND tool_call_id = ?',
+      )
+      .get(conversation, call);
+    return row ? (JSON.parse(row.result) as ProposeResult) : undefined;
+  }
+
+  recordToolResult(conversation: string, call: string, result: ProposeResult): void {
+    this.db
+      .query(
+        `
+      INSERT INTO memory_tool_results (conversation_id, tool_call_id, result) VALUES (?, ?, ?)
+    `,
+      )
+      .run(conversation, call, JSON.stringify(result));
   }
 
   forgetConversation(id: string): void {
@@ -136,10 +236,6 @@ export class MemoryStore {
       'conversation_memory',
     ])
       this.db.query(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
-  }
-
-  expireUndo(at: string): boolean {
-    return this.db.query('DELETE FROM memory_undo WHERE expires_at <= ?').run(at).changes > 0;
   }
 
   readSeen(conversation: string, request: string): SeenHistory {
@@ -210,12 +306,16 @@ export class MemoryStore {
       )
       .run(conversation, conversation);
     if (seen === 'off') return;
+    for (const [id, version] of Object.entries(seen)) this.recordKnown(conversation, id, version);
+  }
+
+  recordKnown(conversation: string, id: string, version: number): void {
     const known = this.db.query(`
       INSERT INTO memory_known (conversation_id, memory_id, version) VALUES (?, ?, ?)
       ON CONFLICT(conversation_id, memory_id) DO UPDATE SET version = excluded.version
       WHERE excluded.version > memory_known.version
     `);
-    for (const [id, version] of Object.entries(seen)) known.run(conversation, id, version);
+    known.run(conversation, id, version);
   }
 
   writeLine(conversation: string, line: ChangedLine, at: string): ChangedLine | undefined {
@@ -261,6 +361,14 @@ export class MemoryStore {
     `,
       )
       .run(conversation, at);
+  }
+
+  sawWebPage(conversation: string): boolean {
+    return !!this.db
+      .query(
+        'SELECT 1 FROM conversation_memory WHERE conversation_id = ? AND outside_since IS NOT NULL',
+      )
+      .get(conversation);
   }
 }
 

@@ -59,6 +59,7 @@ test('memory card and line events preserve their anchors and discriminated field
   ).toBe(false);
   const auto = {
     kind: 'auto',
+    action: 'add',
     id: 'line-1',
     toolCallId: 'call-1',
     memoryId: 'm_1',
