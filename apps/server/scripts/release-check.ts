@@ -15,6 +15,10 @@
 /** The shared repository people clone; mask this full URL, never its owner's name. */
 export const PUBLIC_REPOSITORY_URL = 'https://github.com/deepaks4077/annex';
 
+/** The README's contact line, public by the maintainer's choice; only this exact sentence passes. */
+export const PUBLIC_CONTACT_LINE =
+  'Annex is a project from [Deepak Sharma](https://www.dsharma.me).';
+
 // ---------- P3: public commit identity ----------
 
 /** A GitHub privacy address, copied from GitHub > Settings > Emails. */

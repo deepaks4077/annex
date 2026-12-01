@@ -39,6 +39,7 @@ import {
   isPrivatePath,
   parseMessageOverrides,
   personalTerms,
+  PUBLIC_CONTACT_LINE,
   PUBLIC_REPOSITORY_URL,
   publicMessage,
   scanPersonal,
@@ -123,6 +124,7 @@ export function publicStrings(...emails: string[]): string[] {
     ...emails.filter(Boolean),
     `${PUBLIC_REPOSITORY_URL}.git`,
     PUBLIC_REPOSITORY_URL,
+    PUBLIC_CONTACT_LINE,
   ];
 }
 

@@ -8,6 +8,7 @@ import {
   isPrivatePath,
   parseMessageOverrides,
   personalTerms,
+  PUBLIC_CONTACT_LINE,
   PUBLIC_REPOSITORY_URL,
   publicMessage,
   scanPersonal,
@@ -15,6 +16,7 @@ import {
   stripDocRefs,
 } from '../../scripts/release-check.ts';
 import { messageText } from '../../scripts/commit-guard.ts';
+import { publicStrings } from '../../scripts/release-branch.ts';
 import { gitleaksInstalled } from '../../scripts/gitleaks.ts';
 import { install, uninstall, MARKER } from '../../scripts/install-push-guard.ts';
 
@@ -76,6 +78,16 @@ test('personal details: exact public image refs and the configured noreply email
   const text = [image, `https://${image}`, `${image}:latest`, email, image].join('\n');
   expect(scanPersonal('public.md', text, terms)).not.toBeNull();
   expect(scanPersonal('public.md', text, terms, [image, email])).toBeNull();
+});
+
+test('personal details: only the exact README contact line is public', () => {
+  const name = /\[([^\]]+)\]/.exec(PUBLIC_CONTACT_LINE)?.[1] ?? '';
+  const terms = personalTerms([name]);
+  const allowed = publicStrings();
+  expect(
+    scanPersonal('README.md', `## Contact\n\n${PUBLIC_CONTACT_LINE}\n`, terms, allowed),
+  ).toBeNull();
+  expect(scanPersonal('notes.md', `Ask ${name} first.`, terms, allowed)).not.toBeNull();
 });
 
 test('personal details: public exceptions do not exempt private values elsewhere or similar refs', () => {

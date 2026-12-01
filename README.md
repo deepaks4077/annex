@@ -64,3 +64,7 @@ It never asks for your AI key. You add that yourself in Annex's own setup screen
 Annex's own code is under the Apache License 2.0 (see [LICENSE](LICENSE)). If you share Annex or something built from it, keep the [NOTICE](NOTICE) file with it. The parts it downloads or
 bundles, such as smolvm and the Linux system with its packages, keep their own licences; they're
 listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Contact Information
+
+Annex is a project from [Deepak Sharma](https://www.dsharma.me).
