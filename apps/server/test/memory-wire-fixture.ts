@@ -1,0 +1,98 @@
+import { expect } from 'bun:test';
+import { DEFAULT_OPENROUTER_MODEL } from '@alexagent/protocol';
+
+export type WireMessage = {
+  role: string;
+  content: string | { type: string; text?: string }[] | null;
+};
+export type WireRequest = { model: string; messages: WireMessage[] };
+
+export function modelWire(
+  reply: (
+    body: WireRequest,
+    count: number,
+    signal: AbortSignal,
+  ) => Response | Promise<Response> = () => modelReply('Finished the turn.'),
+) {
+  const calls: WireRequest[] = [];
+  const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const request =
+      input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+    expect(request.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    const body = (await request.json()) as WireRequest;
+    calls.push(body);
+    return reply(body, calls.length, request.signal);
+  };
+  return { calls, fetch: Object.assign(fetch, { preconnect: () => undefined }) };
+}
+
+export function modelReply(
+  text: string,
+  options: { promptTokens?: number; tool?: { name: string; args: unknown } } = {},
+) {
+  const tool = options.tool;
+  const chunks = [
+    {
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            ...(text ? { content: text } : {}),
+            ...(tool
+              ? {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_fixture',
+                      type: 'function',
+                      function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+                    },
+                  ],
+                }
+              : {}),
+          },
+        },
+      ],
+    },
+    {
+      choices: [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }],
+      usage: {
+        prompt_tokens: options.promptTokens ?? 50,
+        completion_tokens: 8,
+        total_tokens: (options.promptTokens ?? 50) + 8,
+        cost: 0.0001,
+        is_byok: false,
+      },
+    },
+  ];
+  const body = chunks
+    .map((chunk) => 'data: ' + JSON.stringify({ ...chunk, id: 'memory-fixture' }) + '\n\n')
+    .join('');
+  return new Response(body + 'data: [DONE]\n\n', {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+export function wireParts(message?: WireMessage): string[] {
+  const content = message?.content;
+  if (!content) return [];
+  if (typeof content === 'string') return [content];
+  expect(content.every((part) => part.type === 'text' && typeof part.text === 'string')).toBe(true);
+  return content.map((part) => part.text ?? '');
+}
+
+export function wireUsers(request?: WireRequest) {
+  return request?.messages.filter((message) => message.role === 'user').map(wireParts) ?? [];
+}
+
+export function wireSystems(request?: WireRequest) {
+  return request?.messages.filter((message) => message.role === 'system').flatMap(wireParts) ?? [];
+}
+
+export function expectSeparateUserParts(request: WireRequest | undefined) {
+  const person = request?.messages.find((message) => message.role === 'user');
+  expect(Array.isArray(person?.content)).toBe(true);
+}
+
+export const REAL_MODEL = DEFAULT_OPENROUTER_MODEL;
