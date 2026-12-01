@@ -245,8 +245,10 @@ test('the actual prompt keeps custom and Memory rules separate from memories in 
     - preferences: How they like answers and help: length, tone, units, formats, tools
     Sensitive topics always require the person’s approval, even when saves are automatic.
 
-    Every save, change or forget is shown to the person as a card, and they decide. Carry on
-    while they decide. Never say something is saved until they accept.
+    Every save, change or forget is shown to the person as a card, and they decide. Your reply
+    ends at the card, so answer the rest of the person's message first, then call memory_write
+    last, on its own. Their decision is sent to you as a message. Never say something is saved
+    until they accept.
     </instructions>"
   `);
   const snapshot = a.requests[0]?.find(({ role }) => role === 'user')?.content[0];

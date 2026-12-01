@@ -1,25 +1,39 @@
 import { Database } from 'bun:sqlite';
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { decisionRequestId } from '../src/memory/cards.ts';
+import { ApprovalService } from '../src/approvals/service.ts';
 import { allowEverything } from '../src/approvals/gate.ts';
 import { madeTempDirs } from './helpers.ts';
 import {
   closeMemoryApps,
+  idleAfter,
   memoryCards,
   memoryWrite,
+  piBytes,
   piEntries,
   say,
+  sendAndIdle,
   startMemoryApp,
   waitFor,
 } from './memory-test-app.ts';
-import { modelReply, modelWire, REAL_MODEL, wireParts } from './memory-wire-fixture.ts';
+import {
+  guardedPauseCall,
+  modelReply,
+  modelWire,
+  pauseOtherCall,
+  pauseOtherTool,
+  REAL_MODEL,
+  wireParts,
+} from './memory-wire-fixture.ts';
 import {
   addMemory,
   appBytes,
   BISCUIT,
   clock,
   decide,
+  latestWords,
   memoryCall,
   nextAuto,
   nextCard,
@@ -30,32 +44,39 @@ import {
   TURN_END,
   undoPath,
 } from './memory-write-fixture.ts';
-import { answered } from './tool-helpers.ts';
+import { answered, spiedSandbox } from './tool-helpers.ts';
 
 afterEach(closeMemoryApps);
 
 // “Restart”: a card survives a server restart and can then be decided.
-memoryCards('an open card survives a server restart and can be accepted', async () => {
-  const { app, id, events, run } = await proposeOnce(addMemory(BISCUIT));
-  await run();
-  const open = await nextCard(events);
-  expect((await app.view()).items).toEqual([]);
-  await app.close();
-  const wire = modelWire();
-  const reopened = await startMemoryApp({
-    config: { dataDir: app.dir },
-    useOpenRouter: true,
-    overrides: { fetch: wire.fetch },
-  });
-  const after = await reopened.connect(id);
-  expect(after.snapshot.memoryCards).toEqual([open]);
-  expect((await decide(reopened, id, open)).status).toBe('accepted');
-  expect((await reopened.view()).items).toMatchObject([{ text: BISCUIT }]);
-  expect(await nextCard(after, (card) => card.status === 'accepted')).toMatchObject({
-    id: open.id,
-  });
-  expect(wire.calls).toEqual([]);
-});
+memoryCards(
+  'ME-43: an open card survives restart and No thanks resumes without saving',
+  async () => {
+    const { app, id, events, run } = await proposeOnce(addMemory(BISCUIT));
+    await run();
+    const open = await nextCard(events);
+    expect((await app.view()).items).toEqual([]);
+    await app.close();
+    const wire = modelWire();
+    const reopened = await startMemoryApp({
+      config: { dataDir: app.dir },
+      useOpenRouter: true,
+      overrides: { fetch: wire.fetch },
+    });
+    const after = await reopened.connect(id);
+    expect(after.snapshot.memoryCards).toEqual([open]);
+    expect((await decide(reopened, id, open, { accept: false })).status).toBe('declined');
+    expect((await reopened.view()).items).toEqual([]);
+    expect(await nextCard(after, (card) => card.status === 'declined')).toMatchObject({
+      id: open.id,
+    });
+    await idleAfter(after, decisionRequestId(open.id));
+    expect(wire.calls).toHaveLength(1);
+    expect(wireParts(wire.calls[0]?.messages.at(-1))).toEqual([
+      'Memory card ' + open.id + ': declined.',
+    ]);
+  },
+);
 
 // “Restart” and “The page lines”; Undo of an add, change or forget.
 for (const kind of ['add', 'change', 'forget'] as const) {
@@ -408,3 +429,240 @@ test('a Locked host-tool rerun does not run and counts toward the three-refusals
   );
   expect(third).toContain('This step is not allowed:');
 });
+
+test('a sandbox call after a card is refused before permission or sandbox startup', async () => {
+  const check = spyOn(ApprovalService.prototype, 'check');
+  const sandbox = spiedSandbox();
+  const bash = { name: 'bash', id: 'call_guarded_bash', args: { command: 'ls' } };
+  const wire = modelWire((_body, count) => {
+    if (count === 1)
+      return modelReply('', { tools: [memoryCall(addMemory(BISCUIT)), pauseOtherCall] });
+    if (count === 2) return modelReply('', { tool: bash });
+    return modelReply(TURN_END);
+  });
+  try {
+    const app = await startMemoryApp({
+      useOpenRouter: true,
+      allowFixtureTools: [pauseOtherCall.name],
+      config: { policy: 'sandbox-free' },
+      overrides: { ...sandbox.parts, fetch: wire.fetch, hostTools: [pauseOtherTool] },
+    });
+    const id = await app.create(REAL_MODEL);
+    const events = await app.connect(id);
+    await sendAndIdle(app, id, events, 'Consider this detail, then try to list files.');
+    expect(check.mock.calls.map(([call]) => call.toolCallId)).toEqual([TOOL_CALL]);
+    expect(sandbox.ensureCalls).toEqual([]);
+    expect(sandbox.execs).toEqual([]);
+    expect(wire.calls).toHaveLength(2);
+    const result = piEntries(app.piPath(id)).find(
+      ({ record }) => record.includes('pi.tool-result') && record.includes(bash.id),
+    );
+    expect(result?.record).toContain('Your reply has ended; the card is waiting for the person.');
+  } finally {
+    check.mockRestore();
+  }
+});
+
+for (const [boundary, name] of [
+  ['after', 'a crash rerun renders the stored card and ends without a model request'],
+  ['after-card-mixed', 'a crash rerun renders the stored card and guards the next round'],
+  ['after-card-settled', 'a crash after Pi settles a mixed card round still guards the next round'],
+  ['guarded-host', 'a recorded host call remains guarded after a crash inside beforeTool'],
+  ['guarded-sandbox', 'a recorded sandbox call remains guarded after a crash inside beforeTool'],
+] as const) {
+  test(
+    name,
+    async () => {
+      const app = await startMemoryApp({ useOpenRouter: true });
+      const id = await app.create(REAL_MODEL);
+      await app.close();
+      const mixed = boundary !== 'after';
+      const recordedCall =
+        boundary === 'guarded-host' || boundary === 'guarded-sandbox'
+          ? guardedPauseCall(boundary === 'guarded-host' ? 'host' : 'sandbox')
+          : undefined;
+      const alreadySettled = boundary === 'after-card-settled' || recordedCall !== undefined;
+      const marker = join(app.dir, 'crash-boundary');
+      const runtime = mkdtempSync('/tmp/m4');
+      madeTempDirs.add(runtime);
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, 'memory-write-crash-child.ts'),
+          app.dir,
+          runtime,
+          id,
+          boundary,
+          marker,
+          BISCUIT,
+          TOOL_CALL,
+        ],
+        { stdout: 'ignore', stderr: 'pipe' },
+      );
+      const stderr = new Response(child.stderr).text();
+      try {
+        await waitFor(
+          () => child.exitCode !== null || child.signalCode !== null,
+          'the crash child',
+        );
+        if (!existsSync(marker)) throw new Error('Child missed the crash point: ' + (await stderr));
+        expect(child.signalCode).toBe('SIGKILL');
+        if (alreadySettled)
+          expect(readFileSync(marker, 'utf8')).toBe(
+            recordedCall
+              ? 'Reached beforeTool in the guarded round'
+              : 'Reached the next model request',
+          );
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await child.exited;
+      }
+      const saved = rows<{ tool_call_id: string; result: string }>(
+        app,
+        'SELECT tool_call_id, result FROM memory_tool_results',
+      );
+      expect(saved).toHaveLength(1);
+      expect(saved[0]?.tool_call_id).toBe(TOOL_CALL);
+      expect(saved[0]?.result).toContain('cardId');
+      expect(
+        piEntries(app.piPath(id)).some(
+          ({ record }) => record.includes('pi.tool-result') && record.includes(TOOL_CALL),
+        ),
+      ).toBe(alreadySettled);
+
+      if (recordedCall) {
+        const transcript = piEntries(app.piPath(id)).map(({ record }) => record);
+        expect(
+          transcript.find(
+            (record) => record.includes('pi.assistant') && record.includes(recordedCall.id),
+          ),
+        ).toBeDefined();
+        expect(
+          transcript.some(
+            (record) => record.includes('pi.tool-result') && record.includes(recordedCall.id),
+          ),
+        ).toBe(false);
+      }
+      const sandbox = spiedSandbox();
+      const follow = recordedCall ?? { ...pauseOtherCall, id: 'call_after_recovery' };
+      const fresh = { ...pauseOtherCall, id: 'call_fresh' };
+      const wire = modelWire((body, count) => {
+        if (mixed && !recordedCall && count === 1) return modelReply('', { tool: follow });
+        if (alreadySettled && count === 2 && latestWords(body) === 'Try a fresh step.')
+          return modelReply('', { tool: fresh });
+        return modelReply(TURN_END);
+      });
+      const recovered = await startMemoryApp({
+        config: { dataDir: app.dir },
+        useOpenRouter: true,
+        overrides: {
+          ...sandbox.parts,
+          fetch: wire.fetch,
+          hostTools: [pauseOtherTool],
+        },
+        allowFixtureTools: [pauseOtherCall.name, 'bash'],
+      });
+      const events = await recovered.connect(id);
+      if (events.snapshot.live.running)
+        await events.until((event) => event.type === 'live' && !event.live.running, 4_000);
+      expect(wire.calls).toHaveLength(mixed && !recordedCall ? 1 : 0);
+      expect(sandbox.ensureCalls).toEqual([]);
+      const records = piEntries(app.piPath(id)).map(({ record }) => record);
+      const cardResults = records.filter(
+        (record) => record.includes('pi.tool-result') && record.includes(TOOL_CALL),
+      );
+      expect(cardResults).toHaveLength(1);
+      expect(cardResults[0]).toContain('Your reply ends here');
+      if (mixed) {
+        if (!recordedCall) expect(toolReply(wire.calls[0], pauseOtherCall.id)).toBe('Fixture ran.');
+        const guardedResults = records.filter(
+          (record) => record.includes('pi.tool-result') && record.includes(follow.id),
+        );
+        expect(guardedResults).toHaveLength(1);
+        expect(guardedResults[0]).toContain(
+          'Your reply has ended; the card is waiting for the person.',
+        );
+      }
+      expect(rows(recovered, 'SELECT tool_call_id, result FROM memory_tool_results')).toEqual(
+        saved,
+      );
+      expect(events.snapshot.memoryCards).toMatchObject([{ status: 'open' }]);
+      expect(events.snapshot.live.failure).toBeNull();
+      if (recordedCall) {
+        using db = new Database(app.piPath(id), { readonly: true });
+        expect(
+          db.query('SELECT status FROM submissions WHERE request_id IS NOT NULL').all(),
+        ).toEqual([{ status: 'done' }]);
+      }
+      if (alreadySettled && !recordedCall) {
+        await say(recovered, id, events, 'Try a fresh step.');
+        expect(wire.calls).toHaveLength(3);
+        expect(toolReply(wire.calls[2], fresh.id)).toBe('Fixture ran.');
+      }
+    },
+    12_000,
+  );
+}
+
+test('SIGKILL between a committed decision and its message is recovered once at startup', async () => {
+  const { app, id, events, run } = await proposeOnce(addMemory(BISCUIT));
+  await run();
+  const card = await nextCard(events);
+  const requestId = decisionRequestId(card.id);
+  await app.close();
+
+  const marker = join(app.dir, 'decision-crash-boundary');
+  const runtime = mkdtempSync('/tmp/m4');
+  madeTempDirs.add(runtime);
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      join(import.meta.dir, 'memory-decision-crash-child.ts'),
+      app.dir,
+      runtime,
+      id,
+      card.id,
+      String(card.revision),
+      marker,
+    ],
+    { stdout: 'ignore', stderr: 'pipe' },
+  );
+  const stderr = new Response(child.stderr).text();
+  try {
+    await waitFor(
+      () => child.exitCode !== null || child.signalCode !== null,
+      'the decision crash child',
+    );
+    if (!existsSync(marker))
+      throw new Error('Child missed the decision follow-up: ' + (await stderr));
+    expect(child.signalCode).toBe('SIGKILL');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await child.exited;
+  }
+  expect(
+    rows(app, 'SELECT status, followup_sent_at, outcome_noted_request FROM memory_cards'),
+  ).toEqual([{ status: 'declined', followup_sent_at: null, outcome_noted_request: requestId }]);
+  expect(piBytes(app.piPath(id)).includes(requestId)).toBe(false);
+
+  const wire = modelWire();
+  const recovered = await startMemoryApp({
+    config: { dataDir: app.dir },
+    useOpenRouter: true,
+    overrides: { fetch: wire.fetch },
+    deferBoot: true,
+  });
+  const after = await recovered.connect(id);
+  await recovered.boot();
+  await idleAfter(after, requestId);
+  expect(wire.calls).toHaveLength(1);
+  expect(wireParts(wire.calls[0]?.messages.at(-1))).toEqual([
+    'Memory card ' + card.id + ': declined.',
+  ]);
+  expect(
+    rows<{ followup_sent_at: string }>(recovered, 'SELECT followup_sent_at FROM memory_cards')[0]
+      ?.followup_sent_at,
+  ).toBeTruthy();
+  await recovered.boot();
+  expect(wire.calls).toHaveLength(1);
+}, 12_000);

@@ -28,6 +28,7 @@ import {
   type Registry,
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { z } from 'zod';
 import { allowEverything } from '../src/approvals/gate.ts';
 import { summaryOf } from '../src/harness/compaction.ts';
 import { shareNote, shareNoteRenderers } from '../src/harness/instructions.ts';
@@ -50,6 +51,7 @@ import { createWebPageFixture } from '../src/harness/web-page-fixture.ts';
 import { Secret } from '../src/runtime/secrets.ts';
 import { openDatabase } from '../src/runtime/sqlite.ts';
 import { ToolRunner } from '../src/tools/runner.ts';
+import { defineHostTool, type HostToolResult } from '../src/tools/types.ts';
 import { createFakeSandboxManager } from '../src/tools/sandbox/fake.ts';
 import { convertEntry } from '../../web/src/candidates/studio/assistant-runtime.ts';
 import { filterConversations } from '../../web/src/candidates/studio/conversation-list.ts';
@@ -828,3 +830,166 @@ test('a blocking compaction that cuts the active person entry keeps the same fro
   ]);
   expect(reports).toEqual([{ kind: 'no_person' }]);
 });
+
+const CARD_WAITING = 'Your reply has ended; the card is waiting for the person.';
+
+async function openPauseHarness(
+  reply: FauxResponseFactory,
+  showCard = () => Promise.resolve(),
+  memory = standIn(),
+) {
+  const db = openDatabase(':memory:');
+  closers.push(() => Promise.resolve(db.close()));
+  const other = mock(() => Promise.resolve({ ok: true, text: 'Other step ran.', details: {} }));
+  const host = (name: string, run: () => Promise<HostToolResult>) =>
+    defineHostTool({
+      name,
+      description: name,
+      parameters: z.object({}),
+      runsIn: 'none',
+      replaySafe: true,
+      content: 'other',
+      summary: () => name,
+      run,
+    });
+  const harness = await open({
+    models: fauxModels(reply),
+    memory,
+    tools: {
+      gate: allowEverything,
+      runner: new ToolRunner({
+        db,
+        sandboxes: createFakeSandboxManager(),
+        agentOf: () => undefined,
+        tools: [],
+      }),
+      hostTools: [
+        host('card_fixture', async () => {
+          await showCard();
+          return { ok: true, text: 'Card shown.', details: {}, endsReply: true };
+        }),
+        host('other_fixture', other),
+      ],
+    },
+  });
+  return { ...harness, other };
+}
+
+test('a terminating host result ends the run as done and the idle watch clears frozen memory', async () => {
+  let version = 1;
+  let calls = 0;
+  const memory = standIn((_id, { frozen, requestId }) => {
+    const current = frozen ?? { items: [{ id: 'm_fixture', version }] };
+    return {
+      snapshot: '<annex-memory>Version ' + String(current.items[0]?.version) + '</annex-memory>',
+      frozen: { ...current, ...(requestId === undefined ? {} : { requestId }) },
+      seen: {},
+    };
+  });
+  const { app, root, say } = await openPauseHarness(
+    () => {
+      calls++;
+      return calls === 1
+        ? fauxAssistantMessage(fauxToolCall('card_fixture', {}), { stopReason: 'toolUse' })
+        : fauxAssistantMessage('A separate run.');
+    },
+    undefined,
+    memory,
+  );
+  const idle = Promise.withResolvers<undefined>();
+  let active = false;
+  app.onRunState((state) => {
+    active ||= state.running;
+    if (active && !state.running && state.queued === 0) idle.resolve(undefined);
+  });
+  expect(await say('card', 'Suggest a memory.')).toMatchObject({ status: 'done' });
+  await idle.promise;
+  expect(calls).toBe(1);
+  expect(app.runState()).toMatchObject({ running: false, queued: 0 });
+  version = 2;
+  // Continue with the same latest app.user entry so only the idle watch can clear its snapshot.
+  const resumed = await root.submit({ type: 'continue' }, ctx);
+  expect(await resumed.wait(ctx)).toMatchObject({ status: 'done' });
+  expect(memory.requestBlocks.mock.calls[1]?.[1]).toEqual({ requestId: 'card' });
+});
+
+test('a typed message queued during a terminating host step starts a fresh run', async () => {
+  const entered = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  const requests: string[] = [];
+  const { app, root, other } = await openPauseHarness(
+    ({ messages }) => {
+      requests.push(textOf(messages.filter(({ role }) => role === 'user').at(-1)));
+      if (requests.length === 1)
+        return fauxAssistantMessage(fauxToolCall('card_fixture', {}), { stopReason: 'toolUse' });
+      if (requests.length === 2)
+        return fauxAssistantMessage(fauxToolCall('other_fixture', {}), { stopReason: 'toolUse' });
+      return fauxAssistantMessage('Answered the new message.');
+    },
+    () => {
+      entered.resolve(undefined);
+      return release.promise;
+    },
+  );
+  try {
+    await app.submit({ requestId: 'card', content: 'Suggest a memory.' });
+    await entered.promise;
+    await app.submit({ requestId: 'typed', content: 'Answer a new question.' });
+    release.resolve(undefined);
+    await root.waitForIdle(ctx);
+    const status = (id: string) => root.commit((tx) => tx.submissionByRequest(root.id, id), ctx);
+    expect(await status('card')).toMatchObject({ status: 'done' });
+    expect(await status('typed')).toMatchObject({ status: 'done' });
+    expect(requests).toHaveLength(3);
+    expect(requests[1]).toContain('Answer a new question.');
+    expect(other).toHaveBeenCalledTimes(1);
+  } finally {
+    release.resolve(undefined);
+  }
+});
+
+for (const next of ['step', 'words'] as const) {
+  test(
+    'a mixed card round allows one more request with ' + next + ' and ends as done',
+    async () => {
+      let calls = 0;
+      const { root, say, other } = await openPauseHarness(() => {
+        calls++;
+        if (calls === 1)
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('card_fixture', {}, { id: 'call_card' }),
+              fauxToolCall('other_fixture', {}, { id: 'call_other' }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        if (calls === 2 && next === 'step')
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('other_fixture', {}, { id: 'call_later' }),
+              fauxToolCall('unoffered_fixture', {}, { id: 'call_unknown' }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        return fauxAssistantMessage('A words-only answer.');
+      });
+      expect(await say('mixed', 'Suggest a memory alongside another step.')).toMatchObject({
+        status: 'done',
+      });
+      expect(calls).toBe(2);
+      expect(other).toHaveBeenCalledTimes(1);
+      const messages = (await root.context(ctx)).messages;
+      if (next === 'step') {
+        expect(messages.filter((m) => m.role === 'toolResult').slice(-2)).toMatchObject([
+          { toolCallId: 'call_later', content: [PART(CARD_WAITING)], isError: true },
+          { toolCallId: 'call_unknown', content: [PART(CARD_WAITING)], isError: true },
+        ]);
+      } else {
+        expect(messages.at(-1)).toMatchObject({
+          role: 'assistant',
+          content: [PART('A words-only answer.')],
+        });
+      }
+    },
+  );
+}

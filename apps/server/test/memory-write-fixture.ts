@@ -9,7 +9,7 @@ import {
   type ConversationEvent,
 } from '@alexagent/protocol';
 import type { MemoryWriteInput } from '../src/memory/types.ts';
-import { piBytes, say, startMemoryApp } from './memory-test-app.ts';
+import { piBytes, sendAndIdle, startMemoryApp } from './memory-test-app.ts';
 import {
   modelReply,
   modelWire,
@@ -68,7 +68,13 @@ export async function proposeOnce(
   });
   const id = await app.create(REAL_MODEL);
   const events = await app.connect(id);
-  return { app, id, events, wire, run: () => say(app, id, events, 'Please consider a memory.') };
+  return {
+    app,
+    id,
+    events,
+    wire,
+    run: () => sendAndIdle(app, id, events, 'Please consider a memory.'),
+  };
 }
 
 export async function nextCard(

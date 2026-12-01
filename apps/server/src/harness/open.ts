@@ -9,7 +9,9 @@ import {
   createRegistry,
   Harness,
   type Conversation,
+  type LiveState,
   type Report,
+  type SubmissionRecord,
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import {
@@ -29,12 +31,19 @@ import {
   type ProjectedView,
 } from './projection.ts';
 import { modelIdFromRef, modelRefOf } from './scripted-model.ts';
-import { toolExtension, type ToolBridgeDeps } from './tool-bridge.ts';
+import { lastCardRound, toolExtension, type ToolBridgeDeps } from './tool-bridge.ts';
 
 const ctx = BACKGROUND_CONTEXT;
 
 export type RunState = { running: boolean; queued: number; lastText: string | null };
+export type InputPlacement = 'placed' | 'withdrawn';
 type HarnessReport = Report | { kind: MemoryReportCode };
+
+function placementOf(record: SubmissionRecord | undefined): InputPlacement | undefined {
+  if (record?.type !== 'input') return;
+  if (record.entry !== undefined) return 'placed';
+  if (record.status === 'unanswered' && record.reason === 'aborted') return 'withdrawn';
+}
 
 /**
  * a summary was placed in the record (`compacted`), or one
@@ -53,6 +62,7 @@ export interface ConversationHarness {
     mode?: 'queue' | 'steer';
   }): Promise<{ submissionId: string }>;
   submissionByRequest(requestId: string): Promise<{ submissionId: string } | undefined>;
+  inputPlacement(requestId: string): Promise<InputPlacement | undefined>;
   abort(note?: string): Promise<void>;
   /** A plain line in the conversation (`role: 'note'`) that doesn't stop anything. */
   note(text: string, requestId?: string): Promise<void>;
@@ -89,6 +99,7 @@ export type OpenOptions = {
   /** The tools this conversation may use, behind the permission check. None if absent. */
   tools?: ToolBridgeDeps;
   onReport?: (report: HarnessReport) => void;
+  onInputPlacement?: (requestId: string, placement: InputPlacement) => void;
   memory?: MemoryPort;
   /** The agent's instructions (harness/instructions.ts). */
   instructions?: string;
@@ -189,6 +200,17 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
   let memoryRun: number | undefined;
   const blockingOf = new Map<number, boolean>();
   const handle = await root.watch(ctx, { min: 1, max: 16 });
+  const recovering = (handle.value.docs['pi.live'] as LiveState | undefined)?.run;
+  if (recovering?.first !== undefined && recovering.turns > 0) {
+    try {
+      const cardRound = await lastCardRound(root, recovering.first, ctx);
+      if (cardRound !== undefined) memoryWrites.cardShown(recovering.first, cardRound);
+    } catch (error) {
+      await handle.stop();
+      await harness.close(ctx);
+      throw error;
+    }
+  }
   const track = (view: Parameters<typeof projectView>[0]) => {
     const first = newestSeen === undefined;
     const newest = view.entries.at(-1)?.id;
@@ -204,13 +226,7 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
         }
     if (newest !== undefined && (newestSeen === undefined || newest > newestSeen))
       newestSeen = newest;
-    const live = view.docs['pi.live'] as
-      | {
-          run?: { first?: number };
-          compactions?: { taskId: number; blocking: boolean }[];
-          compactionFailure?: { taskId: number; trigger: string; error: string };
-        }
-      | undefined;
+    const live = view.docs['pi.live'] as LiveState | undefined;
     const nextMemoryRun = live?.run?.first;
     if (memoryRun !== undefined && nextMemoryRun !== memoryRun) memoryWrites.endRun(memoryRun);
     memoryRun = nextMemoryRun;
@@ -256,6 +272,21 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
     return Promise.resolve();
   });
   track(handle.value);
+  const onInputPlacement = opts.onInputPlacement;
+  if (onInputPlacement) {
+    // Pi publishes these only after the inbox change and input submission are durable.
+    harness.observeCommits({
+      advance({ changes }) {
+        for (const change of changes) {
+          if (change.type !== 'submission' || change.value.conversationId !== root.id) continue;
+          const placement = placementOf(change.value);
+          if (placement && change.value.requestId)
+            onInputPlacement(change.value.requestId, placement);
+        }
+      },
+      end() {},
+    });
+  }
   // An entry id the first value didn't hold still counts as new.
   newestSeen ??= 0;
   watches.add(async () => {
@@ -286,6 +317,11 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
     async submissionByRequest(requestId) {
       const found = await root.commit((tx) => tx.submissionByRequest(root.id, requestId), ctx);
       return found && { submissionId: String(found.id) };
+    },
+    async inputPlacement(requestId) {
+      return placementOf(
+        await root.commit((tx) => tx.submissionByRequest(root.id, requestId), ctx),
+      );
     },
     async abort(note) {
       // Passive writes survive abort; the reason stays in the transcript after reload/restart.

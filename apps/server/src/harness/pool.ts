@@ -10,6 +10,7 @@ import type { MemoryPort } from './memory-port.ts';
 import {
   openConversationHarness,
   type ConversationHarness,
+  type InputPlacement,
   type OpenOptions,
   type RunState,
 } from './open.ts';
@@ -43,6 +44,7 @@ export type PoolDeps = {
   models: Models;
   modelOf(conversationId: string): ModelId | undefined;
   onRunState(conversationId: string, state: RunState): void;
+  onInputPlacement?: (conversationId: string, requestId: string, placement: InputPlacement) => void;
   onRunEvent?(conversationId: string, event: RunEvent): void;
   idleCloseMs: number;
   retryBaseDelayMs?: number;
@@ -91,13 +93,19 @@ export class HarnessPool {
     const entry: Entry = { state: 'opening', leases: 0, lastUsedAt: this.now() };
     entry.opening = (async () => {
       try {
-        const { sharesFor } = this.deps;
+        const { onInputPlacement, sharesFor } = this.deps;
         const harness = await openConversationHarness({
           conversationId,
           storagePath: conversationFile(this.deps.dataDir, conversationId),
           models: this.deps.models,
           model,
           ...(this.deps.onReport ? { onReport: this.deps.onReport } : {}),
+          ...(onInputPlacement
+            ? {
+                onInputPlacement: (request, placement) =>
+                  onInputPlacement(conversationId, request, placement),
+              }
+            : {}),
           ...(this.deps.memory ? { memory: this.deps.memory } : {}),
           ...(sharesFor
             ? { sharesFor: (requestId: string) => sharesFor(conversationId, requestId) }

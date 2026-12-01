@@ -169,6 +169,7 @@ export class ConversationService {
   private readonly sends = new Map<string, Map<string, Promise<SendMessageResponse>>>();
   private readonly sendTails = new Map<string, Promise<unknown>>();
   private readonly needsApproval: (id: string) => boolean;
+  private readonly needsMemoryDecision: (id: string) => boolean;
   private readonly now: () => Date;
   private readonly budget: Budget | undefined;
   private readonly models: ModelChoice;
@@ -190,6 +191,7 @@ export class ConversationService {
     shares: Shares;
     sharePolicy: SharePolicy;
     needsApproval?: (id: string) => boolean;
+    needsMemoryDecision?: (id: string) => boolean;
     now?: () => Date;
     /** Spending limits (CS4). Without one, nothing is counted or refused. */
     budget?: Budget;
@@ -213,6 +215,7 @@ export class ConversationService {
     this.shares = deps.shares;
     this.sharePolicy = deps.sharePolicy;
     this.needsApproval = deps.needsApproval ?? (() => false);
+    this.needsMemoryDecision = deps.needsMemoryDecision ?? (() => false);
     this.now = deps.now ?? (() => new Date());
     const dataDir = this.dataDir;
     mkdirSync(join(dataDir, 'conversations'), { recursive: true });
@@ -253,6 +256,7 @@ export class ConversationService {
       preview: row.preview ? approvalTextForYou(row.preview) : null,
       spentUsd: row.spent_usd ?? 0,
       needsApproval: this.needsApproval(row.id),
+      ...(this.needsMemoryDecision(row.id) ? { needsMemoryDecision: true } : {}),
     };
   }
 
@@ -357,7 +361,11 @@ export class ConversationService {
     return this.emitUpsert(id);
   }
 
-  async send(id: string, input: SendMessageRequest): Promise<SendMessageResponse> {
+  async send(
+    id: string,
+    input: SendMessageRequest,
+    { preserveTitle = false } = {},
+  ): Promise<SendMessageResponse> {
     const msg = SendMessageRequest.parse(input);
     if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
     const running = this.sends.get(id) ?? new Map<string, Promise<SendMessageResponse>>();
@@ -365,7 +373,7 @@ export class ConversationService {
     const earlier = running.get(msg.requestId);
     if (earlier) return earlier;
     const tail = this.sendTails.get(id) ?? Promise.resolve();
-    const send = tail.then(() => this.sendOnce(id, msg));
+    const send = tail.then(() => this.sendOnce(id, msg, preserveTitle));
     const settled = send.catch(() => undefined);
     running.set(msg.requestId, send);
     this.sendTails.set(id, settled);
@@ -378,7 +386,16 @@ export class ConversationService {
     }
   }
 
-  private async sendOnce(id: string, msg: SendMessageRequest): Promise<SendMessageResponse> {
+  async inputPlacement(id: string, requestId: string) {
+    if (!this.row(id) || !existsSync(conversationFile(this.dataDir, id))) return;
+    return (await this.pool.get(id)).inputPlacement(requestId);
+  }
+
+  private async sendOnce(
+    id: string,
+    msg: SendMessageRequest,
+    preserveTitle: boolean,
+  ): Promise<SendMessageResponse> {
     if (!this.row(id)) throw new NotFound(`No conversation ${id}`);
     const agent = this.agentOf(id);
     if (!agent) throw new NotFound(`No conversation ${id}`);
@@ -464,11 +481,17 @@ export class ConversationService {
       this.db
         .query(
           `UPDATE conversations SET needs_recovery = 1, last_active_at = ?,
-             title = CASE WHEN title_set_by_user = 0 AND title = ? THEN ? ELSE title END,
+             title = CASE WHEN title_set_by_user = 0 AND title = ? THEN COALESCE(?, title) ELSE title END,
              preview = ?
            WHERE id = ?`,
         )
-        .run(this.now().toISOString(), DEFAULT_TITLE, titleFrom(label), previewFrom(label), id);
+        .run(
+          this.now().toISOString(),
+          DEFAULT_TITLE,
+          preserveTitle ? null : titleFrom(label),
+          previewFrom(label),
+          id,
+        );
       this.sandboxes.noteUse(agent, this.now().getTime());
       const note = shareNote(shares);
       const result = await lease.harness.submit({

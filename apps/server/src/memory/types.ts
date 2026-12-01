@@ -13,6 +13,7 @@ import type {
   UndoResult,
 } from '@alexagent/protocol';
 import type { AllowedCall } from '../approvals/gate.ts';
+import type { InputPlacement } from '../harness/index.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 
 export type MemoryWriteInput = {
@@ -90,6 +91,13 @@ export type MemoryPersonApi = {
 
 export type MemoryAdmin = {
   forgetConversation(conversationId: string): void;
+  hasOpenCards(conversationId: string): boolean;
+  recordFollowUpPlacement(
+    conversationId: string,
+    requestId: string,
+    placement: InputPlacement,
+  ): void;
+  resendFollowUps(): Promise<void>;
   sweep(now: Date): void;
 };
 
@@ -103,6 +111,9 @@ export type MemoryDeps = {
   modelOf(conversationId: string): ModelId | undefined;
   titleOf(conversationId: string): string | undefined;
   isLive(conversationId: string): boolean;
+  sendFollowUp(conversationId: string, requestId: string, text: string): Promise<void>;
+  followUpPlacement(conversationId: string, requestId: string): Promise<InputPlacement | undefined>;
+  cardsChanged?(conversationId: string): void;
   /** Filled in when the shared secret patterns land. */
   secretPatterns: unknown;
   now(): Date;

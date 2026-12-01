@@ -83,6 +83,8 @@ export const ConversationSummary = z.object({
   spentUsd: z.number().optional(),
   /** A waiting approval, including while a different conversation is open. */
   needsApproval: z.boolean().optional(),
+  /** An open memory card, independent of step approvals. */
+  needsMemoryDecision: z.boolean().optional(),
 });
 export type ConversationSummary = z.infer<typeof ConversationSummary>;
 

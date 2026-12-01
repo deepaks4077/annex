@@ -266,6 +266,7 @@ export function timeline(state: ConversationState): TimelineEntry[] {
     if (message.role === 'user' && message.requestId) {
       const line = memoryByRequest.get(message.requestId);
       if (line) out.push({ kind: 'memory', key: `memory-${line.id}`, line });
+      if (isMemoryDecision(message.requestId, message.text)) continue;
     }
     if (message.step && isMemoryStep(message.step)) addMemoryAt(message.step.toolCallId);
     else out.push({ kind: 'message', key: message.id, message });
@@ -283,13 +284,15 @@ export function timeline(state: ConversationState): TimelineEntry[] {
       out.push({ kind: 'live', key: 'live', text: state.live.text });
   }
   for (const a of state.approvals) out.push({ kind: 'approval', key: `a-${a.id}`, approval: a });
-  for (const q of state.queued)
+  for (const q of state.queued) {
+    if (q.requestId && isMemoryDecision(q.requestId, q.text)) continue;
     out.push({
       kind: 'queued',
       key: `q-${q.id}`,
       text: q.text,
       ...(q.shares ? { shares: q.shares } : {}),
     });
+  }
   for (const p of state.pending) {
     if (p.state !== 'failed' && p.waitingForAnswer && state.live.running)
       out.push({ kind: 'queued', key: `p-${p.requestId}`, text: p.content });
@@ -304,6 +307,14 @@ export function timeline(state: ConversationState): TimelineEntry[] {
       addCard(card);
   }
   return out;
+}
+
+function isMemoryDecision(requestId: string, text: string): boolean {
+  // Memory derives UUIDv8 IDs. The composer uses UUIDv4, even for identical words.
+  return (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId) &&
+    /^Memory card c_[\w-]+: (?:accepted|accepted with the person's edits|declined)\.$/.test(text)
+  );
 }
 
 /** A plain-language line for why the latest answer ended early, or null. */

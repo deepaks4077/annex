@@ -2996,3 +2996,68 @@ test('Memory off disables the card until the current setting enables it again', 
   expect(log()).not.toContain('Memory is off');
   expect(button('Save').disabled).toBe(false);
 });
+
+test('a memory decision leaves no bubble, and its change line stays between the card and the answer', async () => {
+  const c = conversation('memory-pause-chat');
+  const card = cardProposal(c.id, { id: 'c_pause' });
+  const requestId = '64721d10-a739-893f-b39b-f55b1779d8de';
+  const text = "Memory card c_pause: accepted with the person's edits.";
+  const followUp = message('user', text, { requestId });
+  const before = message('assistant', 'I can answer your question first.');
+  const after = message('assistant', 'I can carry on now.');
+  const anchor = stepMessage(memoryAnchor(card.toolCallId));
+  const line = {
+    kind: 'changed',
+    id: 'decision-change',
+    requestId,
+    added: 1,
+    changed: 0,
+    forgotten: 0,
+  } as const;
+  const done: MemoryCard = {
+    ...card,
+    revision: 2,
+    status: 'accepted',
+    items: [{ itemId: 'card-item', kind: 'add' }],
+  };
+  await openChat({ items: [before, anchor], memoryCards: [card] }, c);
+  await serverSays(c, { type: 'memory.card', card: done });
+  await serverSays(c, {
+    type: 'live',
+    live: running(),
+    queued: [{ id: 'followup', requestId, text }],
+  });
+  expect(log()).not.toContain(text);
+  await serverSays(c, { type: 'memory.line', line });
+  expect(log()).not.toContain('Memory changed since you last wrote here');
+  await serverSays(c, { type: 'item', item: followUp });
+  await serverSays(c, { type: 'live', live: IDLE_LIVE, queued: [] });
+  await serverSays(c, { type: 'item', item: after });
+  const changed = 'Memory changed since you last wrote here: 1 new';
+  expectInOrder(before.text, 'Saved to memory', changed, after.text);
+  expect(log()).not.toContain(text);
+
+  await act(async () => root?.unmount());
+  await openChat(
+    { items: [before, anchor, followUp, after], memoryCards: [done], memoryLines: [line] },
+    c,
+  );
+  expectInOrder(before.text, 'Saved to memory', changed, after.text);
+  expect(log()).not.toContain(text);
+  await serverSays(c, {
+    type: 'item',
+    item: message('user', text, { requestId: crypto.randomUUID() }),
+  });
+  expect(log()).toContain(text);
+});
+
+test('a waiting memory card labels the conversation without adding Needs you', async () => {
+  const c = { ...conversation('memory-waiting'), needsMemoryDecision: true };
+  await openChat({}, c);
+  expect(page()).toContain('Waiting for you');
+  expect(page()).not.toContain('Needs you');
+  const { needsMemoryDecision: _decision, ...done } = c;
+  await act(async () => server.emitList({ type: 'upsert', conversation: done }));
+  await settle();
+  expect(page()).not.toContain('Waiting for you');
+});

@@ -315,6 +315,11 @@ export async function createAlexAgent(
     modelOf: (id) => service.modelOf(id),
     titleOf: (id) => service.titleOf(id),
     isLive: (id) => service.isLive(id),
+    sendFollowUp: async (id, requestId, content) => {
+      await service.send(id, { requestId, content }, { preserveTitle: true });
+    },
+    followUpPlacement: (id, requestId) => service.inputPlacement(id, requestId),
+    cardsChanged: (id) => service.touch(id),
     secretPatterns: undefined,
     now: memoryNow,
     log,
@@ -383,6 +388,8 @@ export async function createAlexAgent(
     dataDir: config.dataDir,
     models,
     modelOf: (id) => service.modelOf(id),
+    onInputPlacement: (id, requestId, placement) =>
+      memory.recordFollowUpPlacement(id, requestId, placement),
     onRunState: (id, s) => {
       if (!s.running && s.queued === 0) for (const t of hostToolRegistrations) t.endAnswer?.(id);
       service.onRunState(id, s);
@@ -437,6 +444,7 @@ export async function createAlexAgent(
     shares,
     sharePolicy: resolveSharePolicy(sharePaths),
     needsApproval: (id) => approvals.hasPending(id),
+    needsMemoryDecision: (id) => memory.hasOpenCards(id),
     onForget: async (id) => {
       memory.forgetConversation(id);
       approvals.deleteFor(id);
@@ -534,6 +542,7 @@ export async function createAlexAgent(
       await service.recoverOnBoot(log);
       // A decision whose follow-up message a crash cut off gets it now.
       await approvals.resendFollowUps();
+      await memory.resendFollowUps();
       pool.startIdleTimer();
       if (!closing && memorySweepTimer === undefined) {
         memorySweepTimer = setInterval(sweepMemory, 60_000);

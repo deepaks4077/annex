@@ -1,5 +1,5 @@
 // The only public surface of harness/ (invariant 9: nothing else imports Pi).
-export type { ConversationHarness, RunState } from './open.ts';
+export type { ConversationHarness, InputPlacement, RunState } from './open.ts';
 export type { ProjectedView } from './projection.ts';
 export { approvalTextForYou } from './projection.ts';
 export { ConversationBroken, HarnessPool, conversationFile, type RunEvent } from './pool.ts';

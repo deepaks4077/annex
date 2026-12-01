@@ -30,6 +30,7 @@ function argumentHash(args: unknown): string {
 /** One guard per open conversation. Pi's first entry stays fixed through the reply's tool loop. */
 export function createMemoryWriteGuard() {
   let run: { first: number; failures: number; hashes: Set<string> } | undefined;
+  const cardRounds = new Map<number, number>();
 
   function refusal(first: number | undefined, args: unknown, failed: boolean) {
     if (first === undefined) return;
@@ -48,8 +49,18 @@ export function createMemoryWriteGuard() {
   return {
     beforeCall: (first: number | undefined, args: unknown) => refusal(first, args, false),
     afterFailure: (first: number | undefined, args: unknown) => refusal(first, args, true),
+    cardShown(first: number | undefined, turn: number) {
+      if (first !== undefined && !cardRounds.has(first)) cardRounds.set(first, turn);
+    },
+    afterCard(first: number | undefined, turn: number) {
+      // Other calls the model issued with the card belong to the same round.
+      const cardTurn = first === undefined ? undefined : cardRounds.get(first);
+      return cardTurn !== undefined && turn > cardTurn;
+    },
+    hasCard: () => cardRounds.size > 0,
     endRun(first: number) {
       if (run?.first === first) run = undefined;
+      cardRounds.delete(first);
     },
   };
 }
@@ -191,7 +202,8 @@ export function createMemoryTool(
     if ('cardId' in result)
       return {
         ok: true,
-        text: `Shown to the person as a card (${result.cardId}). Don't wait for it; carry on.`,
+        text: `Shown to the person as a card (${result.cardId}). It is NOT saved yet: don't say it's saved. Your reply ends here; their decision will be sent to you as a message.`,
+        endsReply: true,
         details: {},
       };
     if ('saved' in result)

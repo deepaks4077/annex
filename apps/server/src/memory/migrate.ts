@@ -126,5 +126,21 @@ export function migrateMemory(db: SqlDatabase): void {
       .query("SELECT 1 FROM pragma_table_info('memory_cards') WHERE name = 'edited'")
       .get();
     if (!hasEdited) db.run('ALTER TABLE memory_cards ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
+    const hasFollowUp = db
+      .query("SELECT 1 FROM pragma_table_info('memory_cards') WHERE name = 'followup_sent_at'")
+      .get();
+    if (!hasFollowUp) {
+      db.run('ALTER TABLE memory_cards ADD COLUMN followup_sent_at TEXT');
+      // Before MEM-4, decisions reached Alex with the next typed message. Keep that behavior
+      // for those decisions and avoid waking old conversations on upgrade.
+      db.run(`
+        UPDATE memory_cards SET followup_sent_at = decided_at
+        WHERE status IN ('accepted', 'declined')
+      `);
+    }
+    const hasWithdrawal = db
+      .query("SELECT 1 FROM pragma_table_info('memory_cards') WHERE name = 'followup_withdrawn_at'")
+      .get();
+    if (!hasWithdrawal) db.run('ALTER TABLE memory_cards ADD COLUMN followup_withdrawn_at TEXT');
   }).immediate();
 }

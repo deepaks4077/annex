@@ -9,6 +9,7 @@ import {
   memoryHttp,
   memoryRun,
   say,
+  sendAndIdle,
   startMemoryApp,
 } from './memory-test-app.ts';
 import {
@@ -253,7 +254,7 @@ memoryCards(
     const id = await app.create(REAL_MODEL);
     const other = await app.create(REAL_MODEL);
     const events = await app.connect(id);
-    await say(app, id, events, 'Suggest a change to the cat memory.');
+    await sendAndIdle(app, id, events, 'Suggest a change to the cat memory.');
     const open = await nextCard(events);
     const body = { revision: open.revision, accept: true };
     expect((await app.request('POST', cardPath(other, open.id), body)).ok).toBe(false);

@@ -845,8 +845,10 @@ test('Memory rules use configured limits and the catalog and explain cards and a
     Sensitive topics always require the person’s approval, even when saves are automatic."
   `);
   expect(reviewEnding).toMatchInlineSnapshot(`
-    ", change or forget is shown to the person as a card, and they decide. Carry on
-    while they decide. Never say something is saved until they accept."
+    ", change or forget is shown to the person as a card, and they decide. Your reply
+    ends at the card, so answer the rest of the person's message first, then call memory_write
+    last, on its own. Their decision is sent to you as a message. Never say something is saved
+    until they accept."
   `);
   const automaticCommon = common.replace(
     '  that?" in words instead: the card is how they decide.',
@@ -856,9 +858,10 @@ test('Memory rules use configured limits and the catalog and explain cards and a
   expect(automatic.slice(automaticCommon.length)).toMatchInlineSnapshot(`
     "
 
-    Automatic saves happen straight away, and the person sees a note with Undo. If you’re unsure
-    whether something is worth keeping or whether it’s still true, set askFirst and give a short
-    reason. The person then decides."
+    Saves happen straight away, and the person sees a note with Undo. If you're unsure whether
+    something is worth keeping, or whether it's still true, set askFirst and give a short reason;
+    the person then decides. Call memory_write last in your reply, on its own: if it shows a card,
+    your reply ends there, and their decision is sent to you as a message."
   `);
 });
 
@@ -959,14 +962,14 @@ test('the scripted model runs remember and forget through the app hand-off', asy
     const inserted = agent.memory.apply({ kind: 'add', text: saved, topics: ['personal'] });
     if (!('ok' in inserted) || !inserted.item) throw new Error('Missing seeded memory');
     const { id: memoryId } = inserted.item;
-    async function command(content: string, expected: string) {
+    async function command(content: string, expected: string | undefined) {
       const { id } = agent.service.create();
       const harness = await agent.pool.get(id);
       const firstRequest = requests.length;
-      const answer = Promise.withResolvers<string>();
+      const answer = Promise.withResolvers<string | undefined>();
       const stop = await harness.watch((view) => {
-        const reply = view.items.find((item) => item.role === 'assistant');
-        if (reply) answer.resolve(reply.text);
+        if (view.live.running || !view.items.some((item) => item.role === 'user')) return;
+        answer.resolve(view.items.find((item) => item.role === 'assistant')?.text);
       });
       try {
         await agent.service.send(id, { requestId: crypto.randomUUID(), content });
@@ -984,10 +987,7 @@ test('the scripted model runs remember and forget through the app hand-off', asy
         await stop();
       }
     }
-    await command(
-      `remember ${privateText}`,
-      "Shown to the person as a card (c_scripted). Don't wait for it; carry on.",
-    );
+    await command(`remember ${privateText}`, undefined);
     await command(`forget ${memoryId}`, 'Memory is off');
     expect(propose.mock.calls.map(([ticket, args]) => [isHandedToMemory(ticket), args])).toEqual([
       [true, memoryArgs],

@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { MemoryCard, MemoryCardItem, MemoryItem, TopicId } from '@alexagent/protocol';
+import type { InputPlacement } from '../harness/index.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 
 type CardRow = {
@@ -26,6 +28,31 @@ type CardItemRow = {
 };
 
 export type CardOutcome = 'accepted' | 'edited' | 'declined';
+
+/** The send path requires UUIDs. Use UUIDv8 with the hash of the card's namespaced key. */
+export function decisionRequestId(cardId: string): string {
+  const bytes = createHash('sha256')
+    .update('memory-card:' + cardId)
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes.readUInt8(6) & 0x0f) | 0x80;
+  bytes[8] = (bytes.readUInt8(8) & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
+
+export type UnsentDecision = {
+  id: string;
+  conversation_id: string;
+  status: 'accepted' | 'declined';
+  edited: number;
+};
 
 export class CardStore {
   private readonly db: SqlDatabase;
@@ -176,14 +203,17 @@ export class CardStore {
     at: string,
     edited = false,
   ): MemoryCard {
+    const requestId =
+      status === 'accepted' || status === 'declined' ? decisionRequestId(card.id) : null;
     this.db
       .query(
         `
-      UPDATE memory_cards SET status = ?, revision = revision + 1, reason = NULL, decided_at = ?, edited = ?
+      UPDATE memory_cards SET status = ?, revision = revision + 1, reason = NULL, decided_at = ?,
+        edited = ?, outcome_noted_request = ?
       WHERE id = ?
     `,
       )
-      .run(status, at, Number(edited), card.id);
+      .run(status, at, Number(edited), requestId, card.id);
     this.db
       .query('UPDATE memory_card_items SET text = NULL, topics = NULL WHERE card_id = ?')
       .run(card.id);
@@ -194,6 +224,54 @@ export class CardStore {
       revision: card.revision + 1,
       items: items.map(({ oldText: _oldText, text: _text, topics: _topics, ...item }) => item),
     };
+  }
+
+  unsentDecisions(): UnsentDecision[] {
+    return this.db
+      .query<UnsentDecision, []>(
+        `
+        SELECT id, conversation_id, status, edited FROM memory_cards
+        WHERE status IN ('accepted', 'declined')
+          AND followup_sent_at IS NULL AND followup_withdrawn_at IS NULL
+        ORDER BY decided_at, rowid
+      `,
+      )
+      .all();
+  }
+
+  recordFollowUpPlacement(
+    conversation: string,
+    request: string,
+    placement: InputPlacement,
+    at: string,
+  ): void {
+    // Memory decision IDs use UUIDv8; the normal composer uses UUIDv4.
+    if (request[14] !== '8') return;
+    const pending = this.db
+      .query<{ id: string }, [string, string]>(
+        `
+      SELECT id FROM memory_cards
+      WHERE conversation_id = ? AND outcome_noted_request = ?
+        AND status IN ('accepted', 'declined')
+        AND followup_sent_at IS NULL AND followup_withdrawn_at IS NULL
+    `,
+      )
+      .all(conversation, request);
+    // A decision's change note can also claim earlier outcomes. Record delivery for its own card only.
+    const card = pending.find(({ id }) => decisionRequestId(id) === request);
+    if (!card) return;
+    if (placement === 'placed') {
+      this.db.query('UPDATE memory_cards SET followup_sent_at = ? WHERE id = ?').run(at, card.id);
+    } else {
+      this.db
+        .query(
+          `
+        UPDATE memory_cards SET followup_withdrawn_at = ?, outcome_noted_request = NULL
+        WHERE id = ?
+      `,
+        )
+        .run(at, card.id);
+    }
   }
 
   closeAll(at: string): MemoryCard[] {
@@ -224,13 +302,14 @@ export class CardStore {
     const rows = this.db
       .query<
         {
+          id: string;
           status: 'accepted' | 'declined';
           edited: number;
         },
         [string, string, boolean]
       >(
         `
-      SELECT c.status, c.edited
+      SELECT c.id, c.status, c.edited
       FROM memory_cards c
       WHERE c.conversation_id = ? AND c.status IN ('accepted', 'declined') AND (
         c.outcome_noted_request = ? OR (? AND c.outcome_noted_request IS NULL)
@@ -239,10 +318,12 @@ export class CardStore {
     `,
       )
       .all(conversation, request, firstAttempt);
-    return rows.map(({ status, edited }) => {
-      if (status === 'declined') return status;
-      return edited ? 'edited' : 'accepted';
-    });
+    return rows
+      .filter(({ id }) => decisionRequestId(id) !== request)
+      .map(({ status, edited }) => {
+        if (status === 'declined') return status;
+        return edited ? 'edited' : 'accepted';
+      });
   }
 
   recordOutcomes(conversation: string, request: string): void {

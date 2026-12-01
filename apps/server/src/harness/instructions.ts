@@ -272,13 +272,16 @@ function memoryRules(memory: NonNullable<InstructionsInput['memory']>): string[]
     '',
     ...(memory.askFirst
       ? [
-          'Every save, change or forget is shown to the person as a card, and they decide. Carry on',
-          'while they decide. Never say something is saved until they accept.',
+          'Every save, change or forget is shown to the person as a card, and they decide. Your reply',
+          "ends at the card, so answer the rest of the person's message first, then call memory_write",
+          'last, on its own. Their decision is sent to you as a message. Never say something is saved',
+          'until they accept.',
         ]
       : [
-          'Automatic saves happen straight away, and the person sees a note with Undo. If you’re unsure',
-          'whether something is worth keeping or whether it’s still true, set askFirst and give a short',
-          'reason. The person then decides.',
+          "Saves happen straight away, and the person sees a note with Undo. If you're unsure whether",
+          "something is worth keeping, or whether it's still true, set askFirst and give a short reason;",
+          'the person then decides. Call memory_write last in your reply, on its own: if it shows a card,',
+          'your reply ends there, and their decision is sent to you as a message.',
         ]),
   ];
 }

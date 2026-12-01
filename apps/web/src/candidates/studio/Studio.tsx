@@ -505,8 +505,10 @@ function ListRow({
             </span>
             <span className="st-row-time">{relativeTime(c.lastActiveAt)}</span>
           </span>
-          {group !== 'Recent' && (
-            <span className="st-row-preview">{c.preview ?? 'No messages yet'}</span>
+          {(group !== 'Recent' || c.needsMemoryDecision) && (
+            <span className="st-row-preview">
+              {c.needsMemoryDecision ? 'Waiting for you' : (c.preview ?? 'No messages yet')}
+            </span>
           )}
         </button>
       )}

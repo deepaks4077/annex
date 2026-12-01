@@ -133,6 +133,8 @@ export type HostToolResult = {
   ok: boolean;
   /** What the model sees. */
   text: string;
+  /** End the reply when every call in this round asks to end it. */
+  endsReply?: true;
   /** Kept for the step card (e.g. the full result list). */
   details: Record<string, unknown>;
 };

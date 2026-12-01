@@ -14,6 +14,8 @@ import {
   type UndoResult,
 } from '@alexagent/protocol';
 import { isHandedToMemory, type AllowedCall } from '../approvals/gate.ts';
+import type { InputPlacement } from '../harness/index.ts';
+import { memoryDecisionMessage } from '../harness/memory-decision.ts';
 import type { MemoryPort, RequestBlocks, RunSnapshot } from '../harness/memory-port.ts';
 import { looksLikeSecret } from '../runtime/secret-patterns.ts';
 import {
@@ -25,7 +27,7 @@ import {
   tokenLimit,
   type SnapshotItem,
 } from './blocks.ts';
-import { CardStore } from './cards.ts';
+import { CardStore, decisionRequestId, type UnsentDecision } from './cards.ts';
 import { hasShownMemory, noteVersions, type SeenVersions } from './seen.ts';
 import { MemoryStore, type ChangedLine, type StoredMemory } from './store.ts';
 import { readTopics, seedTopics } from './topics.ts';
@@ -148,6 +150,13 @@ export function createMemoryService(
     if (effect.removedText) checkpoint();
     if (effect.wrote || effect.lines.length) scheduleUndo();
     for (const card of effect.cards) publish(card.conversationId, { card });
+    for (const conversation of new Set(effect.cards.map((card) => card.conversationId))) {
+      try {
+        deps.cardsChanged?.(conversation);
+      } catch {
+        deps.log('memory_listener_failed');
+      }
+    }
     if (eventListeners.size && (effect.memoryIds.length || effect.lines.length)) {
       const at = deps.now().toISOString();
       const lines = [
@@ -440,6 +449,7 @@ export function createMemoryService(
     if (!parsed.success) return badInput;
     const decision = parsed.data;
     const effect = effects();
+    let acceptedWithEdits = false;
     const result = writeTransaction((): DecideResult => {
       if (!deps.isLive(conversation)) return conversationGone;
       const stored = store.readView();
@@ -535,13 +545,59 @@ export function createMemoryService(
         return { refused: tidy ? 'still_too_full' : 'memory_full' };
 
       applyPlanned(plan.changes, conversation, effect, at, cardId);
-      const accepted = cards.finish(card, 'accepted', at, edited.size > 0 || changedTopics);
+      acceptedWithEdits = edited.size > 0 || changedTopics;
+      const accepted = cards.finish(card, 'accepted', at, acceptedWithEdits);
       effect.cards.push(accepted);
       effect.removedText = true;
       return { ok: true, card: accepted };
     });
     publishEffects(effect);
+    if ('ok' in result)
+      void sendFollowUp({
+        id: cardId,
+        conversation_id: conversation,
+        status: decision.accept ? 'accepted' : 'declined',
+        edited: Number(acceptedWithEdits),
+      });
     return result;
+  }
+
+  function recordFollowUpPlacement(
+    conversation: string,
+    request: string,
+    placement: InputPlacement,
+  ) {
+    try {
+      cards.recordFollowUpPlacement(conversation, request, placement, deps.now().toISOString());
+    } catch {
+      deps.log('memory_followup_receipt_failed');
+    }
+  }
+
+  async function sendFollowUp(
+    { id, conversation_id, status, edited }: UnsentDecision,
+    recovery = false,
+  ) {
+    try {
+      if (!deps.isLive(conversation_id)) return;
+      const request = decisionRequestId(id);
+      if (recovery) {
+        // Recover a placement or withdrawal a crash cut off before the observer recorded it.
+        const placement = await deps.followUpPlacement(conversation_id, request);
+        if (placement) {
+          recordFollowUpPlacement(conversation_id, request, placement);
+          return;
+        }
+      }
+      const text = memoryDecisionMessage(
+        id,
+        status === 'accepted' && edited ? 'accepted with edits' : status,
+      );
+      await deps.sendFollowUp(conversation_id, request, text);
+    } catch {
+      // Keep the durable decision eligible for startup resend.
+      deps.log('memory_followup_not_sent');
+    }
   }
 
   function undo(id: string): UndoResult {
@@ -674,6 +730,11 @@ export function createMemoryService(
         limitTokens: limitOf(),
       }))(),
     requestBlocks,
+    hasOpenCards: (conversation) => cards.openCount(conversation) > 0,
+    recordFollowUpPlacement,
+    async resendFollowUps() {
+      for (const decision of cards.unsentDecisions()) await sendFollowUp(decision, true);
+    },
     forgetAll(confirm: string) {
       if (confirm !== 'forget') return;
       const effect = effects();

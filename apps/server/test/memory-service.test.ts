@@ -60,6 +60,8 @@ function setup({
     modelOf: (id) => models.get(id),
     titleOf: (id) => titles.get(id),
     isLive: (id) => titles.has(id),
+    sendFollowUp: () => Promise.resolve(),
+    followUpPlacement: () => Promise.resolve(undefined),
     secretPatterns: undefined,
     now: () => new Date(now),
     log: (code) => logs.push(code),
@@ -1882,7 +1884,7 @@ test('a tidy-up that reduces an over-limit list can keep an unticked merged memo
   expect(usage.tokens).toBeGreaterThan(usage.limitTokens);
 });
 
-test('declined and edited card outcomes are text-free and stable on retries', () => {
+test('legacy declined and edited card outcomes are text-free and stable on retries', () => {
   using temp = tempDatabase();
   using first = setup({ path: temp.path });
   const { db, memory } = first;
@@ -1906,6 +1908,7 @@ test('declined and edited card outcomes are text-free and stable on retries', ()
       ],
     }),
   ).toMatchObject({ ok: true });
+  db.run('UPDATE memory_cards SET outcome_noted_request = NULL'); // Pre-MEM-4 outcomes.
   expect(show(memory, 'other', SECOND).changes).toBeUndefined();
   expect(show(memory, 'previous').changes).toBeUndefined();
   const next = show(memory, 'next').changes;
@@ -2446,7 +2449,7 @@ test.each(['page', 'forget-all', 'card', 'automatic', 'undo-add'] as const)(
 
 test('topic-only edits count in card outcomes and preserve the wording-based source label', () => {
   using fixture = setup();
-  const { memory } = fixture;
+  const { memory, db } = fixture;
   const card = suggest(memory, { changes: [suggestion] });
   const item = card.items[0];
   if (!item) throw new Error('Expected a card item');
@@ -2462,7 +2465,7 @@ test('topic-only edits count in card outcomes and preserve the wording-based sou
     topics: ['work'],
     source: 'from Lisbon trip plan',
   });
-  expect(show(memory, 'next').changes).toContain('with edits');
+  expect(db.query('SELECT edited FROM memory_cards').get()).toEqual({ edited: 1 });
 });
 
 test('normalized duplicates in one tidy-up are refused at proposal and decision time', () => {
@@ -2493,7 +2496,7 @@ test('normalized duplicates in one tidy-up are refused at proposal and decision 
   expect(memory.conversationState(FIRST).cards).toEqual([card]);
 });
 
-test('card outcomes over the change-note budget are summarized once and on retry', () => {
+test('legacy card outcomes over the change-note budget are summarized once and on retry', () => {
   using fixture = setup({ limits: { maxTokens: 200 } });
   const { memory } = fixture;
   show(memory, 'before');
@@ -2503,6 +2506,7 @@ test('card outcomes over the change-note budget are summarized once and on retry
       { ok: true },
     );
   }
+  fixture.db.run('UPDATE memory_cards SET outcome_noted_request = NULL'); // Pre-MEM-4 outcomes.
   const changes = show(memory, 'next').changes;
   expect(changes).toContain('declined 5');
   expect(changes).not.toContain('declined a memory you suggested');

@@ -1,5 +1,25 @@
 import { expect } from 'bun:test';
 import { DEFAULT_OPENROUTER_MODEL } from '@alexagent/protocol';
+import { z } from 'zod';
+import { defineHostTool } from '../src/tools/types.ts';
+
+export const pauseOtherCall = { id: 'call_other_step', name: 'pause_fixture', args: {} };
+
+export const guardedPauseCall = (kind: 'host' | 'sandbox') =>
+  kind === 'host'
+    ? { ...pauseOtherCall, id: 'call_guarded_after_crash' }
+    : { id: 'call_guarded_after_crash', name: 'bash', args: { command: 'ls' } };
+
+export const pauseOtherTool = defineHostTool({
+  name: pauseOtherCall.name,
+  description: 'Offline pause fixture',
+  parameters: z.object({}),
+  runsIn: 'none',
+  replaySafe: true,
+  content: 'other',
+  summary: () => 'Offline pause fixture',
+  run: () => Promise.resolve({ ok: true, text: 'Fixture ran.', details: {} }),
+});
 
 export type WireMessage = {
   role: string;

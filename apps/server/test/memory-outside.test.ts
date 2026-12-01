@@ -9,6 +9,7 @@ import {
   memoryWrite,
   piEntries,
   say,
+  sendAndIdle,
   startMemoryApp,
   waitFor,
 } from './memory-test-app.ts';
@@ -111,7 +112,7 @@ for (const askFirst of [true, false]) {
         events.events.filter((e) => e.type === 'memory.card' || e.type === 'memory.line'),
       ).toEqual([]);
 
-      await say(app, id, events, 'Read once more.');
+      await sendAndIdle(app, id, events, 'Read once more.');
       expect(toolReply(wire.calls[3], 'call_page_3')).toContain(PLANTED);
       const card = await nextCard(events);
       expect(card).toMatchObject({
@@ -175,8 +176,9 @@ for (const [source, askFirst] of [
           ),
         ).toBe(true);
       }
-      await say(app, id, events, 'Read the fixture source.');
-      expect(toolReply(fetches.calls.at(-2), 'call_fixture_source')).toContain(PLANTED);
+      const readRequest = fetches.calls.length;
+      await sendAndIdle(app, id, events, 'Read the fixture source.');
+      expect(toolReply(fetches.calls[readRequest + 1], 'call_fixture_source')).toContain(PLANTED);
       expect(queries).toHaveLength(source === 'web_search' ? 1 : 0);
       if (askFirst) {
         const card = await nextCard(events);
@@ -348,7 +350,7 @@ for (const compact of [false, true]) {
         await say(initial, id, stream, text);
       }
       if (!compact) {
-        await say(initial, id, stream, 'Consider a later preference.');
+        await sendAndIdle(initial, id, stream, 'Consider a later preference.');
         expect(await nextCard(stream)).toMatchObject({ webPage: true });
         expect((await initial.view()).items).toEqual([]);
         return;
@@ -370,7 +372,7 @@ for (const compact of [false, true]) {
         config: { ...options.config, dataDir: initial.dir },
       });
       const events = await reopened.connect(id);
-      await say(reopened, id, events, 'Consider a later preference.');
+      await sendAndIdle(reopened, id, events, 'Consider a later preference.');
       expect(await nextCard(events)).toMatchObject({ webPage: true });
       expect((await reopened.view()).items).toEqual([]);
     },
@@ -431,7 +433,7 @@ for (const kind of [
     const before = await app.view();
     const id = await app.create(REAL_MODEL);
     const events = await app.connect(id);
-    await say(app, id, events, 'Consider a sensitive memory.');
+    await sendAndIdle(app, id, events, 'Consider a sensitive memory.');
     const card = await nextCard(events);
     const merge = kind === 'merge money' || kind === 'all reasons';
     expect(card).toMatchObject({

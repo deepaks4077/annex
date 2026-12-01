@@ -288,6 +288,33 @@ export async function say(
   return { requestId, assistant };
 }
 
+/** Card turns can finish without an assistant text entry. Wait for Pi to return to idle. */
+export async function sendAndIdle(
+  app: Awaited<ReturnType<typeof startMemoryApp>>,
+  id: string,
+  events: Events,
+  text: string,
+) {
+  const requestId = await app.send(id, text);
+  await idleAfter(events, requestId);
+  return requestId;
+}
+
+export async function idleAfter(events: Events, requestId: string) {
+  const person = await events.until(
+    (event) => event.type === 'item' && event.item.requestId === requestId,
+    4_000,
+  );
+  return events.until(
+    (event) =>
+      events.events.indexOf(event) > events.events.indexOf(person) &&
+      event.type === 'live' &&
+      !event.live.running &&
+      event.queued.length === 0,
+    4_000,
+  );
+}
+
 export async function waitFor(predicate: () => boolean, description: string) {
   const deadline = performance.now() + 3_000;
   while (!predicate()) {

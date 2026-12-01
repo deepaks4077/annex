@@ -22,6 +22,9 @@ import {
   hook,
   LiveDoc,
   ToolTask,
+  type Conversation,
+  type Cursor,
+  type EntryId,
   type JsonObject,
   type ToolExecutionApi,
   type ToolExecutionResult,
@@ -153,6 +156,7 @@ export type StoredHostResult = {
   exitCode: null;
   truncated: false;
   output: string;
+  endsReplyAtRound?: number;
   details: { tool: string; command: string; location: 'none'; durationMs: number } & Record<
     string,
     unknown
@@ -219,6 +223,30 @@ const refused = {
   output: [{ type: 'text' as const, text: 'This step has no permission to run.' }],
 };
 
+const CARD_WAITING_TEXT = 'Your reply has ended; the card is waiting for the person.';
+const cardWaiting = {
+  isError: true,
+  output: [{ type: 'text' as const, text: CARD_WAITING_TEXT }],
+  control: { terminate: true },
+};
+
+/** Recover a card already settled by Pi before a crash, within the unfinished run only. */
+export async function lastCardRound(root: Conversation, first: EntryId, context: Context) {
+  let cursor: Cursor | undefined;
+  do {
+    const page = await root.entries({ minEntryId: first }, 32, cursor, context);
+    for (const entry of page.items) {
+      const message = entry.model?.[0];
+      if (message?.role === 'toolResult') {
+        const stored = message.details as StoredHostResult | undefined;
+        if (typeof stored?.endsReplyAtRound === 'number') return stored.endsReplyAtRound;
+      }
+    }
+    cursor = page.next;
+  } while (cursor);
+  return undefined;
+}
+
 /**
  * Pi's tools read their environment from `api.env`. We hand them ours, bound to this step, by passing
  * a view of `api` whose `env` is the sandbox's ([verify], checked in tests).
@@ -241,11 +269,19 @@ export function toolExtension(
   memory?: Pick<MemoryPort, 'markWebPage'>,
   memoryWrites?: ReturnType<typeof createMemoryWriteGuard>,
 ) {
-  async function memoryRun(
+  async function liveRun(
     api: Pick<ToolExecutionApi, 'snapshot' | 'conversationId'>,
     context: Context,
   ) {
-    return (await api.snapshot(LiveDoc, api.conversationId, context))?.run?.first;
+    return (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
+  }
+  async function afterCard(
+    api: Pick<ToolExecutionApi, 'snapshot' | 'conversationId'>,
+    context: Context,
+  ) {
+    if (!memoryWrites?.hasCard()) return false;
+    const run = await liveRun(api, context);
+    return run !== undefined && memoryWrites.afterCard(run.first, run.turns);
   }
   const memoryFailure = (text: string) => ({
     isError: true as const,
@@ -320,8 +356,9 @@ export function toolExtension(
       execute: async (args, api, context) => {
         const toolCallId = api.callId;
         let ticket = take(toolCallId);
+        if (await afterCard(api, context)) return cardWaiting;
         if (memoryWrite && memoryWrites) {
-          const refusal = memoryWrites.beforeCall(await memoryRun(api, context), args);
+          const refusal = memoryWrites.beforeCall((await liveRun(api, context))?.first, args);
           if (refusal) return memoryFailure(refusal);
         }
         if (!ticket) {
@@ -379,11 +416,14 @@ export function toolExtension(
               details: {},
             };
         if (signal.aborted) throw new Error('The step was cancelled');
+        const ending = result.endsReply ? await liveRun(api, context) : undefined;
+        if (ending) memoryWrites?.cardShown(ending.first, ending.turns);
         const stored: StoredHostResult = {
           status: result.ok ? 'ok' : 'error',
           exitCode: null,
           truncated: false,
           output: result.text,
+          ...(ending ? { endsReplyAtRound: ending.turns } : {}),
           details: {
             tool: def.name,
             command,
@@ -396,6 +436,7 @@ export function toolExtension(
           output: [{ type: 'text', text: result.text }],
           isError: !result.ok,
           details: stored as unknown as JsonValue,
+          ...(result.endsReply ? { control: { terminate: true } } : {}),
         };
       },
     });
@@ -596,7 +637,8 @@ export function toolExtension(
     tools: [...builtins, ...own, ...host],
     hooks: [
       hook(ToolTask, {
-        beforeTool: async (call) => {
+        beforeTool: async (call, api, context) => {
+          if (await afterCard(api, context)) return { block: CARD_WAITING_TEXT };
           const where = runsIn.get(call.name);
           // HA5: every tool passes the check; one we don't know is never let through.
           if (!where) return { block: `There is no tool called ${call.name}.` };
@@ -625,8 +667,6 @@ export function toolExtension(
           return expanded === undefined ? undefined : { arguments: expanded };
         },
         async afterTool(call, result, api, context) {
-          // Pi also runs this hook for schema errors, which never reach execute.
-          if (!memoryWrites || call.name !== MEMORY_TOOL_NAME || !result.isError) return;
           if (
             result.diagnostics?.some(
               ({ code }) =>
@@ -637,8 +677,11 @@ export function toolExtension(
             )
           )
             return;
+          // This also supplies control for invalid or unoffered calls that never reach beforeTool.
+          if (await afterCard(api, context)) return cardWaiting;
+          if (!memoryWrites || call.name !== MEMORY_TOOL_NAME || !result.isError) return;
           const args = call.argumentsError === undefined ? call.arguments : undefined;
-          const refusal = memoryWrites.afterFailure(await memoryRun(api, context), args);
+          const refusal = memoryWrites.afterFailure((await liveRun(api, context))?.first, args);
           if (refusal) return memoryFailure(refusal);
         },
       }),

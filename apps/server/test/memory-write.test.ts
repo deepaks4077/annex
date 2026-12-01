@@ -1,22 +1,27 @@
 import { afterEach, expect } from 'bun:test';
 import { readdirSync } from 'node:fs';
 import { ConversationSummary, DEFAULT_MEMORY_LIMITS } from '@alexagent/protocol';
+import { decisionRequestId } from '../src/memory/cards.ts';
 import { wipeFolders } from '../src/setup/remove-all.ts';
 import { expectNoMemoryBlock } from './memory-block-assertions.ts';
 import {
   closeMemoryApps,
+  idleAfter,
   memoryCards,
   memoryTool,
   memoryWrite,
   piBytes,
   piEntries,
   say,
+  sendAndIdle,
   startMemoryApp,
   waitFor,
 } from './memory-test-app.ts';
 import {
   modelReply,
   modelWire,
+  pauseOtherCall,
+  pauseOtherTool,
   REAL_MODEL,
   wireParts,
   wireSystems,
@@ -50,7 +55,7 @@ const SNAPSHOT = '<annex-memory>';
 
 // “The whole loop”; point 10 scripted remember and forget; reconnecting.
 memoryCards(
-  'scripted remember and forget produce decidable cards and next-message change notes',
+  'scripted remember and forget pause, then the scripted model answers their decision messages',
   async () => {
     const app = await startMemoryApp();
     const id = await app.create();
@@ -58,7 +63,7 @@ memoryCards(
     const seeded = await app.add(OTHER_FACT);
     await say(app, id, events, 'Start with the current list.');
     const revised = await app.edit(seeded, 'Likes ginger biscuits with afternoon tea.');
-    await say(app, id, events, 'remember ' + FACT);
+    await sendAndIdle(app, id, events, 'remember ' + FACT);
     const card = await nextCard(events);
     expect(card).toMatchObject({
       conversationId: id,
@@ -84,33 +89,37 @@ memoryCards(
     expect(accepted.status).toBe('accepted');
     expect(JSON.stringify(accepted)).not.toContain(FACT);
 
-    await say(app, id, events, 'forget ' + saved.id);
+    await idleAfter(events, decisionRequestId(card.id));
+    await sendAndIdle(app, id, events, 'forget ' + saved.id);
     const forget = await nextCard(events, (current) => current.id !== card.id);
     expect(forget).toMatchObject({
       status: 'open',
       items: [{ kind: 'forget', memoryId: saved.id, oldText: FACT }],
     });
-    const forgetRequest = app.scriptedRequests.find((messages) =>
+    expect((await app.view()).items).toContainEqual(saved);
+    expect(
+      events.events.some(
+        (event) =>
+          event.type === 'item' &&
+          event.item.role === 'assistant' &&
+          event.item.text === 'Done. I’ll use your updated memory.',
+      ),
+    ).toBe(true);
+    const acceptedRequest = app.scriptedRequests.find((messages) =>
       messages.some(
-        (message) =>
-          message.role === 'user' && JSON.stringify(message.content).includes('forget ' + saved.id),
+        ({ role, content }) =>
+          role === 'user' &&
+          JSON.stringify(content).includes('Memory card ' + card.id + ': accepted.'),
       ),
     );
-    const users = forgetRequest?.filter((message) => message.role === 'user');
-    expect(JSON.stringify(users?.[0]?.content)).toContain('- [' + saved.id + '] ' + FACT);
-    const latest = users?.at(-1)?.content;
-    if (!Array.isArray(latest)) throw new Error('Expected a separate note and the forget command');
-    const [outcome, command] = latest;
-    expect(latest).toHaveLength(2);
-    expect(outcome).toMatchObject({ type: 'text' });
-    if (outcome?.type !== 'text') throw new Error('Expected a text change note');
-    expect(outcome.text).toStartWith(NOTE);
-    expect(outcome.text).toContain('The person accepted a memory suggestion here.');
-    expect(outcome.text).not.toContain('New: [' + saved.id + ']');
-    expect(command).toEqual({ type: 'text', text: 'forget ' + saved.id });
-    expect((await app.view()).items).toContainEqual(saved);
-
+    expect(JSON.stringify(acceptedRequest?.find(({ role }) => role === 'user'))).toContain(
+      '- [' + saved.id + '] ' + FACT,
+    );
+    expect(JSON.stringify(acceptedRequest)).not.toContain(
+      'The person accepted a memory suggestion here.',
+    );
     await decide(app, id, forget);
+    await idleAfter(events, decisionRequestId(forget.id));
     expect((await app.view()).items).toEqual([revised]);
     const reopened = await app.connect(id);
     expect(reopened.snapshot.memoryCards.map(({ status }) => status)).toEqual([
@@ -166,66 +175,48 @@ for (const midConversation of [false, true]) {
       const eventsA = await app.connect(a);
       const eventsB = await app.connect(b);
       await say(app, b, eventsB, 'First words in B.');
-      await say(app, a, eventsA, 'Propose a preference.');
+      await sendAndIdle(app, a, eventsA, 'Propose a preference.');
       const card = await nextCard(eventsA);
       expect(card.toolCallId).toBe(TOOL_CALL);
-      expect(wire.calls[2]?.messages.slice(0, wire.calls[1]?.messages.length)).toEqual(
-        wire.calls[1]?.messages,
-      );
-      expect(toolReply(wire.calls[2])).toBe(
-        'Shown to the person as a card (' + card.id + "). Don't wait for it; carry on.",
-      );
+      expect(wire.calls).toHaveLength(2);
       expect((await app.view()).items).toEqual([]);
-      const beforeA = piEntries(app.piPath(a));
       const beforeB = piEntries(app.piPath(b));
       await decide(app, a, card);
+      await idleAfter(eventsA, decisionRequestId(card.id));
       expect(wire.calls).toHaveLength(3);
-      expect(piEntries(app.piPath(a))).toEqual(beforeA);
       expect(piEntries(app.piPath(b))).toEqual(beforeB);
       const [saved] = (await app.view()).items;
       if (!saved) throw new Error('Missing accepted memory');
 
       const note = 'New: [' + saved.id + '] ' + FACT;
-      for (const [id, events, words, initialWords, before] of [
-        [a, eventsA, 'Next words in A.', 'Propose a preference.', wire.calls[2]],
-        [b, eventsB, 'Next words in B.', 'First words in B.', wire.calls[0]],
-      ] as const) {
-        await say(app, id, events, words);
-        const current = wire.calls.at(-1);
-        expect(wireSystems(current)).toEqual(wireSystems(before));
-        expect(wireSystems(current).join('\n')).not.toContain(FACT);
-        const messages = current?.messages ?? [];
-        const firstUser = messages.findIndex(({ role }) => role === 'user');
-        const lastUser = messages.findLastIndex(({ role }) => role === 'user');
-        const [snapshot, ...firstWords] = wireParts(messages[firstUser]);
-        expect(firstWords).toEqual([initialWords]);
-        expect(snapshot).toStartWith(SNAPSHOT);
-        expect(snapshot).toContain('- [' + saved.id + '] ' + FACT);
-        const [changeNote, ...latestWords] = wireParts(messages[lastUser]);
-        expect(latestWords).toEqual([words]);
-        expect(changeNote).toStartWith(NOTE);
-        if (id === a) {
-          // an accepted card already gives its conversation the new version.
-          expect(changeNote).toContain('The person accepted a memory suggestion here.');
-          expect(changeNote).not.toContain('New: [' + saved.id + ']');
-        } else {
-          expect(changeNote).toContain(note);
-        }
-        if (!before) throw new Error('The baseline wire request is missing');
-        const prefix = messages.slice(0, before.messages.length);
-        if (!snapshot) throw new Error('Expected the snapshot in front of the first message');
-        const expectedPrefix = before.messages.map((message, i) =>
-          i === firstUser
-            ? {
-                ...message,
-                content: [
-                  { type: 'text', text: snapshot },
-                  { type: 'text', text: initialWords },
-                ],
-              }
-            : message,
-        );
-        expect(prefix).toEqual(expectedPrefix);
+      const resumed = wire.calls[2];
+      expect(toolReply(resumed)).toBe(
+        'Shown to the person as a card (' +
+          card.id +
+          "). It is NOT saved yet: don't say it's saved. Your reply ends here; their decision will be sent to you as a message.",
+      );
+      const [resumedSnapshot, ...resumedWords] = wireParts(
+        resumed?.messages.find(({ role }) => role === 'user'),
+      );
+      expect(resumedSnapshot).toContain('- [' + saved.id + '] ' + FACT);
+      expect(resumedWords).toEqual(['Propose a preference.']);
+      expect(wireParts(resumed?.messages.at(-1))).toEqual([
+        'Memory card ' + card.id + ': accepted.',
+      ]);
+      expect(wireSystems(resumed)).toEqual(wireSystems(wire.calls[1]));
+      expect(wireSystems(resumed).join('\n')).not.toContain(FACT);
+
+      await say(app, b, eventsB, 'Next words in B.');
+      const other = wire.calls.at(-1);
+      const [otherSnapshot, ...otherWords] = wireParts(
+        other?.messages.find(({ role }) => role === 'user'),
+      );
+      expect(otherSnapshot).toContain('- [' + saved.id + '] ' + FACT);
+      expect(otherWords).toEqual(['First words in B.']);
+      const [change, ...nextWords] = wireParts(other?.messages.at(-1));
+      expect(change).toContain(note);
+      expect(nextWords).toEqual(['Next words in B.']);
+      for (const id of [a, b]) {
         const disk = piBytes(app.piPath(id));
         expect(disk.includes(note)).toBe(false);
         expect(disk.includes('- [' + saved.id + '] ' + FACT)).toBe(false);
@@ -240,7 +231,7 @@ for (const midConversation of [false, true]) {
       expect(firstWords).toEqual(['First words in C.']);
       expectNoMemoryBlock(JSON.stringify(current), 'annex-memory-changes');
       expect(piBytes(app.piPath(c)).includes(FACT)).toBe(false);
-      expect(wire.calls).toHaveLength(6);
+      expect(wire.calls).toHaveLength(5);
     },
   );
 }
@@ -365,6 +356,8 @@ for (const policy of ['balanced', 'sandbox-free'] as const) {
       const summary = list.snapshot.conversations.find((current) => current.id === id);
       expect(summary?.id).toBe(id);
       expect(summary?.needsApproval).not.toBe(true);
+      expect(summary?.needsMemoryDecision).toBe(true);
+      expect(sandbox.activity.map(({ activity }) => activity)).not.toContain('awaiting-user');
       const reopened = await app.connect(id);
       expect(reopened.snapshot.memoryCards).toEqual([card]);
       expect(reopened.snapshot.pendingApprovals).toEqual([]);
@@ -528,7 +521,7 @@ memoryCards(
     const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
     const id = await app.create(REAL_MODEL);
     const a = await app.connect(id);
-    await say(app, id, a, 'First draft.');
+    await sendAndIdle(app, id, a, 'First draft.');
     const open = await nextCard(a);
     const b = await app.connect(id);
     expect(b.snapshot.memoryCards).toEqual([open]);
@@ -551,19 +544,21 @@ memoryCards(
     expect(saved?.source).toContain('edited by you');
     expect(appBytes(app).includes(draft)).toBe(false);
 
-    await say(app, id, a, 'Second draft.');
+    await idleAfter(a, decisionRequestId(open.id));
+    expect(wireParts(wire.calls.at(-1)?.messages.at(-1))).toEqual([
+      'Memory card ' + open.id + ": accepted with the person's edits.",
+    ]);
+    await sendAndIdle(app, id, a, 'Second draft.');
     const second = await nextCard(a, (card) => card.toolCallId === 'call_mem_decline');
     expect(appBytes(app).includes(rejectedText)).toBe(true);
     const declined = await decide(app, id, second, { accept: false });
     expect(await nextCard(b, (card) => card.status === 'declined')).toEqual(declined);
     expect(appBytes(app).includes(rejectedText)).toBe(false);
     expect((await app.view()).items.map(({ text }) => text)).toEqual([FACT]);
-    await say(app, id, a, 'Next message after saying no.');
-    const latest = wire.calls.at(-1)?.messages.at(-1);
-    const [note, ...personWords] = wireParts(latest);
-    expect(note).toContain('The person declined a memory you suggested here.');
-    expect(note).not.toContain(rejectedText);
-    expect(personWords).toEqual(['Next message after saying no.']);
+    await idleAfter(a, decisionRequestId(second.id));
+    expect(wireParts(wire.calls.at(-1)?.messages.at(-1))).toEqual([
+      'Memory card ' + second.id + ': declined.',
+    ]);
     expect(piBytes(app.piPath(id)).includes(rejectedText)).toBe(true);
   },
 );
@@ -596,7 +591,7 @@ memoryWrite('Remove all Annex data erases open card text, Undo text and settings
   await say(app, id, events, 'Forget a saved item.');
   await nextAuto(events);
   await app.settings({ memory: { askFirst: true } });
-  await say(app, id, events, 'Open a card.');
+  await sendAndIdle(app, id, events, 'Open a card.');
   await nextCard(events);
   const undos = rows<{ before: string }>(app, 'SELECT before FROM memory_undo');
   expect(undos).toHaveLength(1);
@@ -638,7 +633,11 @@ for (const outcome of ['stop', 'error'] as const) {
       const tail = Promise.withResolvers<Response>();
       let continuationAborted = false;
       const wire = modelWire((_body, n, signal) => {
-        if (n === 1) return modelReply('', { tool: memoryCall(addMemory(FACT)) });
+        if (n === 1)
+          return modelReply('', {
+            tools: [memoryCall(addMemory(FACT)), ...(outcome === 'stop' ? [pauseOtherCall] : [])],
+          });
+        if (n === 3 && outcome === 'stop') return modelReply('Resumed after Stop.');
         if (n !== 2) throw new Error('The offline test expected one continuation');
         if (outcome === 'error') return tail.promise;
         return new Promise<Response>((_resolve, reject) => {
@@ -652,7 +651,11 @@ for (const outcome of ['stop', 'error'] as const) {
           );
         });
       });
-      const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+      const app = await startMemoryApp({
+        useOpenRouter: true,
+        allowFixtureTools: [pauseOtherCall.name],
+        overrides: { fetch: wire.fetch, hostTools: [pauseOtherTool] },
+      });
       await app.settings({ memory: { askFirst: outcome === 'stop' } });
       const id = await app.create(REAL_MODEL);
       const events = await app.connect(id);
@@ -723,6 +726,17 @@ for (const outcome of ['stop', 'error'] as const) {
         expect(stored[0]?.step).toEqual({ ...placeholder, status: 'ok' });
         expect(stored[0]).not.toHaveProperty('args');
         expect(JSON.stringify(stored)).not.toContain(FACT);
+        if (outcome === 'stop') {
+          const card = after.snapshot.memoryCards.find(({ id }) => id === anchor.id);
+          expect(card?.status).toBe('open');
+          if (!card) throw new Error('Missing the open card after Stop');
+          await decide(app, id, card);
+          await idleAfter(events, decisionRequestId(card.id));
+          expect(wire.calls).toHaveLength(3);
+          expect(wireParts(wire.calls[2]?.messages.at(-1))).toEqual([
+            'Memory card ' + card.id + ': accepted.',
+          ]);
+        }
       } finally {
         tail.resolve(modelReply(TURN_END));
       }

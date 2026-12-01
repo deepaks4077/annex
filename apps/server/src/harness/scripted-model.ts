@@ -25,6 +25,7 @@ import {
   type FauxProviderHandle,
   type FauxResponseFactory,
 } from '@earendil-works/pi-ai/providers/faux';
+import { memoryDecisionReply } from './memory-decision.ts';
 import { memoryFreeContent } from './memory-hook.ts';
 import { MEMORY_TOOL_NAME } from './memory-tool.ts';
 
@@ -196,6 +197,8 @@ function keepScripted(faux: FauxProviderHandle): void {
       if (next) return fauxAssistantMessage(next, { stopReason: 'toolUse' });
       return fauxAssistantMessage(afterStep(toolResultText(last), last.isError, last.toolName));
     }
+    const memoryReply = memoryDecisionReply(text);
+    if (memoryReply) return fauxAssistantMessage(memoryReply);
     const followUp = approvalFollowUp(text);
     if (followUp?.kind === 'approved') {
       // Retry exactly the step that was blocked, with the same arguments.

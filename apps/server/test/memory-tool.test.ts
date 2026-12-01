@@ -167,7 +167,7 @@ test('memory_write forwards the ticket and parsed input, then renders stored res
     [
       { cardId: 'c_12' },
       true,
-      "Shown to the person as a card (c_12). Don't wait for it; carry on.",
+      "Shown to the person as a card (c_12). It is NOT saved yet: don't say it's saved. Your reply ends here; their decision will be sent to you as a message.",
     ],
     [{ saved: 'm_31' }, true, 'Saved as m_31. The person sees a note and can undo it.'],
     [{ refused: 'already_saved', memoryId: 'm_31' }, true, 'Already saved as m_31.'],
@@ -202,7 +202,12 @@ test('memory_write forwards the ticket and parsed input, then renders stored res
   };
   for (const [result, ok, text] of expected) {
     propose.mockReturnValueOnce(result);
-    expect(await prepared.run(ctx)).toEqual({ ok, text, details: {} });
+    expect(await prepared.run(ctx)).toEqual({
+      ok,
+      text,
+      details: {},
+      ...('cardId' in result ? { endsReply: true } : {}),
+    });
     expect(propose.mock.lastCall?.[0]).toBe(decision.ticket);
     expect(propose.mock.lastCall?.[1]).toEqual(input);
   }
