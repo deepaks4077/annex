@@ -3,6 +3,7 @@ import { readdirSync } from 'node:fs';
 import { ConversationSummary } from '@alexagent/protocol';
 import { getCurrentSystemPrompt } from '@earendil-works/pi-ai/utils/transcript';
 import { wipeFolders } from '../src/setup/remove-all.ts';
+import { expectNoMemoryBlock } from './memory-block-assertions.ts';
 import {
   closeMemoryApps,
   memoryRun,
@@ -61,7 +62,8 @@ memoryRun(
     const [initial] = wireUsers(wire.calls[2]);
     expectSnapshot(initial?.[0], memory.id, ORIGINAL);
     expect(initial?.slice(1)).toEqual(['My first question over here.']);
-    expect(JSON.stringify(wire.calls[2])).not.toContain(NOTE);
+    expectNoMemoryBlock(JSON.stringify(wire.calls[2]), 'annex-memory-changes');
+    expectNoMemoryBlock(wireSystems(wire.calls[2]).join('\n'), 'annex-memory');
     expect(wire.calls).toHaveLength(3);
   },
 );
@@ -151,8 +153,9 @@ for (const midConversation of [false, true]) {
       expect(JSON.stringify(request)).not.toContain(previousText);
     const disk = piBytes(app.piPath(a));
     expect(disk.includes('Fourth message in A.')).toBe(true);
-    for (const marker of [ORIGINAL, EDITED, FORGOTTEN, SNAPSHOT, NOTE])
-      expect(disk.includes(marker)).toBe(false);
+    for (const marker of [ORIGINAL, EDITED, FORGOTTEN]) expect(disk.includes(marker)).toBe(false);
+    expectNoMemoryBlock(disk.toString(), 'annex-memory');
+    expectNoMemoryBlock(disk.toString(), 'annex-memory-changes');
     expect(piEntries(app.piPath(b))).toEqual(beforeB);
     expect(eventsB.events.slice(bEventsBefore).filter((e) => e.type !== 'conversation')).toEqual(
       [],
@@ -171,7 +174,9 @@ for (const midConversation of [false, true]) {
     const [initial] = wireUsers(current);
     expectSnapshot(initial?.[0], old.id, EDITED);
     expect(initial?.slice(1)).toEqual(['First message in C.']);
-    for (const absent of [NOTE, ORIGINAL, gone.id, FORGOTTEN])
+    expectNoMemoryBlock(JSON.stringify(current), 'annex-memory-changes');
+    expectNoMemoryBlock(wireSystems(current).join('\n'), 'annex-memory');
+    for (const absent of [ORIGINAL, gone.id, FORGOTTEN])
       expect(JSON.stringify(current)).not.toContain(absent);
     expect(piEntries(app.piPath(b))).toEqual(beforeB);
   });
@@ -233,15 +238,18 @@ memoryRun('custom instructions follow fixed rules and contain no saved memory te
   const heading = '## From the person: their own instructions';
   const oldRules = wireSystems(wire.calls[0]).join('\n');
   const newRules = wireSystems(wire.calls[1]).join('\n');
-  expect(newRules.split(heading)[0]?.trimEnd()).toBe(
-    oldRules.replace(/<\/instructions>\s*$/, '').trimEnd(),
-  );
+  const memoryHeading = '## Memory';
+  expect(newRules.split(heading)[0]?.trimEnd()).toBe(oldRules.split(memoryHeading)[0]?.trimEnd());
+  expect(newRules.indexOf(memoryHeading)).toBeGreaterThan(newRules.indexOf(heading));
   expect(newRules).toContain('About them:\n  ' + ABOUT);
   expect(newRules).toContain(
     "How they'd like you to work:\n  Use short sentences.\n  - web_search: custom text",
   );
   expect(newRules).not.toContain(ORIGINAL);
-  expect(newRules).not.toContain(SNAPSHOT);
+  expect(newRules).toContain('an <annex-memory> block');
+  expect(newRules).toContain('an <annex-memory-changes>');
+  expectNoMemoryBlock(newRules, 'annex-memory');
+  expectNoMemoryBlock(newRules, 'annex-memory-changes');
   expectSnapshot(wireUsers(wire.calls[1])[0]?.[0], memory.id, ORIGINAL);
 });
 
@@ -266,10 +274,10 @@ memoryRun(
       "Memory is turned off. Don't use memories from earlier in this conversation.",
     );
     expect(JSON.stringify(wire.calls[1])).not.toContain(ORIGINAL);
-    expect(JSON.stringify(wire.calls[1])).not.toContain(SNAPSHOT);
+    expectNoMemoryBlock(JSON.stringify(wire.calls[1]), 'annex-memory');
 
     await say(app, id, events, 'Ask again while memory is off.');
-    expect(JSON.stringify(wire.calls[2])).not.toContain(NOTE);
+    expectNoMemoryBlock(JSON.stringify(wire.calls[2]), 'annex-memory-changes');
     await app.settings({ memory: { enabled: true } });
     await say(app, id, events, 'Ask after enabling memory.');
     expectSnapshot(wireUsers(wire.calls[3])[0]?.[0], memory.id, ORIGINAL);
@@ -311,9 +319,9 @@ test('the scripted request carries both settings boxes after the fixed rules', a
   await app.settings({ aboutYou: ABOUT, howToWork: WORK });
   await say(app, id, events, 'Good evening.');
   const text = getCurrentSystemPrompt(app.scriptedRequests[1] ?? []);
-  expect(text.split('## From the person: their own instructions')[0]?.trimEnd()).toBe(
-    fixed.replace(/<\/instructions>\s*$/, '').trimEnd(),
-  );
+  const heading = '## From the person: their own instructions';
+  expect(text.split(heading)[0]?.trimEnd()).toBe(fixed.split('## Memory')[0]?.trimEnd());
+  expect(text.indexOf('## Memory')).toBeGreaterThan(text.indexOf(heading));
   expect(text).toContain('  ' + ABOUT);
   expect(text).toContain('\n  - web_search: custom text');
 });

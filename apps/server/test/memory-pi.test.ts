@@ -1,12 +1,14 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { EntryRecord } from '@earendil-works/pi-durable';
 import { allowEverything } from '../src/approvals/gate.ts';
+import { Secret } from '../src/runtime/secrets.ts';
 import { defineHostTool } from '../src/tools/types.ts';
 import { sharingSandbox } from './fakes/shared-sandbox.ts';
-import { madeTempDirs, tempDir } from './helpers.ts';
+import { madeTempDirs, startAgent, tempDir } from './helpers.ts';
+import { expectNoMemoryBlock } from './memory-block-assertions.ts';
 import { appendPi, FIXTURE_TIME, seedPi, userEntry } from './memory-pi-fixture.ts';
 import {
   closeMemoryApps,
@@ -24,6 +26,7 @@ import {
   modelWire,
   REAL_MODEL,
   wireParts,
+  wireSystems,
   wireUsers,
   type WireRequest,
 } from './memory-wire-fixture.ts';
@@ -207,7 +210,8 @@ memoryRun('Use memory off takes effect on the next request in the same tool roun
     "Memory is turned off. Don't use memories from earlier in this conversation.",
   );
   const request = JSON.stringify(wire.calls[1]);
-  expect(request).not.toContain(SNAPSHOT);
+  expectNoMemoryBlock(request, 'annex-memory');
+  expectNoMemoryBlock(wireSystems(wire.calls[1]).join('\n'), 'annex-memory-changes');
   expect(request).not.toContain(MEMORY);
 });
 
@@ -449,8 +453,120 @@ test.todo(
   'Lane A: a prior hook changing only visible user text suppresses the change note and seen write',
 );
 
-// “Web pages”; MEM-0 sequential-round probe (wave 2).
-test.todo('a sequential web-page tool serializes all calls in its tool round');
+// “Web pages”; exercise Pi's ordering for both sides of the page call.
+test.each([true, false])(
+  'a sequential web-page tool serializes all calls in its tool round (page first: %s)',
+  async (pageFirst) => {
+    const pageStarted = Promise.withResolvers<undefined>();
+    const releasePage = Promise.withResolvers<undefined>();
+    const order: string[] = [];
+    const page = defineHostTool({
+      name: 'web_page',
+      description: 'A local page fixture.',
+      content: 'web-page',
+      runsIn: 'none',
+      replaySafe: true,
+      parameters: z.object({}),
+      summary: () => 'Read a fixture page',
+      run: async () => {
+        order.push('page started');
+        pageStarted.resolve(undefined);
+        await releasePage.promise;
+        order.push('page finished');
+        return { ok: false, text: 'Fixture read failed.', details: {} };
+      },
+    });
+    const pageCall = { name: page.name, arguments: '{}' };
+    const proposal = {
+      name: 'memory_write',
+      arguments: JSON.stringify({
+        changes: [{ kind: 'add', text: ADDED, topics: ['personal'] }],
+      }),
+    };
+    const calls = (pageFirst ? [pageCall, proposal] : [proposal, pageCall]).map((fn, index) => ({
+      index,
+      id: 'fixture-call-' + String(index),
+      type: 'function',
+      function: fn,
+    }));
+    const wire = modelWire((_body, count) => {
+      if (count !== 1) return modelReply('Round finished.');
+      const chunk = {
+        id: 'fixture-round',
+        choices: [
+          {
+            index: 0,
+            delta: { role: 'assistant', tool_calls: calls },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    const runtimeDir = mkdtempSync('/tmp/mp');
+    madeTempDirs.add(runtimeDir);
+    const agent = await startAgent(
+      tempDir(),
+      { port: 54221, secrets: 'env', runtimeDir },
+      {
+        fetch: wire.fetch,
+        secrets: { openRouter: new Secret('TESTKEY-memory-page-round'), tinyFish: undefined },
+        gate: allowEverything,
+        hostTools: [page],
+      },
+    );
+    let marked = false;
+    const mark = spyOn(agent.memory, 'markWebPage').mockImplementation(() => {
+      marked = true;
+      order.push('marked');
+      return undefined;
+    });
+    const propose = spyOn(agent.memory, 'propose').mockImplementation(() => {
+      order.push(marked ? 'proposed after mark' : 'proposed before mark');
+      return { cardId: 'c_round' };
+    });
+    try {
+      const { id } = agent.service.create({ model: REAL_MODEL });
+      const harness = await agent.pool.get(id);
+      const answered = Promise.withResolvers<undefined>();
+      const stop = await harness.watch((view) => {
+        if (view.items.some((item) => item.role === 'assistant' && item.text === 'Round finished.'))
+          answered.resolve(undefined);
+      });
+      try {
+        await agent.service.send(id, {
+          requestId: crypto.randomUUID(),
+          content: 'Run the fixture round.',
+        });
+        await pageStarted.promise;
+        // Give Pi time to dispatch any parallel work while the page fetch is still held open.
+        await Bun.sleep(50);
+        expect(order).toEqual(
+          pageFirst
+            ? ['marked', 'page started']
+            : ['proposed before mark', 'marked', 'page started'],
+        );
+        releasePage.resolve(undefined);
+        await answered.promise;
+        expect(wire.calls).toHaveLength(2);
+        expect(order).toEqual(
+          pageFirst
+            ? ['marked', 'page started', 'page finished', 'proposed after mark']
+            : ['proposed before mark', 'marked', 'page started', 'page finished'],
+        );
+      } finally {
+        releasePage.resolve(undefined);
+        await stop();
+      }
+    } finally {
+      mark.mockRestore();
+      propose.mockRestore();
+      await agent.dispose();
+    }
+  },
+);
 
 // “Retries and recovery” (MEM-0 SIGKILL during a model request).
 memoryRun(

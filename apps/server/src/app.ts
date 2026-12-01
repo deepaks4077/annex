@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PermissionGate } from './approvals/gate.ts';
-import { ApprovalService, migrateApprovals } from './approvals/service.ts';
+import { ApprovalService, migrateApprovals, type ToolHandOff } from './approvals/service.ts';
 import { ActivitySignals } from './conversations/activity.ts';
 import type { Config } from './config.ts';
 import { ConversationService, migrate } from './conversations/service.ts';
@@ -20,9 +20,12 @@ import {
   addOpenRouter,
   renderInstructions,
   type InstructionsInput,
+  createMemoryTool,
   createScriptedModels,
   HarnessPool,
   memoryExtraReserve,
+  MEMORY_TOOL_NAME,
+  validateToolHandOffs,
 } from './harness/index.ts';
 import { LaunchAuth } from './http/auth.ts';
 import { tokenLimit } from './memory/blocks.ts';
@@ -223,18 +226,17 @@ export async function createAlexAgent(
             details: { query: args.query, off: true },
           }),
   });
-  const hostTools = [webSearch, ...additionalHostTools];
-  const hostToolRegistrations = [hostToolRegistration(webSearch), ...additionalRegistrations];
   // everything the instructions depend on, from the conversation's state.
   const toolNames = () => [
     'read',
     'write',
     'edit',
     'bash',
+    MEMORY_TOOL_NAME,
     ...(webSearchReady() ? ['web_search'] : []),
   ];
   const instructionsInputOf = (id: string): InstructionsInput => {
-    const { agentName, aboutYou, howToWork } = userSettings.values();
+    const { agentName, aboutYou, howToWork, memoryEnabled, memoryAskFirst } = userSettings.values();
     return {
       policy: config.policy,
       agentName,
@@ -247,6 +249,12 @@ export async function createAlexAgent(
       custom: {
         ...(aboutYou ? { aboutYou } : {}),
         ...(howToWork ? { howToWork } : {}),
+      },
+      memory: {
+        enabled: memoryEnabled,
+        askFirst: memoryAskFirst,
+        topics: memoryTopics,
+        itemChars: { min: memoryLimits.itemMinChars, max: memoryLimits.itemMaxChars },
       },
     };
   };
@@ -311,6 +319,22 @@ export async function createAlexAgent(
     now: memoryNow,
     log,
   });
+  const memoryTopics = memory.topics();
+  const memoryWrite = createMemoryTool(
+    { propose: (ticket, input) => memory.propose(ticket, input) },
+    memoryTopics,
+    memoryLimits,
+  );
+  const hostTools = [webSearch, memoryWrite, ...additionalHostTools];
+  const hostToolRegistrations = [
+    hostToolRegistration(webSearch),
+    hostToolRegistration(memoryWrite),
+    ...additionalRegistrations,
+  ];
+  const handOffs = [
+    { tool: MEMORY_TOOL_NAME, to: 'memory', lockedText: 'skip' },
+  ] as const satisfies readonly ToolHandOff[];
+  validateToolHandOffs(handOffs, hostTools);
   let memorySweepTimer: ReturnType<typeof setInterval> | undefined;
   let closing = false;
   const sweepMemory = () => {
@@ -342,6 +366,7 @@ export async function createAlexAgent(
   });
   const approvals = new ApprovalService({
     db,
+    handOffs,
     sendFollowUp: async (id, requestId, content) => {
       await service.send(id, { requestId, content });
     },

@@ -26,6 +26,7 @@ import {
   type FauxResponseFactory,
 } from '@earendil-works/pi-ai/providers/faux';
 import { memoryFreeContent } from './memory-hook.ts';
+import { MEMORY_TOOL_NAME } from './memory-tool.ts';
 
 export type ModelRef = { provider: string; modelId: string };
 
@@ -339,10 +340,22 @@ function toolResultText(m: Message): string {
 /**
  * `read <path>`, `write <path>: <content>`, `edit <path>: <old> -> <new>`, or `run`/`change <command>`:
  * a call to one of Pi's built-in tools. `search <words>` (or `search news: <words>`)
- * calls `web_search`.
+ * calls `web_search`. `remember <text>` and `forget <id>` call `memory_write`.
  */
 export function toolCommand(message: string): { name: string; args: ToolCallArgs } | undefined {
   const t = message.trim();
+  const remember = /^remember\s+([\s\S]+)$/i.exec(t);
+  if (remember?.[1])
+    return {
+      name: MEMORY_TOOL_NAME,
+      args: { changes: [{ kind: 'add', text: remember[1], topics: ['personal'] }] },
+    };
+  const forget = /^forget\s+(\S+)$/i.exec(t);
+  if (forget?.[1])
+    return {
+      name: MEMORY_TOOL_NAME,
+      args: { changes: [{ kind: 'forget', memoryId: forget[1] }] },
+    };
   const search = /^search(?:\s+(news|research):)?\s+([\s\S]+)$/i.exec(t);
   if (search?.[2])
     return {
@@ -408,6 +421,8 @@ function callOf(messages: readonly Message[], id: string) {
  * error, and which tool ran.
  */
 export function afterStep(result: string, isError = false, tool = 'bash'): string {
+  if (tool === MEMORY_TOOL_NAME)
+    return result.replace(/<\/?harness>/g, '').trim() || "Memory isn't available right now.";
   if (result.includes("needs the user's approval"))
     return 'This step needs your OK first. Approve or decline the request above, and I will carry on.';
   const denied = /This step is not allowed: (.+?)\. Do not retry/.exec(result);

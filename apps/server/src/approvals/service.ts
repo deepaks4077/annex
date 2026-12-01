@@ -2,8 +2,8 @@
  * ApprovalService, MVP build step 2: the permission check for every tool call,
  * approval requests ("ask"), and your Approve once / Decline.
  *
- * Order (D-AS3): Locked "always no" → Sandbox free / Balanced → your approvals → otherwise ask. Your approval
- * can never override "always no".
+ * Order: Locked → fixed hand-offs → Sandbox free / Balanced → your approvals → otherwise ask.
+ * Your approval can never override "always no".
  *
  * Safe to repeat (D-HA2): Pi asks again after a crash while the check waits. Asking twice
  * for the same call reuses the pending request; an approval is used up (`consumed`) in one database
@@ -105,8 +105,16 @@ export const argsHash = (tool: string, args: unknown) =>
 
 const MAX_ARGS_JSON = 32 * 1024;
 
+export type ToolHandOff = Readonly<{
+  tool: string;
+  to: 'memory';
+  lockedText: 'skip' | 'check';
+}>;
+
 export type ApprovalServiceDeps = {
   db: SqlDatabase;
+  /** Fixed by the app at startup, after checking the registered tools. */
+  handOffs?: readonly ToolHandOff[];
   /** Submits the follow-up message as you would, idempotently on `requestId`. */
   sendFollowUp(conversationId: string, requestId: string, content: string): Promise<void>;
   /** A step was refused by the Locked list: 3 in one answer stop it. */
@@ -123,20 +131,40 @@ export type ApprovalServiceDeps = {
 export class ApprovalService implements PermissionGate {
   private readonly deps: ApprovalServiceDeps;
   private readonly listeners = new Map<string, Set<(a: Approval) => void>>();
+  private readonly handOffs: ReadonlyMap<string, ToolHandOff>;
   private readonly now: () => Date;
 
   constructor(deps: ApprovalServiceDeps) {
     this.deps = deps;
+    this.handOffs = new Map(deps.handOffs?.map((handOff) => [handOff.tool, { ...handOff }]));
     this.now = deps.now ?? (() => new Date());
   }
 
   // ---------- the permission check ----------
 
   check(call: PermissionRequest): Promise<PermissionDecision> {
-    const denied = lockedDeny(call.tool, call.args);
+    const handOff = this.handOffs.get(call.tool);
+    const denied = lockedDeny(
+      call.tool,
+      call.args,
+      call.runsIn === 'none' ? handOff?.lockedText : undefined,
+    );
     if (denied) {
       this.deps.lockedRefused?.(call.conversationId, call.toolCallId);
       return Promise.resolve({ kind: 'block', message: denyMessage(denied) });
+    }
+    if (handOff) {
+      if (call.runsIn !== 'none')
+        return Promise.resolve({ kind: 'block', message: 'This tool must run without a sandbox.' });
+      this.deps.log?.('tool permission handed off', {
+        tool: call.tool,
+        conversationId: call.conversationId,
+        toolCallId: call.toolCallId,
+      });
+      return Promise.resolve({
+        kind: 'allow',
+        ticket: issueTicket(call, { handedTo: handOff.to }),
+      });
     }
 
     const ws = this.deps.workspaceOf?.(call.conversationId) ?? NO_WORKSPACE;

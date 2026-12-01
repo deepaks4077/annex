@@ -41,6 +41,7 @@ import type { Context } from '@earendil-works/chord/context';
 import { copyJson, type JsonValue } from '@earendil-works/chord/json';
 import { z } from 'zod';
 import type { AllowedCall, PermissionGate } from '../approvals/gate.ts';
+import type { ToolHandOff } from '../approvals/service.ts';
 import { resultText } from '../tools/result-text.ts';
 import { sandboxErrorResult, StepStopped, type ToolRunner } from '../tools/runner.ts';
 import { SandboxError, type ExecEvent } from '../tools/sandbox/contract.ts';
@@ -51,6 +52,8 @@ import {
   type RunsIn,
   type ToolResult,
 } from '../tools/types.ts';
+import type { MemoryPort } from './memory-port.ts';
+import { memoryArgumentError, MEMORY_STEP_SUMMARY, MEMORY_TOOL_NAME } from './memory-tool.ts';
 import {
   isPdf,
   PAGES_PARAMETER,
@@ -178,6 +181,25 @@ export const BASH_OUTPUT_BYTES = 32 * 1024;
 const BASH_MAX_TIMEOUT_S = 60 * 60;
 const SANDBOX_HOME = '/home/alex';
 
+// A new Pi built-in must declare what it reads before the bridge can register it.
+const BUILTIN_CONTENT = { read: 'other', write: 'other', edit: 'other', bash: 'other' } as const;
+
+export function validateToolHandOffs(
+  handOffs: readonly ToolHandOff[],
+  hostTools: readonly RegisteredHostTool[],
+): void {
+  const hosts = hostTools.map(hostToolRegistration);
+  for (const { tool } of handOffs) {
+    const matches = hosts.filter(({ name }) => name === tool);
+    if (
+      Object.hasOwn(BUILTIN_CONTENT, tool) ||
+      matches.length !== 1 ||
+      matches[0]?.runsIn !== 'none'
+    )
+      throw new Error(`Approval hand-off requires a unique host tool with runsIn "none": ${tool}`);
+  }
+}
+
 function jsonSchema(def: { parameters: z.ZodType }): object {
   const { $schema: _ignored, ...schema } = z.toJSONSchema(def.parameters) as Record<
     string,
@@ -207,7 +229,11 @@ function withEnv<T extends JsonValue>(api: ToolExecutionApi<T>, env: SandboxExec
   });
 }
 
-export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
+export function toolExtension(
+  conversationId: string,
+  deps: ToolBridgeDeps,
+  memory?: Pick<MemoryPort, 'markWebPage'>,
+) {
   const tickets = new Map<string, AllowedCall>();
   const take = (callId: string) => {
     const t = tickets.get(callId);
@@ -215,11 +241,16 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
     return t;
   };
   const defs = new Map(deps.runner.tools.map((d) => [d.name, d]));
-  const runsIn = new Map<string, RunsIn>(
-    [...defs.values()].map((d) => [d.name, d.runsIn] as const),
-  );
+  const runsIn = new Map<string, RunsIn>();
+  function register(name: string, location: RunsIn, content: unknown): boolean {
+    if (content !== 'web-page' && content !== 'other')
+      throw new Error(`Tool has no content classification: ${name}`);
+    runsIn.set(name, location);
+    return content === 'web-page';
+  }
 
   // ----- our own tools (ToolDefinition) -----
+  for (const def of defs.values()) register(def.name, def.runsIn, 'other');
   const own = [...defs.values()].map((def) =>
     defineTool({
       name: def.name,
@@ -251,12 +282,24 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
   // ----- replay-safe host tools, e.g. web_search (runsIn "none") -----
   const host = (deps.hostTools ?? []).map((tool) => {
     const def = hostToolRegistration(tool);
-    runsIn.set(def.name, 'none');
+    const webPage = register(def.name, def.runsIn, def.content);
+    const memoryWrite = def.name === MEMORY_TOOL_NAME;
     return defineTool({
       name: def.name,
       description: def.description,
       parameters: jsonSchema(def),
       replay: 'safe',
+      ...(webPage ? { executionMode: 'sequential' as const } : {}),
+      ...(memoryWrite
+        ? {
+            // Pi validates before beforeTool, and its default error can quote raw arguments.
+            prepareArguments(args: unknown) {
+              const parsed = def.parameters.safeParse(args);
+              if (!parsed.success) throw new Error(memoryArgumentError(parsed.error));
+              return args;
+            },
+          }
+        : {}),
       execute: async (args, api, context) => {
         const toolCallId = api.callId;
         let ticket = take(toolCallId);
@@ -286,15 +329,32 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
         }
         const started = performance.now();
         const parsed = def.prepare(args);
-        const command = parsed.success ? parsed.summary() : stepSummary(def.name, args);
+        const command = memoryWrite
+          ? MEMORY_STEP_SUMMARY
+          : parsed.success
+            ? parsed.summary()
+            : stepSummary(def.name, args);
         const running: RunningDetails = { tool: def.name, command };
         await api.details(running, context);
         const signal = context.abortSignal ?? new AbortController().signal;
+        if (webPage && parsed.success) {
+          try {
+            if (!memory) throw new Error('Missing memory port');
+            memory.markWebPage(conversationId, new Date().toISOString());
+          } catch {
+            deps.log?.('memory_web_page_mark_failed');
+            throw new Error(
+              "This web page couldn't be read because Annex couldn't record the read.",
+            );
+          }
+        }
         const result = parsed.success
           ? await parsed.run({ conversationId, toolCallId, ticket, signal })
           : {
               ok: false,
-              text: `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+              text: memoryWrite
+                ? memoryArgumentError(parsed.error)
+                : `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
               details: {},
             };
         if (signal.aborted) throw new Error('The step was cancelled');
@@ -327,7 +387,8 @@ export function toolExtension(conversationId: string, deps: ToolBridgeDeps) {
     createEditTool() as unknown as ToolRegistration,
     createBashTool() as unknown as ToolRegistration,
   ].map(sandboxed);
-  for (const b of builtins) runsIn.set(b.name, 'vm');
+  for (const b of builtins)
+    register(b.name, 'vm', BUILTIN_CONTENT[b.name as keyof typeof BUILTIN_CONTENT]);
 
   function sandboxed(tool: ToolRegistration): ToolRegistration {
     const isBash = tool.name === 'bash';

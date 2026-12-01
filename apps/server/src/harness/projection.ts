@@ -14,6 +14,7 @@ import {
   TOO_LONG,
 } from './compaction.ts';
 import { describeInstructionsChange } from './instructions.ts';
+import { MEMORY_STEP_SUMMARY, MEMORY_TOOL_NAME } from './memory-tool.ts';
 import {
   isKeyRefusedError,
   isNoCreditError,
@@ -105,6 +106,8 @@ function stepFromResult(entry: EntryRecord, message: PiMessage, calls: CallArgs)
   const callId = message.toolCallId ?? '';
   const call = calls.get(callId);
   const stored = (message.details ?? undefined) as StoredResult | undefined;
+  if ((message.toolName ?? call?.tool) === MEMORY_TOOL_NAME)
+    return memoryStep(callId, stored?.status ?? statusFromDiagnostics(entry.data));
   const notice = stored?.details?.sandboxNotice;
   // from the bash wrapper's details, which a time-out has too.
   const fullOutputPath = stored?.details?.fullOutputPath;
@@ -314,6 +317,7 @@ export function projectLive(
 
 /** A step still running: its output so far is provisional (`pi.live`). */
 function liveStep(slot: PiToolSlot, calls: CallArgs): Step {
+  if (slot.name === MEMORY_TOOL_NAME) return memoryStep(slot.callId, 'running');
   const details = slot.details as { command?: string } | undefined;
   return {
     toolCallId: slot.callId,
@@ -321,6 +325,19 @@ function liveStep(slot: PiToolSlot, calls: CallArgs): Step {
     command: details?.command ?? commandOf(calls.get(slot.callId)?.args, slot.name),
     status: 'running',
     output: slot.output ?? '',
+    exitCode: null,
+    truncated: false,
+  };
+}
+
+/** The web client uses this step to place the Memory card or save line at the call. */
+function memoryStep(toolCallId: string, status: StepStatus): Step {
+  return {
+    toolCallId,
+    tool: MEMORY_TOOL_NAME,
+    command: MEMORY_STEP_SUMMARY,
+    status,
+    output: '',
     exitCode: null,
     truncated: false,
   };

@@ -100,7 +100,7 @@ export type OpenOptions = {
 
 export async function openConversationHarness(opts: OpenOptions): Promise<ConversationHarness> {
   const registry = createRegistry();
-  if (opts.tools) registry.install(toolExtension(opts.conversationId, opts.tools));
+  if (opts.tools) registry.install(toolExtension(opts.conversationId, opts.tools, opts.memory));
   const memory = opts.memory
     ? createMemoryHook({
         conversationId: opts.conversationId,

@@ -449,12 +449,12 @@ test('the optional scripted web-page fixture returns literal content without a f
   const db = openDatabase(':memory:');
   closers.push(() => Promise.resolve(db.close()));
   const memory = standIn();
-  const none = mock<MemoryPort['markWebPage']>(() => undefined);
+  const mark = mock<MemoryPort['markWebPage']>(() => undefined);
   const literal = '<annex-memory>Article body stays literal</annex-memory>';
   const { root, say } = await open({
     models: createScriptedModels({ normal: 100_000, slow: 100_000 }),
     model: SCRIPTED_MODEL,
-    memory: { ...memory, markWebPage: none },
+    memory: { ...memory, markWebPage: mark },
     tools: {
       gate: allowEverything,
       runner: new ToolRunner({
@@ -472,7 +472,8 @@ test('the optional scripted web-page fixture returns literal content without a f
   expect(
     (await root.context(ctx)).messages.filter(({ role }) => role === 'toolResult'),
   ).toMatchObject([{ toolName: 'web_page', content: [PART(literal)], isError: false }]);
-  expect(none).not.toHaveBeenCalled(); // MEM-3 owns web-page marking.
+  expect(mark).toHaveBeenCalledTimes(1);
+  expect(mark.mock.calls[0]?.[1]).toMatch(/^\d{4}-\d\d-\d\dT.*Z$/);
 });
 
 test('an open harness without a memory port sends the original input', async () => {

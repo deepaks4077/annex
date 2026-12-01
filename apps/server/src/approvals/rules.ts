@@ -56,13 +56,24 @@ const LOCKED: readonly { pattern: RegExp; reason: string }[] = [
   },
 ];
 
-export function lockedDeny(tool: string, args: unknown): string | undefined {
-  const text = tool === 'bash' ? commandOf(args) : (pathOf(args) ?? JSON.stringify(args ?? {}));
-  const targets = [text, ...normalizedTargets(text, tool === 'bash')];
-  const reason = LOCKED.find((r) => targets.some((target) => r.pattern.test(target)))?.reason;
-  if (reason) return reason;
-  // destructive commands, matched on the parsed command.
-  return tool === 'bash' ? destructiveReason(text) : undefined;
+export function lockedDeny(
+  tool: string,
+  args: unknown,
+  lockedText: 'skip' | 'check' = 'check',
+): string | undefined {
+  const bash = tool === 'bash';
+  if (bash) {
+    const command = commandOf(args);
+    return lockedTextReason(command, true) ?? destructiveReason(command);
+  }
+  // A host hand-off can carry content that names places it never accesses.
+  if (lockedText === 'skip') return undefined;
+  return lockedTextReason(pathOf(args) ?? JSON.stringify(args ?? {}), false);
+}
+
+function lockedTextReason(text: string, bash: boolean): string | undefined {
+  const targets = [text, ...normalizedTargets(text, bash)];
+  return LOCKED.find((r) => targets.some((target) => r.pattern.test(target)))?.reason;
 }
 
 /**
