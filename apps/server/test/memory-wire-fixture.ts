@@ -4,8 +4,15 @@ import { DEFAULT_OPENROUTER_MODEL } from '@alexagent/protocol';
 export type WireMessage = {
   role: string;
   content: string | { type: string; text?: string }[] | null;
+  tool_call_id?: string;
+  tool_calls?: { id: string; function: { name: string; arguments: string } }[];
 };
-export type WireRequest = { model: string; messages: WireMessage[] };
+export type WireRequest = {
+  model: string;
+  messages: WireMessage[];
+  tools?: { function: { name: string } }[];
+};
+type ReplyTool = { id?: string; name: string; args: unknown };
 
 export function modelWire(
   reply: (
@@ -28,9 +35,9 @@ export function modelWire(
 
 export function modelReply(
   text: string,
-  options: { promptTokens?: number; tool?: { name: string; args: unknown } } = {},
+  options: { promptTokens?: number; tool?: ReplyTool; tools?: ReplyTool[] } = {},
 ) {
-  const tool = options.tool;
+  const tools = options.tools ?? (options.tool ? [options.tool] : []);
   const chunks = [
     {
       choices: [
@@ -39,16 +46,14 @@ export function modelReply(
           delta: {
             role: 'assistant',
             ...(text ? { content: text } : {}),
-            ...(tool
+            ...(tools.length
               ? {
-                  tool_calls: [
-                    {
-                      index: 0,
-                      id: 'call_fixture',
-                      type: 'function',
-                      function: { name: tool.name, arguments: JSON.stringify(tool.args) },
-                    },
-                  ],
+                  tool_calls: tools.map((tool, index) => ({
+                    index,
+                    id: tool.id ?? 'call_fixture',
+                    type: 'function',
+                    function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+                  })),
                 }
               : {}),
           },
@@ -56,7 +61,7 @@ export function modelReply(
       ],
     },
     {
-      choices: [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }],
+      choices: [{ index: 0, delta: {}, finish_reason: tools.length ? 'tool_calls' : 'stop' }],
       usage: {
         prompt_tokens: options.promptTokens ?? 50,
         completion_tokens: 8,

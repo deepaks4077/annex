@@ -1,0 +1,381 @@
+import { afterEach, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { allowEverything } from '../src/approvals/gate.ts';
+import { madeTempDirs } from './helpers.ts';
+import {
+  closeMemoryApps,
+  memoryCards,
+  memoryWrite,
+  piEntries,
+  say,
+  startMemoryApp,
+  waitFor,
+} from './memory-test-app.ts';
+import { modelReply, modelWire, REAL_MODEL, wireParts } from './memory-wire-fixture.ts';
+import {
+  addMemory,
+  appBytes,
+  BISCUIT,
+  clock,
+  decide,
+  memoryCall,
+  nextAuto,
+  nextCard,
+  proposeOnce,
+  rows,
+  TOOL_CALL,
+  toolReply,
+  TURN_END,
+  undoPath,
+} from './memory-write-fixture.ts';
+import { answered } from './tool-helpers.ts';
+
+afterEach(closeMemoryApps);
+
+// “Restart”: a card survives a server restart and can then be decided.
+memoryCards('an open card survives a server restart and can be accepted', async () => {
+  const { app, id, events, run } = await proposeOnce(addMemory(BISCUIT));
+  await run();
+  const open = await nextCard(events);
+  expect((await app.view()).items).toEqual([]);
+  await app.close();
+  const wire = modelWire();
+  const reopened = await startMemoryApp({
+    config: { dataDir: app.dir },
+    useOpenRouter: true,
+    overrides: { fetch: wire.fetch },
+  });
+  const after = await reopened.connect(id);
+  expect(after.snapshot.memoryCards).toEqual([open]);
+  expect((await decide(reopened, id, open)).status).toBe('accepted');
+  expect((await reopened.view()).items).toMatchObject([{ text: BISCUIT }]);
+  expect(await nextCard(after, (card) => card.status === 'accepted')).toMatchObject({
+    id: open.id,
+  });
+  expect(wire.calls).toEqual([]);
+});
+
+// “Restart” and “The page lines”; Undo of an add, change or forget.
+for (const kind of ['add', 'change', 'forget'] as const) {
+  memoryCards('Undo reverses an automatic ' + kind + ' after a quick restart', async () => {
+    const time = clock();
+    const options = { useOpenRouter: true, overrides: { now: time.now } };
+    const updated = 'The cat now sleeps on the Osprey chair.';
+    const wire = modelWire((_body, request) =>
+      request === 1
+        ? modelReply('', {
+            tool: memoryCall(
+              kind === 'add'
+                ? addMemory(updated)
+                : {
+                    changes: [
+                      {
+                        kind,
+                        ...(old ? { memoryId: old.id } : {}),
+                        ...(kind === 'change' ? { text: updated, topics: ['home'] } : {}),
+                      },
+                    ],
+                  },
+            ),
+          })
+        : modelReply(TURN_END),
+    );
+    const app = await startMemoryApp({
+      ...options,
+      overrides: { ...options.overrides, fetch: wire.fetch },
+    });
+    const old = kind === 'add' ? undefined : await app.add(BISCUIT, ['family', 'personal']);
+    await app.settings({ memory: { askFirst: false } });
+    const id = await app.create(REAL_MODEL);
+    const stream = await app.connect(id);
+    time.advance(1_000);
+    await say(app, id, stream, 'Make an automatic memory change.');
+    const line = await nextAuto(stream);
+    const afterSave = (await app.view()).items;
+    if (kind === 'forget') expect(afterSave).toEqual([]);
+    else expect(afterSave).toMatchObject([{ id: line.memoryId, text: updated }]);
+    expect(rows(app, 'SELECT id FROM memory_undo')).toEqual([{ id: line.undoId }]);
+    await app.close();
+
+    time.advance(20_000);
+    const reopened = await startMemoryApp({
+      ...options,
+      config: { dataDir: app.dir },
+      overrides: { ...options.overrides, fetch: wire.fetch },
+    });
+    const after = await reopened.connect(id);
+    expect(after.snapshot.memoryLines).toContainEqual(line);
+    expect((await reopened.request('POST', undoPath(line))).status).toBe(200);
+    expect(await nextAuto(after, (current) => current.state === 'undone')).toMatchObject({
+      id: line.id,
+    });
+    expect(wire.calls).toHaveLength(2);
+    const [restored] = (await reopened.view()).items;
+    if (old) {
+      expect(restored).toMatchObject({
+        id: old.id,
+        text: old.text,
+        topics: old.topics,
+        source: old.source,
+        createdAt: old.createdAt,
+      });
+      expect(restored?.version).toBeGreaterThan(afterSave[0]?.version ?? old.version);
+    } else {
+      expect(restored).toBeUndefined();
+      expect(appBytes(reopened).includes(updated)).toBe(false);
+      await say(reopened, id, after, 'What changed when I used Undo?');
+      const [note, ...personWords] = wireParts(wire.calls[2]?.messages.at(-1));
+      expect(note).toContain('Forgotten: [' + line.memoryId + ']');
+      expect(personWords).toEqual(['What changed when I used Undo?']);
+    }
+    expect(rows(reopened, 'SELECT id FROM memory_undo')).toEqual([]);
+    expect((await reopened.request('POST', undoPath(line))).ok).toBe(false);
+  });
+}
+
+// “Restart”: the startup sweep removes expired copies and checkpoints while the app is open.
+memoryWrite('an Undo that expired while Annex was stopped is erased on startup', async () => {
+  const time = clock();
+  const wire = modelWire((_body, count) =>
+    count === 1
+      ? modelReply('', {
+          tool: memoryCall({ changes: [{ kind: 'forget', memoryId: remembered.id }] }),
+        })
+      : modelReply(TURN_END),
+  );
+  const options = { useOpenRouter: true, overrides: { fetch: wire.fetch, now: time.now } };
+  const app = await startMemoryApp(options);
+  const remembered = await app.add(BISCUIT, ['family']);
+  await app.settings({ memory: { askFirst: false } });
+  const id = await app.create(REAL_MODEL);
+  const events = await app.connect(id);
+  await say(app, id, events, 'Forget the saved cat detail.');
+  const line = await nextAuto(events);
+  expect((await app.view()).items).toEqual([]);
+  // “Inside one run”: the very next model request drops a forgotten item.
+  expect(wire.calls).toHaveLength(2);
+  expect(wireParts(wire.calls[0]?.messages.find(({ role }) => role === 'user'))[0]).toContain(
+    '- [' + remembered.id + '] ' + BISCUIT,
+  );
+  expect(toolReply(wire.calls[1])).toBe(
+    'Saved as ' + remembered.id + '. The person sees a note and can undo it.',
+  );
+  expect(JSON.stringify(wire.calls[1])).not.toContain(BISCUIT);
+  const undos = rows<{ before: string }>(app, 'SELECT before FROM memory_undo');
+  expect(undos).toHaveLength(1);
+  expect(undos[0]?.before).toContain(BISCUIT);
+  await app.close();
+  expect(appBytes(app).includes(BISCUIT)).toBe(true);
+  time.advance(30_001);
+
+  const reopened = await startMemoryApp({ ...options, config: { dataDir: app.dir } });
+  expect(rows(reopened, 'SELECT id FROM memory_undo')).toEqual([]);
+  expect(appBytes(reopened).includes(BISCUIT)).toBe(false);
+  const snapshot = (await reopened.connect(id)).snapshot;
+  const expired = snapshot.memoryLines.find((current) => current.id === line.id);
+  expect(expired).toMatchObject({ state: 'expired' });
+  expect(expired).not.toHaveProperty('undoId');
+  expect(JSON.stringify(snapshot.memoryLines)).not.toContain(BISCUIT);
+});
+
+// “Crash and rerun” (MEM-Q17): real SIGKILL with no Pi tool result on either side of commit.
+for (const boundary of ['before', 'after'] as const) {
+  memoryWrite(
+    'SIGKILL ' + boundary + ' propose commit rechecks permission and recovers the same call',
+    async () => {
+      const app = await startMemoryApp({ useOpenRouter: true });
+      await app.settings({ memory: { askFirst: false } });
+      const id = await app.create(REAL_MODEL);
+      await app.connect(id);
+      await app.close();
+      const marker = join(app.dir, 'crash-boundary');
+      const runtime = mkdtempSync('/tmp/m3');
+      madeTempDirs.add(runtime);
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, 'memory-write-crash-child.ts'),
+          app.dir,
+          runtime,
+          id,
+          boundary,
+          marker,
+          BISCUIT,
+          TOOL_CALL,
+        ],
+        { stdout: 'ignore', stderr: 'pipe' },
+      );
+      const stderr = new Response(child.stderr).text();
+      const hasExited = () => child.exitCode !== null || child.signalCode !== null;
+      try {
+        await waitFor(hasExited, 'the crash child to exit');
+        await child.exited;
+        if (!existsSync(marker))
+          throw new Error('Child missed the crash boundary: ' + (await stderr));
+        expect(child.signalCode).toBe('SIGKILL');
+        expect(readFileSync(marker, 'utf8')).toBe('Reached ' + boundary + ' propose');
+      } finally {
+        if (!hasExited()) child.kill('SIGKILL');
+        await child.exited;
+      }
+      const committed = boundary === 'after';
+      const originals = rows<{ id: string; text: string }>(app, 'SELECT id, text FROM memories');
+      const results = rows<{ tool_call_id: string; result: string }>(
+        app,
+        'SELECT tool_call_id, result FROM memory_tool_results',
+      );
+      expect(originals).toHaveLength(committed ? 1 : 0);
+      expect(results).toHaveLength(committed ? 1 : 0);
+      if (committed) expect(originals[0]?.text).toBe(BISCUIT);
+      const before = piEntries(app.piPath(id)).map(({ record }) => record);
+      expect(
+        before.some((record) => record.includes(TOOL_CALL) && record.includes('memory_write')),
+      ).toBe(true);
+      expect(
+        before.some((record) => record.includes('pi.tool-result') && record.includes(TOOL_CALL)),
+      ).toBe(false);
+
+      const wire = modelWire();
+      const recovered = await startMemoryApp({
+        config: { dataDir: app.dir },
+        useOpenRouter: true,
+        deferBoot: true,
+        overrides: { fetch: wire.fetch },
+      });
+      await recovered.settings({ memory: { enabled: false } });
+      await recovered.boot();
+      const events = await recovered.connect(id);
+      await events.until(
+        answered((text) => text === TURN_END),
+        4_000,
+      );
+      expect(wire.calls).toHaveLength(1);
+      const outcome = toolReply(wire.calls[0]);
+      if (committed) {
+        const original = originals[0];
+        if (!original) throw new Error('Missing the committed memory');
+        expect(outcome).toBe(
+          'Saved as ' + original.id + '. The person sees a note and can undo it.',
+        );
+        expect(rows(recovered, 'SELECT tool_call_id, result FROM memory_tool_results')).toEqual(
+          results,
+        );
+      } else expect(outcome).toContain('Memory is off');
+      expect(outcome).not.toContain('no permission');
+      expect(
+        (await recovered.view()).items.map(({ id: savedId, text }) => ({ id: savedId, text })),
+      ).toEqual(originals);
+      const after = piEntries(app.piPath(id)).map(({ record }) => record);
+      expect(
+        after.filter((record) => record.includes('pi.tool-result') && record.includes(TOOL_CALL)),
+      ).toHaveLength(1);
+      expect(rows(recovered, 'SELECT * FROM approvals')).toEqual([]);
+    },
+    12_000,
+  );
+}
+
+// “When the re-check blocks”, also point 2. This part landed in MEM-C1.
+test('a Locked host-tool rerun does not run and counts toward the three-refusals stop', async () => {
+  const started = Promise.withResolvers<undefined>();
+  const originalWire = modelWire(() =>
+    modelReply('', {
+      tool: { id: 'call_locked_recovered', name: 'web_search', args: { query: 'keychain' } },
+    }),
+  );
+  const first = await startMemoryApp({
+    useOpenRouter: true,
+    useTinyFish: true,
+    overrides: {
+      gate: allowEverything,
+      fetch: Object.assign(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.origin !== 'https://api.search.tinyfish.ai')
+            return originalWire.fetch(input, init);
+          started.resolve(undefined);
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new Error('Offline search test interrupted')),
+              {
+                once: true,
+              },
+            );
+          });
+        },
+        { preconnect: () => undefined },
+      ),
+    },
+  });
+  const id = await first.create(REAL_MODEL);
+  await first.send(id, 'Search the offline fixture.');
+  await Promise.race([
+    started.promise,
+    Bun.sleep(2_000).then(() => {
+      throw new Error('Search never started');
+    }),
+  ]);
+  const before = piEntries(first.piPath(id)).map(({ record }) => record);
+  expect(
+    before.some(
+      (record) => record.includes('call_locked_recovered') && record.includes('pi.tool-result'),
+    ),
+  ).toBe(false);
+
+  await first.close();
+
+  let realSearches = 0;
+  const wire = modelWire((_body, n, signal) =>
+    n <= 2
+      ? modelReply('', {
+          tool: {
+            id: 'call_locked_extra_' + String(n),
+            name: 'web_search',
+            args: { query: 'keychain' },
+          },
+        })
+      : new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => reject(new Error('Offline model test interrupted')),
+            { once: true },
+          );
+        }),
+  );
+  const app = await startMemoryApp({
+    useOpenRouter: true,
+    useTinyFish: true,
+    config: { dataDir: first.dir },
+    overrides: {
+      fetch: Object.assign(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.origin !== 'https://api.search.tinyfish.ai') return wire.fetch(input, init);
+          realSearches++;
+          return Promise.resolve(Response.json({ results: [] }));
+        },
+        { preconnect: () => undefined },
+      ),
+    },
+  });
+  const stream = await app.connect(id);
+  const stopped = (text: string) => text.includes("tried 3 commands that aren't allowed");
+  await stream.until(
+    (event) =>
+      event.type === 'snapshot'
+        ? event.items.some((item) => stopped(item.text))
+        : event.type === 'item' && stopped(event.item.text),
+    4_000,
+  );
+  expect(realSearches).toBe(0);
+  const original = toolReply(wire.calls[0], 'call_locked_recovered');
+  expect(original).toContain('This step is not allowed:');
+  expect(toolReply(wire.calls[1], 'call_locked_extra_1')).toBe(original);
+  const entries = piEntries(app.piPath(id)).map(({ record }) => record);
+  const third = entries.find(
+    (record) => record.includes('pi.tool-result') && record.includes('call_locked_extra_2'),
+  );
+  expect(third).toContain('This step is not allowed:');
+});

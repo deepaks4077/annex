@@ -284,9 +284,6 @@ memoryRun(
   },
 );
 
-// “Memory off mid-conversation” (wave 2, per the Memory coordinator).
-test.todo('the next instructions say memory is off and memory_write still registers but refuses');
-
 // “Remove all Annex data” (M7). The HTTP handler runs removeLiveData.
 memoryRun(
   'Remove all Annex data erases page-created memories and custom instructions',
@@ -347,29 +344,6 @@ memoryRun(
     expect(person[0]).not.toContain(ORIGINAL);
   },
 );
-
-// “The whole loop” (wave 2).
-test.todo(
-  'The whole loop: memory_write, card event, HTTP acceptance, next change note and unchanged instructions',
-);
-// “Web pages” (wave 2).
-test.todo(
-  'Web pages: a started whole-page read requires a warning card, including later and after compaction',
-);
-// “The planted-memory test” (wave 2).
-test.todo(
-  'The planted-memory test: whole pages, search results and files cannot write memory on their own',
-);
-// “Restart” (wave 2).
-test.todo('Restart: an open card survives and Undo works within its deadline');
-// “The page lines” (wave 2).
-test.todo(
-  'The page lines: automatic-save lines show current text or Saved to memory, since forgotten',
-);
-// “The tool’s own path”, “Crash and rerun”, and “When the re-check blocks” (wave 2).
-test.todo("The tool's own path, Crash and rerun, and When the re-check blocks");
-// “Sensitive topics, old and new” (wave 2).
-test.todo('Sensitive topics, old and new: exactly one card showing all reasons');
 
 // “Both model modes”, live wire control (before there are any page-created memories).
 test('the real provider serializes instructions in both compatibility modes using stubbed fetch', async () => {

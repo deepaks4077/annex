@@ -91,11 +91,11 @@ export async function startAgent(
 }
 
 /** Reads an SSE response; `until` waits for an event matching a predicate. */
-export function openEvents(response: Promise<Response> | Response) {
-  const events: ConversationEvent[] = [];
+export function openEvents<Event = ConversationEvent>(response: Promise<Response> | Response) {
+  const events: Event[] = [];
   const waiters: {
-    match: (e: ConversationEvent) => boolean;
-    resolve: (e: ConversationEvent) => void;
+    match: (e: Event) => boolean;
+    resolve: (e: Event) => void;
   }[] = [];
   let cancel: (() => Promise<void>) | undefined;
   void (async () => {
@@ -121,7 +121,7 @@ export function openEvents(response: Promise<Response> | Response) {
           .map((l) => l.slice(5).trimStart())
           .join('\n');
         if (!data) continue;
-        const event = JSON.parse(data) as ConversationEvent;
+        const event = JSON.parse(data) as Event;
         events.push(event);
         for (const w of [...waiters]) {
           if (w.match(event)) {
@@ -134,10 +134,7 @@ export function openEvents(response: Promise<Response> | Response) {
   })();
   return {
     events,
-    until(
-      match: (e: ConversationEvent) => boolean,
-      timeoutMs = 10_000,
-    ): Promise<ConversationEvent> {
+    until(match: (e: Event) => boolean, timeoutMs = 10_000): Promise<Event> {
       const found = events.find(match);
       if (found) return Promise.resolve(found);
       return new Promise((resolve, reject) => {

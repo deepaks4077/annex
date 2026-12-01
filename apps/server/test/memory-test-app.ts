@@ -8,9 +8,11 @@ import {
   SCRIPTED_MODEL,
   type AppSettings,
   type ConversationEvent,
+  type ListEvent,
   type ModelId,
 } from '@alexagent/protocol';
 import type { Context } from '@earendil-works/pi-ai';
+import { allowEverything, type PermissionRequest } from '../src/approvals/gate.ts';
 import { createAlexAgent, type AlexAgentOverrides } from '../src/app.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import * as scripted from '../src/harness/scripted-model.ts';
@@ -24,18 +26,30 @@ export const memoryHttp = memoryBuilt.routes ? test : test.todo;
 export const memoryHook = memoryBuilt.hook ? test : test.todo;
 export const memoryRun = memoryBuilt.hook && memoryBuilt.routes ? test : test.todo;
 
+// Wave 2: switch on only the suites whose lanes have landed.
+const memoryWritesBuilt = { tool: true, service: true, routes: true };
+export const memoryTool = memoryWritesBuilt.tool ? test : test.todo;
+export const memoryWrite = memoryWritesBuilt.tool && memoryWritesBuilt.service ? test : test.todo;
+export const memoryCards =
+  memoryWritesBuilt.tool && memoryWritesBuilt.service && memoryWritesBuilt.routes
+    ? test
+    : test.todo;
+
 const HOST = '127.0.0.1:45392';
 const ORIGIN = 'http://' + HOST;
 const LAUNCH = 'mem2-launch-FAKE-0123456789abcdef';
 const KEY = 'sk-or-v1-FAKEKEY-0000111122223333444455556666';
 
 type Snapshot = Extract<ConversationEvent, { type: 'snapshot' }>;
-type Events = Omit<ReturnType<typeof openEvents>, 'close'> & { close(): void };
+type Events = Omit<ReturnType<typeof openEvents<ConversationEvent>>, 'close'> & { close(): void };
 type StartOptions = {
   config?: Partial<Config>;
   overrides?: AlexAgentOverrides;
   midConversation?: boolean;
   useOpenRouter?: boolean;
+  useTinyFish?: boolean;
+  allowFixtureTools?: string[];
+  deferBoot?: boolean;
 };
 
 const closers: (() => Promise<void>)[] = [];
@@ -49,7 +63,7 @@ export async function startMemoryApp(options: StartOptions = {}) {
   madeTempDirs.add(runtimeDir);
   const logs: string[] = [];
   const scriptedRequests: Context['messages'][] = [];
-  const streams = new Set<Events>();
+  const streams = new Set<{ close(): void }>();
   const createModels = scripted.createScriptedModels;
   const modelSpy = spyOn(scripted, 'createScriptedModels').mockImplementation((speed) => {
     const models = createModels(speed);
@@ -87,27 +101,38 @@ export async function startMemoryApp(options: StartOptions = {}) {
     retryBaseDelayMs: 10,
     ...options.config,
   };
-  const app = await createAlexAgent(
-    config,
-    (msg, fields) => logs.push(JSON.stringify({ msg, ...fields })),
-    {
+  const fixtureTools = options.allowFixtureTools ?? [];
+  const create = (): ReturnType<typeof createAlexAgent> =>
+    createAlexAgent(config, (msg, fields) => logs.push(JSON.stringify({ msg, ...fields })), {
       auth: true,
       now: () => new Date(2026, 10, 30),
       fetch: Object.assign(() => Promise.reject(new Error('Unexpected network request')), {
         preconnect: () => undefined,
       }),
-      ...(options.useOpenRouter
+      ...(options.useOpenRouter || options.useTinyFish
         ? {
             secrets: {
-              openRouter: new Secret(KEY),
-              tinyFish: undefined,
+              openRouter: options.useOpenRouter ? new Secret(KEY) : undefined,
+              tinyFish: options.useTinyFish ? new Secret('tf-FAKEKEY-memory-fixture') : undefined,
               sources: { openRouter: 'test', tinyFish: 'test' },
             },
           }
         : {}),
       ...options.overrides,
-    },
-  ).finally(() => modelSpy.mockRestore());
+      ...(fixtureTools.length
+        ? {
+            gate: {
+              check: (call: PermissionRequest) =>
+                fixtureTools.includes(call.tool)
+                  ? allowEverything.check(call)
+                  : app.approvals.check(call),
+            },
+          }
+        : {}),
+    });
+  const app: Awaited<ReturnType<typeof createAlexAgent>> = await create().finally(() =>
+    modelSpy.mockRestore(),
+  );
 
   let closed = false;
   const close = async () => {
@@ -117,7 +142,7 @@ export async function startMemoryApp(options: StartOptions = {}) {
     await app.close({ drainMs: 0 });
   };
   closers.push(close);
-  await app.boot();
+  if (!options.deferBoot) await app.boot();
 
   const signIn = await app.app.request(ORIGIN + '/?launch=' + LAUNCH, { headers: { host: HOST } });
   expect(signIn.status).toBe(302);
@@ -162,6 +187,7 @@ export async function startMemoryApp(options: StartOptions = {}) {
     logs,
     scriptedRequests,
     close,
+    boot: () => app.boot(),
     request,
     view,
     async settings(body: unknown) {
@@ -211,6 +237,15 @@ export async function startMemoryApp(options: StartOptions = {}) {
           streams.delete(stream);
         },
       };
+    },
+    async connectList() {
+      const response = await request('GET', '/api/events');
+      expect(response.status).toBe(200);
+      const stream = openEvents<ListEvent>(response);
+      streams.add(stream);
+      const snapshot = await stream.until((event) => event.type === 'snapshot', 4_000);
+      if (snapshot.type !== 'snapshot') throw new Error('Expected list snapshot');
+      return { ...stream, snapshot };
     },
     piPath(id: string) {
       return join(dir, 'conversations', id + '.sqlite');

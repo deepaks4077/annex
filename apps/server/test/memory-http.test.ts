@@ -1,8 +1,28 @@
-import { afterEach, expect, spyOn, test } from 'bun:test';
+import { afterEach, expect, spyOn } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DecideResult, MemoryCard } from '@alexagent/protocol';
 import { formatWithOptions } from 'node:util';
-import { closeMemoryApps, memoryHttp, memoryRun, say, startMemoryApp } from './memory-test-app.ts';
+import {
+  closeMemoryApps,
+  memoryCards,
+  memoryHttp,
+  memoryRun,
+  say,
+  startMemoryApp,
+} from './memory-test-app.ts';
+import {
+  addMemory,
+  cardPath,
+  clock,
+  decide,
+  memoryCall,
+  nextAuto,
+  nextCard,
+  proposeOnce,
+  rows,
+  undoPath,
+} from './memory-write-fixture.ts';
 import { modelReply, modelWire, REAL_MODEL, wireUsers } from './memory-wire-fixture.ts';
 
 afterEach(closeMemoryApps);
@@ -50,17 +70,29 @@ memoryHttp(
   },
 );
 
-// “Every memory route”: card and Undo paths belong to wave 2.
-test.todo('memory card and Undo routes enforce sign-in and same origin', async () => {
-  const app = await startMemoryApp();
-  await app.add(BISCUIT);
-  const id = await app.create();
-  const cards = '/api/conversations/' + id + '/memory-cards';
-  await expectAccessChecks(app, [
-    ['GET', cards],
-    ['POST', cards + '/missing-card/decide', { revision: 0, accept: true }],
-    ['POST', '/api/memory/undo/missing-undo'],
+// “Every memory route”: use real private cards and Undo, so a bypass can disclose or mutate data.
+memoryCards('memory card and Undo routes enforce sign-in and same origin', async () => {
+  const { app, id, events, run } = await proposeOnce(addMemory(BISCUIT));
+  await run();
+  const card = await nextCard(events);
+  expect(MemoryCard.array().parse(await (await app.request('GET', cardPath(id))).json())).toEqual([
+    card,
   ]);
+  await expectAccessChecks(app, [
+    ['GET', cardPath(id)],
+    ['POST', cardPath(id, card.id), { revision: card.revision, accept: true }],
+  ]);
+  expect((await app.view()).items).toEqual([]);
+  expect((await app.connect(id)).snapshot.memoryCards).toEqual([card]);
+
+  const auto = await proposeOnce(addMemory(BISCUIT));
+  await auto.app.settings({ memory: { askFirst: false } });
+  await auto.run();
+  const line = await nextAuto(auto.events);
+  const before = await auto.app.view();
+  await expectAccessChecks(auto.app, [['POST', undoPath(line)]]);
+  expect(await auto.app.view()).toEqual(before);
+  expect((await auto.app.request('POST', undoPath(line))).status).toBe(200);
 });
 
 // “Every memory route”: forget-all confirmation.
@@ -202,7 +234,116 @@ for (const action of ['Delete', 'Forget everything']) {
   });
 }
 
-// “Every memory route”, wave-2 card revision and Undo rules.
-test.todo('deciding a card through another conversation or with an old revision is refused');
-// “Every memory route”, the wave-2 expiry check.
-test.todo('Undo after 30 seconds is refused using a controlled clock');
+// “Every memory route”: conversation scope, then stale card revision after a refresh.
+memoryCards(
+  'deciding a card through another conversation or with an old revision is refused',
+  async () => {
+    const wire = modelWire((_body, n) =>
+      n === 1
+        ? modelReply('', {
+            tool: memoryCall({
+              changes: [{ kind: 'change', memoryId: original.id, text: wanted }],
+            }),
+          })
+        : modelReply('Finished the turn.'),
+    );
+    const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+    const wanted = 'My cat sleeps on a fleecy blanket.';
+    const original = await app.add(BISCUIT);
+    const id = await app.create(REAL_MODEL);
+    const other = await app.create(REAL_MODEL);
+    const events = await app.connect(id);
+    await say(app, id, events, 'Suggest a change to the cat memory.');
+    const open = await nextCard(events);
+    const body = { revision: open.revision, accept: true };
+    expect((await app.request('POST', cardPath(other, open.id), body)).ok).toBe(false);
+    expect((await app.view()).items).toEqual([original]);
+    expect((await app.connect(id)).snapshot.memoryCards).toEqual([open]);
+
+    const current = await app.edit(original, 'My cat prefers the blue chair.');
+    const stale = await app.request('POST', cardPath(id, open.id), body);
+    expect(stale.status).toBe(409);
+    const reply = DecideResult.parse(await stale.json());
+    if (!('conflict' in reply)) throw new Error('Expected a refreshed card on version conflict');
+    const refreshed = reply.card;
+    expect(refreshed).toMatchObject({
+      id: open.id,
+      status: 'open',
+      items: [{ oldText: current.text, memoryVersion: current.version }],
+    });
+    expect(refreshed.revision).toBeGreaterThan(open.revision);
+    expect(await nextCard(events, (card) => card.revision === refreshed.revision)).toEqual(
+      refreshed,
+    );
+    const malformed = await app.request('POST', cardPath(id, open.id), { ...body, revision: -1 });
+    expect(malformed.ok).toBe(false);
+    const oldRevision = await app.request('POST', cardPath(id, open.id), body);
+    expect(oldRevision.status).toBe(409);
+    expect(DecideResult.parse(await oldRevision.json())).toEqual({
+      conflict: true,
+      card: refreshed,
+    });
+    expect((await app.view()).items).toEqual([current]);
+    await decide(app, id, refreshed);
+    expect((await app.view()).items).toMatchObject([{ text: wanted }]);
+  },
+);
+
+// “Every memory route”: the endpoint checks expiry against a controlled clock before the timer.
+for (const action of ['add', 'forget'] as const) {
+  memoryCards(
+    'Undo after 30 seconds refuses an automatic ' + action + ' before the sweep',
+    async () => {
+      const time = clock();
+      let input = addMemory(BISCUIT);
+      const wire = modelWire((_body, count) =>
+        count === 1
+          ? modelReply('', { tool: memoryCall(input) })
+          : modelReply('Finished the turn.'),
+      );
+      const app = await startMemoryApp({
+        useOpenRouter: true,
+        overrides: { now: time.now, fetch: wire.fetch },
+      });
+      if (action === 'forget') {
+        const remembered = await app.add(BISCUIT, ['family']);
+        input = { changes: [{ kind: 'forget', memoryId: remembered.id }] };
+      }
+      await app.settings({ memory: { askFirst: false } });
+      const id = await app.create(REAL_MODEL);
+      const events = await app.connect(id);
+      await say(app, id, events, 'Make the automatic memory change.');
+      const line = await nextAuto(events);
+      expect(line).toMatchObject({
+        action,
+        undoUntil: new Date(time.now().getTime() + 30_000).toISOString(),
+      });
+      const before = await app.view();
+      expect(before.items.map(({ text }) => text)).toEqual(action === 'forget' ? [] : [BISCUIT]);
+      time.advance(30_001);
+      const unswept = rows<{ id: string; before: string | null }>(
+        app,
+        'SELECT id, before FROM memory_undo',
+      );
+      expect(unswept).toHaveLength(1);
+      expect(unswept[0]?.id).toBe(line.undoId);
+      if (action === 'forget') expect(unswept[0]?.before).toContain(BISCUIT);
+      expect((await app.request('POST', undoPath(line))).ok).toBe(false);
+      expect(await app.view()).toEqual(before);
+      expect(wire.calls).toHaveLength(2);
+    },
+  );
+}
+
+// “Every memory route” and: Undo is bound to the exact version of the automatic change.
+memoryCards('Undo cannot roll back a newer edit to the automatically saved memory', async () => {
+  const { app, events, run } = await proposeOnce(addMemory(BISCUIT));
+  await app.settings({ memory: { askFirst: false } });
+  await run();
+  const line = await nextAuto(events);
+  const [saved] = (await app.view()).items;
+  if (!saved) throw new Error('Missing automatically saved memory');
+  const edited = await app.edit(saved, 'My cat now sleeps on the Osprey chair.');
+  expect((await app.request('POST', undoPath(line))).ok).toBe(false);
+  expect((await app.view()).items).toEqual([edited]);
+});

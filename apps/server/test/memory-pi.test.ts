@@ -448,11 +448,6 @@ memoryRun(
   },
 );
 
-// “mapping a message to its requestId” (MEM-0 text changed only in the request view).
-test.todo(
-  'Lane A: a prior hook changing only visible user text suppresses the change note and seen write',
-);
-
 // “Web pages”; exercise Pi's ordering for both sides of the page call.
 test.each([true, false])(
   'a sequential web-page tool serializes all calls in its tool round (page first: %s)',
