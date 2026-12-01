@@ -1,7 +1,10 @@
 # Annex
 
-Annex is an AI helper for your Mac. You give its assistant, Alex, a folder and a task in plain
-words, and Alex does the work and shows you what changed.
+A private, local workspace on your Mac where your personal agents can do real work. Like an annex
+off the side of your house 🙂
+
+Today there's one agent, Alex. Give Alex a folder and a task in plain words, and Alex does the
+work and shows you what changed.
 
 ![Annex: a new conversation, with a sidebar of conversations, Shared and the model picker at the top, and suggestions such as "Summarise a PDF" and "Tidy a folder of receipts"](.github/assets/annex-new-conversation.png)
 

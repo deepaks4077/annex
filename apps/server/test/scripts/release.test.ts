@@ -327,6 +327,23 @@ test('release tag clashes stop before writing objects, refs, or files', () => {
   }
 });
 
+test('release --no-tag: a change outside the app keeps the version and its tag where they were', () => {
+  const { dir, git } = repo();
+  expect(release(dir).status).toBe(0);
+  const tagged = git('rev-parse', 'v0.1.0');
+  writeFileSync(join(dir, 'README.md'), '# Annex\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'README wording');
+  expect(release(dir, '--dry-run').stderr).toContain('Raise the version in package.json first');
+  const r = release(dir, '--no-tag');
+  expect(r.status).toBe(0);
+  expect(r.stdout).toContain('git push preview release:main\n');
+  expect(git('rev-list', '--count', 'release')).toBe('2');
+  expect(git('show', 'release:README.md')).toBe('# Annex');
+  expect(git('rev-parse', 'v0.1.0')).toBe(tagged);
+  expect(git('tag', '--list')).toBe('v0.1.0');
+});
+
 test('release creates no tag on dry-run or when the release tree is unchanged', () => {
   const { dir, git } = repo();
   expect(release(dir, '--dry-run').status).toBe(0);

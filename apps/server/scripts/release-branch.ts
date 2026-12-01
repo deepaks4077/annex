@@ -23,6 +23,7 @@
  *   bun run release:branch -- --dry-run    # checks and lists the commits, changes nothing
  *   bun run release:branch -- --check      # also runs `bun run check` on the result
  *   bun run release:branch -- --since <c>  # the mvp commit the release branch already holds
+ *   bun run release:branch -- --no-tag     # a change outside the app (say the README): no new version or tag
  *
  * Extra private words to look for (for example a family name or a client), one per line, can be
  * kept in `<git folder>/info/release-private-terms`, outside the repository's files. Rewordings
@@ -337,6 +338,8 @@ function main() {
   const since = option('--since', '');
   const dryRun = args.includes('--dry-run');
   const runCheck = args.includes('--check');
+  // `--no-tag`: release without tagging; the existing version tag stays where it was.
+  const noTag = args.includes('--no-tag');
   // `--branch <name>`: another local branch (a trial run); the default is `release`.
   const branchName = option('--branch', 'release') || 'release';
   releaseRef = `refs/heads/${branchName}`;
@@ -442,7 +445,7 @@ function main() {
     steps.push({ commit, short, message, authorDate, commitDate, copy });
   }
 
-  if (existingTag && (steps.length > 0 || existingTag !== parent))
+  if (!noTag && existingTag && (steps.length > 0 || existingTag !== parent))
     problems.push(
       `${tag} already exists on a different commit. Raise the version in package.json first.`,
     );
@@ -506,14 +509,14 @@ function main() {
     const zero = '0'.repeat(40);
     const updates = ['start'];
     if (head !== parent) updates.push(`update ${releaseRef} ${head} ${parent || zero}`);
-    if (steps.length) updates.push(`create refs/tags/${tag} ${head}`);
+    if (steps.length && !noTag) updates.push(`create refs/tags/${tag} ${head}`);
     if (source !== recorded) updates.push(`update ${sourceRef} ${source} ${recorded || zero}`);
     git(['update-ref', '--stdin'], { input: `${[...updates, 'prepare', 'commit'].join('\n')}\n` });
     if (steps.length) {
       console.log(
         `${branchName} is now ${head.slice(0, 7)} (${parent ? `${String(steps.length)} more commit${steps.length > 1 ? 's' : ''}` : 'first commit'}). Nothing was pushed.`,
       );
-      console.log(`Created lightweight tag ${tag}.`);
+      console.log(noTag ? 'No tag created (--no-tag).' : `Created lightweight tag ${tag}.`);
     } else {
       console.log('The release branch already has exactly this code; no new commit.');
     }
@@ -534,7 +537,7 @@ function main() {
       }
     }
     console.log(
-      `To share it: git push preview ${branchName}:main${refValue(`refs/tags/${tag}`) ? ` ${tag}` : ''}`,
+      `To share it: git push preview ${branchName}:main${!noTag && refValue(`refs/tags/${tag}`) ? ` ${tag}` : ''}`,
     );
     console.log('Nothing was pushed.');
   } finally {
