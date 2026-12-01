@@ -27,6 +27,7 @@ import { prepareShare } from '../files/share-source.ts';
 import type { SharePolicy } from '../files/share-policy.ts';
 import type { SharedFiles } from '../files/shared-files.ts';
 import type { ShareRow, Shares } from '../files/shares.ts';
+import { redactSecrets } from '../runtime/secret-patterns.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
 import { asAgentId, type AgentId, type SandboxManager } from '../tools/sandbox/contract.ts';
 
@@ -119,13 +120,13 @@ export type StepStopper = {
 
 /** Title from the first message: its first few words (Q3a). */
 export function titleFrom(message: string): string {
-  const words = message.replace(/\s+/g, ' ').trim().split(' ').slice(0, 6).join(' ');
+  const words = redactSecrets(message).replace(/\s+/g, ' ').trim().split(' ').slice(0, 6).join(' ');
   return words.length > 60 ? `${words.slice(0, 59)}…` : words || DEFAULT_TITLE;
 }
 
 function previewFrom(text: string | null): string | null {
   if (!text) return null;
-  const flat = answerPlainText(text);
+  const flat = answerPlainText(redactSecrets(text));
   return flat.length > 120 ? `${flat.slice(0, 119)}…` : flat;
 }
 

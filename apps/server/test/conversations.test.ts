@@ -5,6 +5,8 @@ import { conversationFile } from '../src/harness/index.ts';
 import { DEFAULT_TITLE, titleFrom } from '../src/conversations/service.ts';
 import { isAssistantItem, startAgent, type TestAgent } from './helpers.ts';
 
+const OPENROUTER_TEST_KEY = 'sk-or-v1-FAKE0123456789abcdef0123456789abcdef';
+
 let agent: TestAgent;
 beforeEach(async () => {
   agent = await startAgent();
@@ -60,14 +62,50 @@ describe('conversations', () => {
     expect(bad.status).toBe(400);
   });
 
-  test('first message names the conversation, unless you renamed it', async () => {
-    const a = await agent.create();
-    const b = await agent.create();
-    await agent.request('PATCH', `/api/conversations/${b.id}`, { title: 'Mine' });
-    await agent.send(a.id, 'please plan a weekend trip to the coast in May');
-    await agent.send(b.id, 'hello');
-    expect(agent.service.get(a.id).title).toBe('please plan a weekend trip to');
-    expect(agent.service.get(b.id).title).toBe('Mine');
+  test('an ordinary first message supplies the title and preview', async () => {
+    const { id } = await agent.create();
+    const message = 'please plan a weekend trip to the coast in May';
+    expect((await agent.send(id, message)).ok).toBe(true);
+    expect(agent.service.get(id)).toMatchObject({
+      title: 'please plan a weekend trip to',
+      preview: message,
+    });
+  });
+
+  test('sidebar title and previews redact a pasted key while messages retain it', async () => {
+    const { id } = await agent.create();
+    const events = agent.events(id);
+    try {
+      await events.until((e) => e.type === 'snapshot');
+      const message = `Here is my OpenRouter key: ${OPENROUTER_TEST_KEY}`;
+      expect((await agent.send(id, message)).ok).toBe(true);
+      const label = 'Here is my OpenRouter key: [redacted]';
+      expect(agent.service.get(id)).toMatchObject({ title: label, preview: label });
+
+      const user = await events.until((e) => e.type === 'item' && e.item.role === 'user');
+      expect(user.type === 'item' && user.item.text).toBe(message);
+      const reply = await events.until(isAssistantItem);
+      expect(reply.type === 'item' && reply.item.text).toContain(message);
+      const finished = await events.until(
+        (e) =>
+          e.type === 'conversation' &&
+          e.conversation.status === 'idle' &&
+          e.conversation.preview !== label,
+      );
+      const preview = finished.type === 'conversation' && finished.conversation.preview;
+      expect(preview).toContain(`“${label}”`);
+      expect(preview).not.toContain('sk-or-v1-');
+    } finally {
+      events.close();
+    }
+  });
+
+  test('a user-set title keeps its text after the first message', async () => {
+    const { id } = await agent.create();
+    const title = `Mine ${OPENROUTER_TEST_KEY}`;
+    expect((await agent.request('PATCH', `/api/conversations/${id}`, { title })).ok).toBe(true);
+    expect((await agent.send(id, 'hello')).ok).toBe(true);
+    expect(agent.service.get(id).title).toBe(title);
   });
 
   test('delete removes the conversation and its file', async () => {
