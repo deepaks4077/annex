@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest a way to make Annex more useful.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Tell us what's difficult or missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What would help?
+    validations:
+      required: true

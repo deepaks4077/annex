@@ -18,7 +18,6 @@ You need:
 
 - a Mac with Apple silicon (M1 or newer) and macOS 27 or later;
 - the Terminal app;
-- access to this repository, and to be signed in to GitHub (it's private for now);
 - `git` (if you don't have it, `xcode-select --install` installs it).
 
 Open Terminal and run these, one at a time:
@@ -44,8 +43,7 @@ Paste this into Claude Code, Codex or a similar coding agent:
 Install Annex on my Mac: clone https://github.com/deepaks4077/annex.git and follow its INSTALL.md.
 ```
 
-The repository is private, so the agent clones it first and reads `INSTALL.md` from your copy. The
-agent will:
+The agent clones Annex and follows `INSTALL.md` from your copy. It will:
 
 - check that your Mac can run Annex;
 - ask before it installs Bun;
@@ -58,6 +56,8 @@ It never asks for your AI key. You add that yourself in Annex's own setup screen
 
 - [Using Annex](USING.md): every day, updating, privacy, help, and removing it.
 - [Contributing](CONTRIBUTING.md): working on Annex's code.
+- [Security](SECURITY.md) explains how to report a vulnerability privately.
+- [Code of conduct](CODE_OF_CONDUCT.md) explains how we treat each other.
 
 ## Licence
 

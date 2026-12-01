@@ -62,5 +62,4 @@ Something wrong, or a question? Open an issue at https://github.com/deepaks4077/
 which macOS version you have and which Annex version (from the account menu), and paste
 **Copy details** if a setup screen offers it. Replies may be slow.
 
-If you find a safety problem, please don't post it in an issue. Report it privately to the person
-who gave you access to this repository.
+If you find a safety problem, follow the [security policy](SECURITY.md) to report it privately.

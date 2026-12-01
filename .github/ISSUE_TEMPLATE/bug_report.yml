@@ -1,0 +1,45 @@
+name: Bug report
+description: Tell us what went wrong in Annex.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. For security problems, follow the [security policy](https://github.com/deepaks4077/annex/security/policy) to file a private report.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see the problem
+    validations:
+      required: true
+  - type: input
+    id: annex-version
+    attributes:
+      label: Annex version
+      description: Copy the full version from the account menu at the bottom left or from Settings → About. If Annex won't open, enter “Unknown”.
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Find it in the Apple menu under About This Mac.
+    validations:
+      required: true
+  - type: textarea
+    id: setup-details
+    attributes:
+      label: Setup details
+      description: If a setup screen offers Copy details, paste the text here after removing any private information.
+      render: text

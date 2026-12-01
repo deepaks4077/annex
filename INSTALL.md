@@ -35,16 +35,12 @@ macOS 27 or later, and this Mac doesn't have that." Don't try to work around it.
 
 ## 2. Get the code
 
-The repository is private for now: the person needs access to it and must be signed in to GitHub
-(for example with `gh auth login`). Clone it into a folder called `Annex`, then work inside it:
+Clone the repository into a folder called `Annex`, then work inside it:
 
 ```sh
 git clone https://github.com/deepaks4077/annex.git Annex
 cd Annex
 ```
-
-If the clone is refused, tell the person they need access to the repository and to be signed in to
-GitHub, then stop.
 
 ## 3. Bun 1.4.4
 
