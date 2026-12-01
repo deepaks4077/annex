@@ -7,8 +7,14 @@ export type SeenRecord = {
   noted?: SeenVersions;
   /** Earlier in this request, Alex received memory items even if the latest attempt carried none. */
   showedMemory?: true;
+  /** An earlier attempt for this person message ran with memory off. */
+  hadOffRequest?: true;
 };
-export type SeenHistory = { previous?: SeenSet; recorded?: SeenRecord };
+export type SeenHistory = { previous?: SeenRecord; recorded?: SeenRecord };
+
+export function hadMemoryOff(record: SeenRecord | undefined): boolean {
+  return record?.seen === 'off' || record?.hadOffRequest === true;
+}
 
 export function hasShownMemory(record: SeenRecord | undefined): boolean {
   return (
@@ -18,10 +24,11 @@ export function hasShownMemory(record: SeenRecord | undefined): boolean {
 }
 
 export function noteVersions(
-  { previous, recorded }: SeenHistory,
+  { previous: prior, recorded }: SeenHistory,
   seen: SeenSet,
   known: SeenVersions,
 ): SeenVersions {
+  const previous = prior?.seen;
   if (!previous || previous === 'off' || seen === 'off') return {};
   return Object.fromEntries(
     Object.entries(seen).filter(([id, version]) => {

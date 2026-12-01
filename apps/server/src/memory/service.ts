@@ -610,7 +610,7 @@ export function createMemoryService(
             showedMemory,
           });
         const changes =
-          requestId === undefined ? undefined : memoryOffNote(history.previous, showedMemory);
+          requestId === undefined ? undefined : memoryOffNote(history.previous?.seen, showedMemory);
         return { ...(changes ? { changes } : {}), frozen: next, seen: 'off' };
       }
 
@@ -642,7 +642,7 @@ export function createMemoryService(
         requestId === undefined
           ? {}
           : changeNote(
-              history.previous,
+              history,
               selection.items,
               currentIds,
               noted,

@@ -253,9 +253,106 @@ memoryRun('custom instructions follow fixed rules and contain no saved memory te
   expectSnapshot(wireUsers(wire.calls[1])[0]?.[0], memory.id, ORIGINAL);
 });
 
-// “Memory off mid-conversation” (the wave-1 parts).
+// ME-40 and ME-14: the conversation stays open while memory is turned back on.
+const recordNote = 'Instructions updated: memory settings changed';
+const offRules = '## Memory\nMemory is turned off.';
+const onRules = '## Memory\nYou can remember things about the person';
+const offNote = [
+  NOTE,
+  "Memory is turned off. Don't use memories from earlier in this conversation.",
+  '</annex-memory-changes>',
+].join('\n');
+const backOnNote = [
+  NOTE,
+  'Memory is turned back on. The list at the start of this conversation is current: use it again, even where earlier replies here said memory was off.',
+  '</annex-memory-changes>',
+].join('\n');
+
+for (const midConversation of [false, true]) {
+  const mode = midConversation ? 'mid-conversation system messages' : 'collapsed system messages';
+  for (const { name, startsOff } of [
+    { name: 'ME-40 restores memory after turning it off', startsOff: false },
+    { name: 'ME-14 restores memory in a conversation that started off', startsOff: true },
+  ]) {
+    memoryRun(name + ' with ' + mode, async () => {
+      const offAt = startsOff ? 0 : 1;
+      const restoredAt = offAt + 1;
+      const offAnswer = 'Memory is off, so I have nothing recorded about you.';
+      const wire = modelWire((_body, count) => {
+        if (count === restoredAt + 1)
+          return new Response('Too Many Requests: rate limit', { status: 429 });
+        return modelReply(count === offAt + 1 ? offAnswer : 'Finished the turn.');
+      });
+      const app = await startMemoryApp({
+        useOpenRouter: true,
+        midConversation,
+        overrides: { fetch: wire.fetch },
+      });
+      const memory = await app.add(ORIGINAL);
+      if (startsOff) await app.settings({ memory: { enabled: false } });
+      const id = await app.create(REAL_MODEL);
+      const events = await app.connect(id);
+      const firstText = 'Start with memory enabled.';
+      const question = 'What do you remember about me?';
+      const pageNotes = () =>
+        events.events.flatMap((event) =>
+          event.type === 'item' && event.item.role === 'note' ? [event.item.text] : [],
+        );
+      if (!startsOff) {
+        await say(app, id, events, firstText);
+        expectSnapshot(wireUsers(wire.calls[0])[0]?.[0], memory.id, ORIGINAL);
+        expect(wireSystems(wire.calls[0]).at(-1)).toContain(onRules);
+        await app.settings({ memory: { enabled: false } });
+      }
+      expect(await app.view()).toMatchObject({ enabled: false, items: [memory] });
+      await say(app, id, events, question);
+      const off = wire.calls[offAt];
+      expect(wireSystems(off).at(-1)).toContain(offRules);
+      expect(wireUsers(off)).toEqual(startsOff ? [[question]] : [[firstText], [offNote, question]]);
+      expect(JSON.stringify(off)).not.toContain(ORIGINAL);
+      expectNoMemoryBlock(JSON.stringify(off), 'annex-memory');
+      const notesWhileOff = startsOff ? [] : [recordNote];
+      expect(pageNotes()).toEqual(notesWhileOff);
+
+      await app.settings({ memory: { enabled: true } });
+      expect(await app.view()).toMatchObject({ enabled: true, items: [memory] });
+      await say(app, id, events, question);
+      expect(wire.calls).toHaveLength(restoredAt + 2);
+      const restored = wire.calls[restoredAt];
+      const restoredRules = wireSystems(restored).at(-1);
+      const people = wireUsers(restored);
+      const snapshot = people[0]?.[0] ?? '';
+      expectSnapshot(snapshot, memory.id, ORIGINAL);
+      expect(restoredRules).toContain(onRules);
+      expect(restoredRules).not.toContain(offRules);
+      expect(pageNotes()).toEqual([...notesWhileOff, recordNote]);
+      expect(people).toEqual([
+        [snapshot, startsOff ? question : firstText],
+        ...(startsOff ? [] : [[question]]),
+        [backOnNote, question],
+      ]);
+      expect(
+        restored?.messages
+          .filter(({ role }) => role === 'assistant')
+          .map(wireParts)
+          .at(-1),
+      ).toEqual([offAnswer]);
+      expect(wire.calls[restoredAt + 1]).toEqual(restored);
+
+      await say(app, id, events, 'Ask again with memory on.');
+      expectNoMemoryBlock(JSON.stringify(wire.calls[restoredAt + 2]), 'annex-memory-changes');
+      expect(pageNotes()).toEqual([...notesWhileOff, recordNote]);
+      const reopened = await app.connect(id);
+      expect(
+        reopened.snapshot.items.filter(({ role }) => role === 'note').map(({ text }) => text),
+      ).toEqual([...notesWhileOff, recordNote]);
+      expect(reopened.snapshot.memoryLines).toEqual([]);
+    });
+  }
+}
+
 memoryRun(
-  'Use memory off removes the snapshot immediately and the next message gets an off note',
+  'ME-40 skips the back-on note if the open conversation made no request while off',
   async () => {
     const wire = modelWire();
     const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
@@ -263,24 +360,12 @@ memoryRun(
     const id = await app.create(REAL_MODEL);
     const events = await app.connect(id);
     await say(app, id, events, 'Start with memory enabled.');
-    expectSnapshot(wireUsers(wire.calls[0])[0]?.[0], memory.id, ORIGINAL);
     await app.settings({ memory: { enabled: false } });
-    expect(await app.view()).toMatchObject({ enabled: false, items: [memory] });
-    await say(app, id, events, 'Ask while memory is off.');
-    const off = wireUsers(wire.calls[1]);
-    expect(off[0]).toEqual(['Start with memory enabled.']);
-    expect(off.at(-1)).toEqual([expect.stringContaining(NOTE), 'Ask while memory is off.']);
-    expect(off.at(-1)?.[0]).toContain(
-      "Memory is turned off. Don't use memories from earlier in this conversation.",
-    );
-    expect(JSON.stringify(wire.calls[1])).not.toContain(ORIGINAL);
-    expectNoMemoryBlock(JSON.stringify(wire.calls[1]), 'annex-memory');
-
-    await say(app, id, events, 'Ask again while memory is off.');
-    expectNoMemoryBlock(JSON.stringify(wire.calls[2]), 'annex-memory-changes');
     await app.settings({ memory: { enabled: true } });
-    await say(app, id, events, 'Ask after enabling memory.');
-    expectSnapshot(wireUsers(wire.calls[3])[0]?.[0], memory.id, ORIGINAL);
+    await say(app, id, events, 'Ask again with memory enabled.');
+    expect(wire.calls).toHaveLength(2);
+    expectSnapshot(wireUsers(wire.calls[1])[0]?.[0], memory.id, ORIGINAL);
+    expectNoMemoryBlock(JSON.stringify(wire.calls[1]), 'annex-memory-changes');
   },
 );
 

@@ -9,7 +9,7 @@ import {
 import type { LineCounts, SeenSet } from '../harness/memory-port.ts';
 import type { CardOutcome } from './cards.ts';
 import { countCodePoints, estimateTokens } from './estimate.ts';
-import type { SeenVersions } from './seen.ts';
+import { hadMemoryOff, type SeenHistory, type SeenVersions } from './seen.ts';
 
 const OMITTED = 'Some memories were left out because this model can take in less text.';
 const CHANGES_START = '<annex-memory-changes>';
@@ -26,6 +26,8 @@ const MANY_CHANGES_WITHOUT_LIST =
   'Many memories changed. Earlier information from memory may be out of date.';
 const ALL_FORGOTTEN = "All the memories you were shown were forgotten. Don't use them any more.";
 const MEMORY_OFF = "Memory is turned off. Don't use memories from earlier in this conversation.";
+const MEMORY_BACK_ON =
+  'Memory is turned back on. The list at the start of this conversation is current: use it again, even where earlier replies here said memory was off.';
 
 export type SnapshotItem = {
   id: string;
@@ -143,11 +145,12 @@ export function memoryOffNote(
   previous: SeenSet | undefined,
   showedMemory: boolean,
 ): string | undefined {
-  return previous === 'off' && !showedMemory ? undefined : changeBlock([MEMORY_OFF]);
+  if (showedMemory || (previous !== undefined && previous !== 'off'))
+    return changeBlock([MEMORY_OFF]);
 }
 
 export function changeNote(
-  previous: SeenSet | undefined,
+  { previous, recorded }: SeenHistory,
   shown: readonly SnapshotItem[],
   currentIds: ReadonlySet<string>,
   noted: SeenVersions,
@@ -156,7 +159,9 @@ export function changeNote(
   undoneAdds: readonly string[] = [],
   outcomes: readonly CardOutcome[] = [],
 ): { changes?: string; line?: LineCounts } {
-  const baseline = previous === 'off' ? undefined : previous;
+  const baseline = previous?.seen === 'off' ? undefined : previous?.seen;
+  // Restore at a new person message. Attempts for that message share the same previous row.
+  const backOn = hadMemoryOff(previous) && !hadMemoryOff(recorded);
   const line: LineCounts = { added: 0, changed: 0, forgotten: 0 };
   const changes: string[] = [];
   for (const { id, version, text } of shown) {
@@ -174,11 +179,13 @@ export function changeNote(
   const allForgotten = forgotten.size > 0 && forgotten.size === previousIds.length;
   const unshownUndone = undoneAdds.filter((id) => !forgotten.has(id) && !currentIds.has(id));
   line.forgotten = forgotten.size + unshownUndone.length;
-  const required = allForgotten ? [ALL_FORGOTTEN] : [];
+  const required = [];
+  if (backOn) required.push(MEMORY_BACK_ON);
+  if (allForgotten) required.push(ALL_FORGOTTEN);
   for (const id of [...(allForgotten ? [] : forgotten), ...unshownUndone])
     changes.push(`- Forgotten: [${escape(id)}]. Don't use it any more.`);
   const hasMemoryChanges = changes.length > 0 || allForgotten;
-  if (!hasMemoryChanges && !outcomes.length) return {};
+  if (!backOn && !hasMemoryChanges && !outcomes.length) return {};
 
   const intro =
     changes.length === 0

@@ -544,7 +544,13 @@ test('a restart rebuilds the same blocks for an unchanged view and a retry of th
     sent,
   );
   expect(reopened.memory.conversationState(FIRST).lines).toHaveLength(1);
-  expect(show(reopened.memory, 'three').changes).toBeUndefined();
+  const backOn = show(reopened.memory, 'three');
+  expect(backOn.changes).toContain('Memory is turned back on.');
+  expect(backOn.line).toBeUndefined();
+  expect(createMemoryService(reopened.deps).requestBlocks(FIRST, { requestId: 'three' })).toEqual(
+    backOn,
+  );
+  expect(show(reopened.memory, 'four').changes).toBeUndefined();
 });
 
 test('restarting a wider-model request preserves its note when the snapshot also re-shows a known item', () => {
@@ -808,6 +814,11 @@ test('required notices are sent and recorded under a valid budget below their to
   expect(db.query("SELECT seen FROM memory_seen WHERE request_id = 'off'").get()).toEqual({
     seen: 'off',
   });
+  settings.enabled = true;
+  const backOn = show(memory, 'back-on');
+  expect(estimateTokens(backOn.changes ?? '')).toBeGreaterThan(30);
+  expect(backOn.changes).toContain('Memory is turned back on.');
+  expect(backOn.line).toBeUndefined();
   expect(memory.conversationState(FIRST).lines).toHaveLength(2);
 });
 
@@ -913,10 +924,15 @@ test('setting memory off preserves settings-page writes and the model only sees 
   const edited = edit(memory, saved, 'Enjoys a long walk after lunch.');
   expect(memory.view().items).toEqual([edited]);
   settings.enabled = true;
-  expect(
-    memory.requestBlocks(FIRST, { requestId: 'still-off', frozen: stillOff.frozen }).snapshot,
-  ).toBeUndefined();
-  expect(show(memory, 'back-on').snapshot).toContain(edited.text);
+  const sameTurn = memory.requestBlocks(FIRST, {
+    requestId: 'still-off',
+    frozen: stillOff.frozen,
+  });
+  expect(sameTurn.snapshot).toBeUndefined();
+  expect(sameTurn.changes).toBeUndefined();
+  const backOn = show(memory, 'back-on');
+  expect(backOn.snapshot).toContain(edited.text);
+  expect(backOn.changes).toContain('Memory is turned back on.');
 });
 
 test('a page marker is set once and per-conversation writes check liveness in the transaction', () => {

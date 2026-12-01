@@ -1,7 +1,13 @@
 import type { MemoryItem, MemoryView, TopicId } from '@alexagent/protocol';
 import type { LineCounts, SeenSet } from '../harness/memory-port.ts';
 import type { SqlDatabase } from '../runtime/sqlite.ts';
-import { hasShownMemory, noteVersions, type SeenHistory, type SeenRecord } from './seen.ts';
+import {
+  hadMemoryOff,
+  hasShownMemory,
+  noteVersions,
+  type SeenHistory,
+  type SeenRecord,
+} from './seen.ts';
 import type { ProposeResult } from './types.ts';
 
 type MemoryRow = {
@@ -256,10 +262,10 @@ export class MemoryStore {
     if (latest.request_id === request) {
       return {
         recorded: parseSeen(latest.seen),
-        ...(earlier ? { previous: parseSeen(earlier.seen).seen } : {}),
+        ...(earlier ? { previous: parseSeen(earlier.seen) } : {}),
       };
     }
-    return { previous: parseSeen(latest.seen).seen };
+    return { previous: parseSeen(latest.seen) };
   }
 
   readKnown(conversation: string): Record<string, number> {
@@ -284,6 +290,7 @@ export class MemoryStore {
       seen,
       ...(noted ? { noted } : {}),
       ...(showedMemory ? { showedMemory: true } : {}),
+      ...(seen !== 'off' && hadMemoryOff(history.recorded) ? { hadOffRequest: true } : {}),
     };
     const persisted = noted || showedMemory ? JSON.stringify(record) : 'off';
     this.db
