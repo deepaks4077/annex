@@ -10,9 +10,11 @@ export type WireMessage = {
 export type WireRequest = {
   model: string;
   messages: WireMessage[];
-  tools?: { function: { name: string } }[];
+  tools?: { function: { name: string; description?: string; parameters?: unknown } }[];
 };
-type ReplyTool = { id?: string; name: string; args: unknown };
+type ReplyTool = { id?: string; name: string } & (
+  { args: unknown; rawArgs?: never } | { args?: never; rawArgs: string }
+);
 
 export function modelWire(
   reply: (
@@ -52,7 +54,10 @@ export function modelReply(
                     index,
                     id: tool.id ?? 'call_fixture',
                     type: 'function',
-                    function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+                    function: {
+                      name: tool.name,
+                      arguments: tool.rawArgs ?? JSON.stringify(tool.args),
+                    },
                   })),
                 }
               : {}),

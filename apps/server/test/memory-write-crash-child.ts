@@ -13,7 +13,7 @@ if (
   !marker ||
   !text ||
   !toolCallId ||
-  (boundary !== 'before' && boundary !== 'after')
+  (boundary !== 'before' && boundary !== 'after' && boundary !== 'after-invalid')
 )
   throw new Error('Missing crash fixture arguments');
 
@@ -33,7 +33,10 @@ const fetch = Object.assign(
           id: toolCallId,
           name: 'memory_write',
           args: {
-            changes: [{ kind: 'add', text, topics: ['family'] }],
+            changes:
+              boundary === 'after-invalid'
+                ? [{ kind: 'change', text }]
+                : [{ kind: 'add', text, topics: ['family'] }],
           },
         },
       }),
@@ -63,7 +66,7 @@ const app = await createAlexAgent(
 );
 const propose = app.memory.propose.bind(app.memory);
 app.memory.propose = (...args) => {
-  if (boundary === 'after') propose(...args);
+  if (boundary !== 'before') propose(...args);
   writeFileSync(marker, 'Reached ' + boundary + ' propose');
   process.kill(process.pid, 'SIGKILL');
   throw new Error('The crash process survived SIGKILL');

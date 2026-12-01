@@ -373,7 +373,8 @@ export function createMemoryService(
     const now = deps.now();
     const at = now.toISOString();
     const plan = planWrite(items, memories, at, nextMemoryId);
-    if ('refused' in plan) return plan;
+    if ('refused' in plan)
+      return plan.refused === 'bad_input' ? { ...plan, detail: 'duplicate_adds' } : plan;
     const limit = limitOf();
     const wouldUse = tokenCount(
       buildView({ revision: stored.revision + 1, items: plan.items }),

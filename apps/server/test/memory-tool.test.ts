@@ -178,6 +178,13 @@ test('memory_write forwards the ticket and parsed input, then renders stored res
     [{ refused: 'unknown_topic' }, false, 'Unknown topic: use one of: personal, health.'],
     [{ refused: 'unknown_memory' }, false, 'Unknown memory'],
     [{ refused: 'no_longer_exists' }, false, 'No longer exists'],
+    [{ refused: 'bad_input' }, false, 'Invalid memory arguments'],
+    [
+      { refused: 'bad_input', detail: 'invalid_text', index: 0 },
+      false,
+      'changes[0]: text must use valid Unicode.',
+    ],
+    [{ refused: 'bad_input', detail: 'invalid_reason' }, false, 'reason must use valid Unicode.'],
     ...(['memory_full', 'still_too_full'] as const).map(
       (refused) =>
         [

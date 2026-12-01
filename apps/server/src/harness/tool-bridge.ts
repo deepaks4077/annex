@@ -20,6 +20,7 @@ import {
   defineExtension,
   defineTool,
   hook,
+  LiveDoc,
   ToolTask,
   type JsonObject,
   type ToolExecutionApi,
@@ -53,7 +54,12 @@ import {
   type ToolResult,
 } from '../tools/types.ts';
 import type { MemoryPort } from './memory-port.ts';
-import { memoryArgumentError, MEMORY_STEP_SUMMARY, MEMORY_TOOL_NAME } from './memory-tool.ts';
+import {
+  memoryArgumentError,
+  MEMORY_STEP_SUMMARY,
+  MEMORY_TOOL_NAME,
+  type createMemoryWriteGuard,
+} from './memory-tool.ts';
 import {
   isPdf,
   PAGES_PARAMETER,
@@ -233,7 +239,18 @@ export function toolExtension(
   conversationId: string,
   deps: ToolBridgeDeps,
   memory?: Pick<MemoryPort, 'markWebPage'>,
+  memoryWrites?: ReturnType<typeof createMemoryWriteGuard>,
 ) {
+  async function memoryRun(
+    api: Pick<ToolExecutionApi, 'snapshot' | 'conversationId'>,
+    context: Context,
+  ) {
+    return (await api.snapshot(LiveDoc, api.conversationId, context))?.run?.first;
+  }
+  const memoryFailure = (text: string) => ({
+    isError: true as const,
+    output: [{ type: 'text' as const, text }],
+  });
   const tickets = new Map<string, AllowedCall>();
   const take = (callId: string) => {
     const t = tickets.get(callId);
@@ -303,6 +320,10 @@ export function toolExtension(
       execute: async (args, api, context) => {
         const toolCallId = api.callId;
         let ticket = take(toolCallId);
+        if (memoryWrite && memoryWrites) {
+          const refusal = memoryWrites.beforeCall(await memoryRun(api, context), args);
+          if (refusal) return memoryFailure(refusal);
+        }
         if (!ticket) {
           const decision = await deps.gate.check({
             conversationId,
@@ -602,6 +623,23 @@ export function toolExtension(
           if (decision.kind === 'block') return { block: decision.message };
           tickets.set(call.id, decision.ticket);
           return expanded === undefined ? undefined : { arguments: expanded };
+        },
+        async afterTool(call, result, api, context) {
+          // Pi also runs this hook for schema errors, which never reach execute.
+          if (!memoryWrites || call.name !== MEMORY_TOOL_NAME || !result.isError) return;
+          if (
+            result.diagnostics?.some(
+              ({ code }) =>
+                code === 'aborted' ||
+                code === 'abandoned' ||
+                code === 'interrupted' ||
+                code === 'restart_limit',
+            )
+          )
+            return;
+          const args = call.argumentsError === undefined ? call.arguments : undefined;
+          const refusal = memoryWrites.afterFailure(await memoryRun(api, context), args);
+          if (refusal) return memoryFailure(refusal);
         },
       }),
     ],

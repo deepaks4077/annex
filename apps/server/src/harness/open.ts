@@ -21,6 +21,7 @@ import {
 } from './compaction.ts';
 import { createMemoryHook, type MemoryReportCode } from './memory-hook.ts';
 import type { MemoryPort } from './memory-port.ts';
+import { createMemoryWriteGuard } from './memory-tool.ts';
 import {
   COMPACTION_ENTRY_KIND,
   projectView,
@@ -100,7 +101,9 @@ export type OpenOptions = {
 
 export async function openConversationHarness(opts: OpenOptions): Promise<ConversationHarness> {
   const registry = createRegistry();
-  if (opts.tools) registry.install(toolExtension(opts.conversationId, opts.tools, opts.memory));
+  const memoryWrites = createMemoryWriteGuard();
+  if (opts.tools)
+    registry.install(toolExtension(opts.conversationId, opts.tools, opts.memory, memoryWrites));
   const memory = opts.memory
     ? createMemoryHook({
         conversationId: opts.conversationId,
@@ -183,6 +186,7 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
   // few at most), so a window of 16 sees each new summary entry.
   let newestSeen: number | undefined;
   let failureSeen: number | undefined;
+  let memoryRun: number | undefined;
   const blockingOf = new Map<number, boolean>();
   const handle = await root.watch(ctx, { min: 1, max: 16 });
   const track = (view: Parameters<typeof projectView>[0]) => {
@@ -202,10 +206,14 @@ export async function openConversationHarness(opts: OpenOptions): Promise<Conver
       newestSeen = newest;
     const live = view.docs['pi.live'] as
       | {
+          run?: { first?: number };
           compactions?: { taskId: number; blocking: boolean }[];
           compactionFailure?: { taskId: number; trigger: string; error: string };
         }
       | undefined;
+    const nextMemoryRun = live?.run?.first;
+    if (memoryRun !== undefined && nextMemoryRun !== memoryRun) memoryWrites.endRun(memoryRun);
+    memoryRun = nextMemoryRun;
     for (const c of live?.compactions ?? []) blockingOf.set(c.taskId, c.blocking);
     const failure = live?.compactionFailure;
     if (failure && failure.taskId !== failureSeen) {

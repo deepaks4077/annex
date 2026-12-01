@@ -28,13 +28,45 @@ export type MemoryWriteInput = {
   reason?: string;
 };
 
-/** The durable tool result contains only ids and codes. */
+export type BadMemoryInput = { refused: 'bad_input' } & (
+  | { detail?: undefined }
+  | {
+      detail:
+        | 'needs_text'
+        | 'needs_memory_id'
+        | 'only_change_merges'
+        | 'add_memory_id'
+        | 'forget_text'
+        | 'forget_topics'
+        | 'needs_topics'
+        | 'invalid_merge_ids'
+        | 'invalid_text'
+        | 'invalid_topics';
+      index: number;
+    }
+  | {
+      detail:
+        | 'empty_changes'
+        | 'invalid_room_target'
+        | 'repeated_target'
+        | 'invalid_reason'
+        | 'duplicate_adds';
+    }
+);
+
+/** The durable tool result contains only ids, codes, and numbers. */
 export type ProposeResult =
   | { cardId: string }
   | { saved: string }
   | { refused: 'already_saved'; memoryId: string }
   | { refused: 'memory_full' | 'still_too_full'; wouldUse: number; limit: number }
-  | { refused: Exclude<RefusalCode, 'already_saved' | 'memory_full' | 'still_too_full'> };
+  | BadMemoryInput
+  | {
+      refused: Exclude<
+        RefusalCode,
+        'already_saved' | 'memory_full' | 'still_too_full' | 'bad_input'
+      >;
+    };
 
 export type MemoryToolPort = {
   propose(ticket: AllowedCall, input: MemoryWriteInput): ProposeResult;

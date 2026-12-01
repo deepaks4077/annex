@@ -9,7 +9,7 @@ import {
 } from '@alexagent/protocol';
 import { z } from 'zod';
 import { countCodePoints } from './estimate.ts';
-import type { ProposeResult } from './types.ts';
+import type { BadMemoryInput, ProposeResult } from './types.ts';
 
 const topicIds = z.array(z.string());
 const writeInput = z.object({
@@ -27,7 +27,7 @@ const writeInput = z.object({
         memoryId: z.string().min(1),
         text: z.string(),
         topics: topicIds.optional(),
-        merges: z.array(z.string().min(1)).min(1).optional(),
+        merges: z.array(z.string().min(1)).optional(),
       }),
       z.object({
         kind: z.literal('forget'),
@@ -46,6 +46,39 @@ const writeInput = z.object({
 const badInput = { refused: 'bad_input' } as const;
 type TextRefusal = 'bad_input' | 'too_short' | 'too_long' | 'looks_like_secret' | 'unknown_topic';
 type ValidatedText = { text: string; topics: TopicId[] } | { refused: TextRefusal };
+
+function writeShapeError(error: z.ZodError): BadMemoryInput {
+  const issue = error.issues[0];
+  const [field, index, itemField] = issue?.path ?? [];
+  if (field === 'makesRoomFor') return { ...badInput, detail: 'invalid_room_target' };
+  if (field !== 'changes' || typeof index !== 'number') return badInput;
+  const forbidden = issue?.code === 'invalid_type' && issue.expected === 'never';
+  switch (itemField) {
+    case 'text':
+      return { ...badInput, index, detail: forbidden ? 'forget_text' : 'needs_text' };
+    case 'memoryId':
+      return { ...badInput, index, detail: forbidden ? 'add_memory_id' : 'needs_memory_id' };
+    case 'merges':
+      return { ...badInput, index, detail: forbidden ? 'only_change_merges' : 'invalid_merge_ids' };
+    case 'topics':
+      return { ...badInput, index, detail: forbidden ? 'forget_topics' : 'needs_topics' };
+    default:
+      return badInput;
+  }
+}
+
+function writeTextError(
+  refusal: { refused: TextRefusal },
+  text: string,
+  index: number,
+): Extract<ProposeResult, { refused: string }> {
+  if (refusal.refused !== 'bad_input') return { refused: refusal.refused };
+  return {
+    ...badInput,
+    index,
+    detail: hasUnpairedSurrogate(text) ? 'invalid_text' : 'invalid_topics',
+  };
+}
 
 export function hasUnpairedSurrogate(text: string): boolean {
   // With Unicode matching, this finds only surrogates outside valid pairs.
@@ -101,17 +134,24 @@ export function expandWrite(
   isSecret: (text: string) => boolean,
 ): ExpandedWrite | Extract<ProposeResult, { refused: string }> {
   const parsed = writeInput.safeParse(raw);
-  if (!parsed.success || !parsed.data.changes.length) return badInput;
+  if (!parsed.success) return writeShapeError(parsed.error);
   const { changes, reason, makesRoomFor, askFirst } = parsed.data;
-  const expanded: typeof changes = [];
-  for (const item of changes) {
-    expanded.push(item);
-    for (const id of item.merges ?? []) expanded.push({ kind: 'forget', memoryId: id });
+  if (!changes.length) return { ...badInput, detail: 'empty_changes' };
+  const expanded: { item: (typeof changes)[number]; index: number }[] = [];
+  for (const [index, item] of changes.entries()) {
+    if (item.kind === 'change' && item.merges !== undefined) {
+      const merges = item.merges.filter((id) => id !== item.memoryId);
+      item.merges = merges.length ? merges : undefined;
+    }
+    expanded.push({ item, index });
+    for (const id of item.merges ?? [])
+      expanded.push({ item: { kind: 'forget', memoryId: id }, index });
   }
   const roomTarget = makesRoomFor === undefined ? undefined : changes[makesRoomFor];
-  if (makesRoomFor !== undefined && (!roomTarget || expanded.length === 1)) return badInput;
+  if (makesRoomFor !== undefined && (!roomTarget || expanded.length === 1))
+    return { ...badInput, detail: 'invalid_room_target' };
 
-  const remaining = expanded.filter((item) => {
+  const remaining = expanded.filter(({ item }) => {
     if (item.kind !== 'change' || item.merges !== undefined || !Object.hasOwn(known, item.memoryId))
       return true;
     const current = memories.get(item.memoryId);
@@ -125,16 +165,18 @@ export function expandWrite(
   if (!remaining.length) return { refused: 'no_change' };
   if (remaining.length > MAX_CARD_ITEMS) return { refused: 'card_too_large' };
   const tidy = remaining.length > 1;
-  const roomIndex = roomTarget === undefined ? -1 : remaining.indexOf(roomTarget);
+  const roomIndex = remaining.findIndex(({ item }) => item === roomTarget);
 
   const targets = new Set<string>();
-  for (const { memoryId } of remaining) {
+  for (const {
+    item: { memoryId },
+  } of remaining) {
     if (memoryId === undefined) continue;
-    if (targets.has(memoryId)) return badInput;
+    if (targets.has(memoryId)) return { ...badInput, detail: 'repeated_target' };
     targets.add(memoryId);
   }
   if (reason !== undefined) {
-    if (hasUnpairedSurrogate(reason)) return badInput;
+    if (hasUnpairedSurrogate(reason)) return { ...badInput, detail: 'invalid_reason' };
     if (countCodePoints(reason) > 120) return { refused: 'too_long' };
     if (isSecret(reason)) return { refused: 'looks_like_secret' };
   }
@@ -142,11 +184,11 @@ export function expandWrite(
   const items: MemoryCardItem[] = [];
   const inheritedTopics = new Set<string>();
   let stale = false;
-  for (const [position, item] of remaining.entries()) {
+  for (const [position, { item, index }] of remaining.entries()) {
     const itemId = cardItemId(position);
     if (item.kind === 'add') {
       const content = validate(item.text, item.topics);
-      if ('refused' in content) return content;
+      if ('refused' in content) return writeTextError(content, item.text, index);
       items.push({ kind: 'add', itemId, ...content });
       continue;
     }
@@ -163,7 +205,7 @@ export function expandWrite(
       continue;
     }
     const content = validate(item.text, item.topics ?? current.topics);
-    if ('refused' in content) return content;
+    if ('refused' in content) return writeTextError(content, item.text, index);
     if (item.topics === undefined) inheritedTopics.add(itemId);
     items.push({ kind: 'change', ...target, ...content, mergedFrom: item.merges });
   }

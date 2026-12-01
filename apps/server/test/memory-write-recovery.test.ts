@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -180,7 +181,7 @@ memoryWrite('an Undo that expired while Annex was stopped is erased on startup',
 });
 
 // “Crash and rerun” (MEM-Q17): real SIGKILL with no Pi tool result on either side of commit.
-for (const boundary of ['before', 'after'] as const) {
+for (const boundary of ['before', 'after', 'after-invalid', 'after-legacy'] as const) {
   memoryWrite(
     'SIGKILL ' + boundary + ' propose commit rechecks permission and recovers the same call',
     async () => {
@@ -192,6 +193,7 @@ for (const boundary of ['before', 'after'] as const) {
       const marker = join(app.dir, 'crash-boundary');
       const runtime = mkdtempSync('/tmp/m3');
       madeTempDirs.add(runtime);
+      const childBoundary = boundary === 'after-legacy' ? 'after-invalid' : boundary;
       const child = Bun.spawn(
         [
           process.execPath,
@@ -199,7 +201,7 @@ for (const boundary of ['before', 'after'] as const) {
           app.dir,
           runtime,
           id,
-          boundary,
+          childBoundary,
           marker,
           BISCUIT,
           TOOL_CALL,
@@ -214,20 +216,41 @@ for (const boundary of ['before', 'after'] as const) {
         if (!existsSync(marker))
           throw new Error('Child missed the crash boundary: ' + (await stderr));
         expect(child.signalCode).toBe('SIGKILL');
-        expect(readFileSync(marker, 'utf8')).toBe('Reached ' + boundary + ' propose');
+        expect(readFileSync(marker, 'utf8')).toBe('Reached ' + childBoundary + ' propose');
       } finally {
         if (!hasExited()) child.kill('SIGKILL');
         await child.exited;
       }
-      const committed = boundary === 'after';
+      const legacyResult = JSON.stringify({ refused: 'bad_input' });
+      if (boundary === 'after-legacy') {
+        // Restore the row shape that MVP committed at this same crash boundary.
+        using db = new Database(join(app.dir, 'app.sqlite'));
+        expect(
+          db
+            .query(
+              'UPDATE memory_tool_results SET result = ? WHERE conversation_id = ? AND tool_call_id = ?',
+            )
+            .run(legacyResult, id, TOOL_CALL).changes,
+        ).toBe(1);
+      }
+      const committed = boundary !== 'before';
       const originals = rows<{ id: string; text: string }>(app, 'SELECT id, text FROM memories');
       const results = rows<{ tool_call_id: string; result: string }>(
         app,
         'SELECT tool_call_id, result FROM memory_tool_results',
       );
-      expect(originals).toHaveLength(committed ? 1 : 0);
+      expect(originals).toHaveLength(boundary === 'after' ? 1 : 0);
       expect(results).toHaveLength(committed ? 1 : 0);
-      if (committed) expect(originals[0]?.text).toBe(BISCUIT);
+      if (boundary === 'after') expect(originals[0]?.text).toBe(BISCUIT);
+      if (boundary === 'after-invalid')
+        expect(results).toEqual([
+          {
+            tool_call_id: TOOL_CALL,
+            result: JSON.stringify({ refused: 'bad_input', index: 0, detail: 'needs_memory_id' }),
+          },
+        ]);
+      if (boundary === 'after-legacy')
+        expect(results).toEqual([{ tool_call_id: TOOL_CALL, result: legacyResult }]);
       const before = piEntries(app.piPath(id)).map(({ record }) => record);
       expect(
         before.some((record) => record.includes(TOOL_CALL) && record.includes('memory_write')),
@@ -252,16 +275,22 @@ for (const boundary of ['before', 'after'] as const) {
       );
       expect(wire.calls).toHaveLength(1);
       const outcome = toolReply(wire.calls[0]);
-      if (committed) {
+      if (boundary === 'after') {
         const original = originals[0];
         if (!original) throw new Error('Missing the committed memory');
         expect(outcome).toBe(
           'Saved as ' + original.id + '. The person sees a note and can undo it.',
         );
+      } else if (boundary === 'after-invalid') {
+        expect(outcome).toBe('changes[0]: a change or forget needs memoryId from the memory list.');
+        expect(recovered.logs.join('\n')).not.toContain('Biscuit');
+      } else if (boundary === 'after-legacy') {
+        expect(outcome).toBe('Invalid memory arguments');
+      } else expect(outcome).toContain('Memory is off');
+      if (committed)
         expect(rows(recovered, 'SELECT tool_call_id, result FROM memory_tool_results')).toEqual(
           results,
         );
-      } else expect(outcome).toContain('Memory is off');
       expect(outcome).not.toContain('no permission');
       expect(
         (await recovered.view()).items.map(({ id: savedId, text }) => ({ id: savedId, text })),

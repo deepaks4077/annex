@@ -1598,8 +1598,6 @@ test('proposal validation rejects invalid targets, tidy-up indices, topics, leng
     [{ changes: [] }, 'bad_input'],
     [{ changes: [suggestion, remove], makesRoomFor: 2 }, 'bad_input'],
     [{ changes: [change, remove] }, 'bad_input'],
-    [{ changes: [{ ...change, merges: [] }] }, 'bad_input'],
-    [{ changes: [{ ...change, merges: [target.id] }] }, 'bad_input'],
     [{ changes: [{ ...change, merges: ['unknown'] }] }, 'unknown_memory'],
     [{ changes: [{ ...remove, memoryId: forgotten.id }] }, 'no_longer_exists'],
     [{ changes: [{ ...remove, memoryId: '' }] }, 'bad_input'],
@@ -1614,7 +1612,7 @@ test('proposal validation rejects invalid targets, tidy-up indices, topics, leng
     [{ changes: [suggestion], reason: 'x'.repeat(121) }, 'too_long'],
   ];
   for (const [index, [input, refused]] of cases.entries()) {
-    expect(propose(memory, input, `bad-${index}`)).toEqual({ refused });
+    expect(propose(memory, input, `bad-${index}`)).toMatchObject({ refused });
   }
   expect(db.query('SELECT * FROM memory_card_items').all()).toEqual([]);
   expect(db.query('SELECT * FROM memory_undo').all()).toEqual([]);
@@ -1622,6 +1620,26 @@ test('proposal validation rejects invalid targets, tidy-up indices, topics, leng
     key,
   );
   expect(memory.view().items).toEqual([target]);
+});
+
+test('invalid Unicode in a proposal stores only the code and position', () => {
+  using fixture = setup();
+  const { memory, db, logs } = fixture;
+  const text = 'My cat is called Biscuit\ud800';
+  const invalidText = { refused: 'bad_input', detail: 'invalid_text', index: 0 } as const;
+  const invalidReason = { refused: 'bad_input', detail: 'invalid_reason' } as const;
+  expect(propose(memory, { changes: [{ ...suggestion, text }] }, 'invalid-text')).toEqual(
+    invalidText,
+  );
+  expect(propose(memory, { changes: [suggestion], reason: text }, 'invalid-reason')).toEqual(
+    invalidReason,
+  );
+  const results = db.query<{ result: string }, []>('SELECT result FROM memory_tool_results').all();
+  expect(results.map(({ result }) => JSON.parse(result) as unknown)).toEqual([
+    invalidText,
+    invalidReason,
+  ]);
+  expect(logs.join('\n')).not.toContain('Biscuit');
 });
 
 test('proposal caps count open cards and items after merge expansion', () => {
@@ -2453,6 +2471,7 @@ test('normalized duplicates in one tidy-up are refused at proposal and decision 
   const duplicate = '  Prefers to read\tSHORT replies.  ';
   expect(propose(memory, { changes: [suggestion, { ...suggestion, text: duplicate }] })).toEqual({
     refused: 'bad_input',
+    detail: 'duplicate_adds',
   });
   const card = suggest(
     memory,

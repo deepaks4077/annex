@@ -14,7 +14,7 @@ import {
 import { ApprovalService, migrateApprovals } from '../src/approvals/service.ts';
 import { renderInstructions, type InstructionsInput } from '../src/harness/instructions.ts';
 import type { MemoryPort } from '../src/harness/memory-port.ts';
-import { createMemoryTool } from '../src/harness/memory-tool.ts';
+import * as memoryTool from '../src/harness/memory-tool.ts';
 import { projectEntry, projectLive, type CallArgs } from '../src/harness/projection.ts';
 import * as scripted from '../src/harness/scripted-model.ts';
 import { toolExtension } from '../src/harness/tool-bridge.ts';
@@ -27,7 +27,14 @@ import { createFakeSandboxManager } from '../src/tools/sandbox/fake.ts';
 import { defineHostTool } from '../src/tools/types.ts';
 import { TINYFISH_SEARCH_URL } from '../src/tools/web-search.ts';
 import { madeTempDirs, startAgent, tempDir } from './helpers.ts';
-import { closeMemoryApps, say, startMemoryApp } from './memory-test-app.ts';
+import {
+  answerAfter,
+  closeMemoryApps,
+  piEntries,
+  say,
+  startMemoryApp,
+  waitFor,
+} from './memory-test-app.ts';
 import {
   modelReply,
   modelWire,
@@ -35,6 +42,7 @@ import {
   wireParts,
   wireSystems,
 } from './memory-wire-fixture.ts';
+import { addMemory, BISCUIT, rows, toolReply } from './memory-write-fixture.ts';
 
 const topics: Topic[] = [
   { id: 'personal', name: 'Personal', description: 'Lasting facts', sensitive: false, sort: 0 },
@@ -43,6 +51,7 @@ const topics: Topic[] = [
 const conversationId = 'conversation';
 const callId = 'call';
 const privateText = 'Private memory text';
+const { createMemoryTool } = memoryTool;
 const memoryArgs: MemoryWriteInput = {
   changes: [{ kind: 'add', text: privateText, topics: ['personal'] }],
 };
@@ -94,14 +103,19 @@ function hostTool(name: string, content: 'web-page' | 'other') {
   return { tool, run };
 }
 
-test('all registered tools are classified and only whole-page tools are sequential', () => {
+test('all registered tools are classified and only whole-page readers are sequential', () => {
   const { runner } = bridge();
   const page = hostTool('web_page', 'web-page');
   const search = hostTool('web_search', 'other');
+  const write = createMemoryTool(
+    { propose: () => ({ refused: 'memory_off' }) },
+    topics,
+    DEFAULT_MEMORY_LIMITS,
+  );
   const { tools } = toolExtension(conversationId, {
     runner,
     gate: allowEverything,
-    hostTools: [page.tool, search.tool],
+    hostTools: [page.tool, search.tool, write],
   });
   expect(tools?.map(({ name, executionMode }) => [name, executionMode])).toEqual([
     ['read', undefined],
@@ -110,6 +124,7 @@ test('all registered tools are classified and only whole-page tools are sequenti
     ['bash', undefined],
     ['web_page', 'sequential'],
     ['web_search', undefined],
+    ['memory_write', undefined],
   ]);
   const unclassified = hostTool('fixture', undefined as unknown as 'other');
   expect(() =>
@@ -222,7 +237,7 @@ test('memory argument validation emits fixed text and only recognized topic IDs'
   const registered = tools?.find(({ name }) => name === tool.name);
   if (!registered?.prepareArguments) throw new Error('Missing tool argument guard');
   expect(() => registered.prepareArguments?.({ changes: privateText })).toThrow(
-    'Invalid memory arguments',
+    'changes: expected an array.',
   );
   const invalidTopic = { changes: [{ kind: 'add', text: privateText, topics: [privateText] }] };
   expect(() => registered.prepareArguments?.(invalidTopic)).toThrow(
@@ -242,15 +257,159 @@ test('memory argument validation emits fixed text and only recognized topic IDs'
   expect(propose).not.toHaveBeenCalled();
 });
 
-test.each([
+const badChange = { kind: 'change', memoryId: 'm_Biscuit' };
+const addBiscuit = { kind: 'add', text: BISCUIT, topics: ['personal'] };
+const badInputs = [
   [
-    { changes: [{ kind: 'add', text: privateText, topics: [privateText] }] },
-    'Unknown topic: use one of: personal, family, work, home, health, money, interests, preferences.',
+    'missing add text',
+    { changes: [{ kind: 'add', topics: ['personal'] }], reason: BISCUIT },
+    'changes[0]: an add or change needs text: the full wording of the memory.',
+    { detail: 'needs_text', index: 0 },
   ],
-  [{ changes: privateText }, 'Invalid memory arguments'],
-] as const)(
-  'first-run invalid memory arguments return a fixed diagnostic through Pi, case %#',
-  async (args, message) => {
+  [
+    'missing change text',
+    { changes: [addBiscuit, { ...badChange, merges: ['m_Biscuit'] }] },
+    'changes[1]: an add or change needs text: the full wording of the memory.',
+    { detail: 'needs_text', index: 1 },
+  ],
+  [
+    'missing change id',
+    { changes: [{ kind: 'change', text: BISCUIT }] },
+    'changes[0]: a change or forget needs memoryId from the memory list.',
+    { detail: 'needs_memory_id', index: 0 },
+  ],
+  [
+    'missing forget id',
+    { changes: [{ kind: 'forget' }], reason: BISCUIT },
+    'changes[0]: a change or forget needs memoryId from the memory list.',
+    { detail: 'needs_memory_id', index: 0 },
+  ],
+  [
+    'merges on add',
+    { changes: [{ ...addBiscuit, merges: ['m_Biscuit'] }] },
+    'changes[0]: only a change can have merges.',
+    { detail: 'only_change_merges', index: 0 },
+  ],
+  [
+    'merges on forget',
+    { changes: [{ kind: 'forget', memoryId: 'm_Biscuit', merges: ['m_Biscuit'] }] },
+    'changes[0]: only a change can have merges.',
+    { detail: 'only_change_merges', index: 0 },
+  ],
+  [
+    'room target is out of range',
+    { changes: [addBiscuit, { kind: 'forget', memoryId: 'm_Biscuit' }], makesRoomFor: 2 },
+    'makesRoomFor must be the position (from 0) of an item in changes.',
+    { detail: 'invalid_room_target' },
+  ],
+  [
+    'empty changes',
+    { changes: [], reason: BISCUIT },
+    'changes is empty.',
+    { detail: 'empty_changes' },
+  ],
+  [
+    'id on add',
+    { changes: [{ ...addBiscuit, memoryId: 'm_Biscuit' }] },
+    'changes[0]: leave out memoryId for an add.',
+    { detail: 'add_memory_id', index: 0 },
+  ],
+  [
+    'text on forget',
+    { changes: [{ kind: 'forget', memoryId: 'm_Biscuit', text: BISCUIT }] },
+    'changes[0]: leave out text for a forget.',
+    { detail: 'forget_text', index: 0 },
+  ],
+  [
+    'topics on forget',
+    { changes: [{ kind: 'forget', memoryId: 'm_Biscuit', topics: ['personal'] }] },
+    'changes[0]: leave out topics for a forget.',
+    { detail: 'forget_topics', index: 0 },
+  ],
+  [
+    'missing add topics',
+    { changes: [{ kind: 'add', text: BISCUIT }] },
+    'changes[0]: an add needs topics from the topic list.',
+    { detail: 'needs_topics', index: 0 },
+  ],
+  [
+    'empty merge id',
+    { changes: [{ ...badChange, text: BISCUIT, merges: [''] }] },
+    'changes[0]: merges needs nonempty memory ids from the memory list.',
+    { detail: 'invalid_merge_ids', index: 0 },
+  ],
+  [
+    'duplicate topics',
+    { changes: [{ ...addBiscuit, topics: ['personal', 'personal'] }] },
+    'changes[0]: topics must contain distinct topic ids within the allowed count.',
+    { detail: 'invalid_topics', index: 0 },
+  ],
+  [
+    'same id twice',
+    {
+      changes: [
+        { ...badChange, text: BISCUIT },
+        { kind: 'forget', memoryId: 'm_Biscuit' },
+      ],
+    },
+    'changes can touch each memory id only once, including ids in merges.',
+    { detail: 'repeated_target' },
+  ],
+  [
+    'duplicate adds',
+    { changes: [addBiscuit, addBiscuit] },
+    'changes cannot add the same memory text twice.',
+    { detail: 'duplicate_adds' },
+  ],
+  [
+    'unknown topic',
+    { changes: [{ ...addBiscuit, topics: [BISCUIT] }] },
+    'Unknown topic: use one of: personal, family, work, home, health, money, interests, preferences.',
+    null,
+  ],
+  ['wrong array type', { changes: BISCUIT }, 'changes: expected an array.', null],
+  ['wrong item type', { changes: [BISCUIT] }, 'changes[0]: expected an object.', null],
+  [
+    'wrong nested type',
+    { changes: [{ ...badChange, text: [BISCUIT] }] },
+    'changes[0].text: expected a string.',
+    null,
+  ],
+  [
+    'wrong top-level field type',
+    { changes: [addBiscuit], askFirst: BISCUIT },
+    'askFirst: expected a boolean.',
+    null,
+  ],
+  [
+    'fractional room target',
+    { changes: [addBiscuit], makesRoomFor: 0.5 },
+    'makesRoomFor must be the position (from 0) of an item in changes.',
+    null,
+  ],
+  [
+    'unknown kind',
+    { changes: [{ ...addBiscuit, kind: 'Biscuit' }] },
+    'changes[0].kind: expected add, change or forget.',
+    null,
+  ],
+  [
+    'unknown item field',
+    { changes: [{ ...addBiscuit, colour: BISCUIT }] },
+    'changes[0]: unknown field colour.',
+    null,
+  ],
+  [
+    'unknown top-level field',
+    { changes: [addBiscuit], colour: BISCUIT },
+    'arguments: unknown field colour.',
+    null,
+  ],
+] as const;
+
+test.each(badInputs)(
+  'memory_write reports %s without argument values in results, storage, or logs',
+  async (_name, args, message, stored) => {
     const wire = modelWire((_request, count) =>
       count === 1
         ? modelReply('', { tool: { name: 'memory_write', args } })
@@ -262,8 +421,305 @@ test.each([
     expect(wire.calls).toHaveLength(2);
     const results = wire.calls[1]?.messages.filter(({ role }) => role === 'tool') ?? [];
     expect(results).toHaveLength(1);
-    expect(wireParts(results[0])).toEqual([`<harness>\n[error] ${message}\n</harness>`]);
-    expect(JSON.stringify(results)).not.toContain(privateText);
+    expect(wireParts(results[0])).toEqual([
+      stored ? message : `<harness>\n[error] ${message}\n</harness>`,
+    ]);
+    expect(JSON.stringify(results)).not.toContain('Biscuit');
+    const dbResults = rows<{ result: string }>(app, 'SELECT result FROM memory_tool_results');
+    expect(dbResults.map(({ result }) => JSON.parse(result) as unknown)).toEqual(
+      stored ? [{ refused: 'bad_input', ...stored }] : [],
+    );
+    const piResults = piEntries(app.piPath(id)).filter(({ record }) =>
+      record.includes('pi.tool-result'),
+    );
+    expect(piResults).toHaveLength(1);
+    expect(JSON.stringify(piResults)).not.toContain('Biscuit');
+    expect(app.logs.join('\n')).not.toContain('Biscuit');
+  },
+);
+
+const repeatMessage =
+  "This exact call already failed in this reply. Fix it as the earlier error says, or tell the person it couldn't be saved.";
+const capMessage =
+  "Stop calling memory_write in this reply. Tell the person it couldn't be saved this time.";
+
+test('memory_write detects canonical repeats and caps all failures without calling MemoryService', async () => {
+  const badSchema = { changes: [{ kind: 'add', text: BISCUIT, colour: BISCUIT }] };
+  const badShape = { changes: [{ kind: 'change', text: BISCUIT }] };
+  const calls = [
+    badSchema,
+    { changes: [{ colour: BISCUIT, text: BISCUIT, kind: 'add' }] },
+    badShape,
+    { changes: [{ text: BISCUIT, kind: 'change' }] },
+    addMemory(BISCUIT),
+    { changes: BISCUIT },
+    badShape,
+  ];
+  const call = (index: number) => ({
+    name: 'memory_write',
+    id: `call_memory_${index}`,
+    args: calls[index],
+  });
+  const wire = modelWire((_body, count) => {
+    if (count <= calls.length) return modelReply('', { tool: call(count - 1) });
+    if (count === calls.length + 2)
+      return modelReply('', { tool: { ...call(2), id: 'call_new_reply' } });
+    return modelReply('Finished the turn.');
+  });
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  const id = await app.create(REAL_MODEL);
+  const events = await app.connect(id);
+  await say(app, id, events, 'Try writing a memory.');
+  expect(calls.map((_args, index) => toolReply(wire.calls[calls.length], call(index).id))).toEqual([
+    '<harness>\n[error] changes[0]: unknown field colour.\n</harness>',
+    repeatMessage,
+    'changes[0]: a change or forget needs memoryId from the memory list.',
+    repeatMessage,
+    capMessage,
+    capMessage,
+    capMessage,
+  ]);
+  expect(rows(app, 'SELECT tool_call_id FROM memory_tool_results')).toEqual([
+    { tool_call_id: call(2).id },
+  ]);
+  expect((await app.view()).items).toEqual([]);
+  await say(app, id, events, 'Try again in another reply.');
+  expect(toolReply(wire.calls[calls.length + 2], 'call_new_reply')).toBe(
+    'changes[0]: a change or forget needs memoryId from the memory list.',
+  );
+  expect(rows(app, 'SELECT tool_call_id FROM memory_tool_results')).toHaveLength(2);
+  expect(app.logs.join('\n')).not.toContain('Biscuit');
+});
+
+test('memory_write leaves ordinary tools in the same round running in parallel', async () => {
+  const first = hostTool('fixture_first', 'other');
+  const third = hostTool('fixture_third', 'other');
+  const releaseFirst = Promise.withResolvers<Awaited<ReturnType<typeof first.run>>>();
+  first.run.mockImplementationOnce(() => releaseFirst.promise);
+  const wire = modelWire((_body, count) =>
+    count === 1
+      ? modelReply('', {
+          tools: [
+            { name: first.tool.name, id: 'call_first', args: {} },
+            { name: 'memory_write', id: 'call_memory', args: addMemory(BISCUIT) },
+            { name: third.tool.name, id: 'call_third', args: {} },
+          ],
+        })
+      : modelReply('Finished the turn.'),
+  );
+  const app = await startMemoryApp({
+    useOpenRouter: true,
+    allowFixtureTools: [first.tool.name, third.tool.name],
+    overrides: { fetch: wire.fetch, hostTools: [first.tool, third.tool] },
+  });
+  const id = await app.create(REAL_MODEL);
+  const answer = say(app, id, await app.connect(id), 'Run all three tools.');
+  try {
+    await waitFor(() => first.run.mock.calls.length === 1, 'the held first tool to start');
+    await waitFor(
+      () => third.run.mock.calls.length === 1,
+      'the third tool to start before release',
+    );
+  } finally {
+    releaseFirst.resolve({ ok: true, text: 'First tool finished.', details: {} });
+    await answer;
+  }
+  expect(toolReply(wire.calls[1], 'call_memory')).toStartWith('Shown to the person as a card');
+});
+
+test('unparseable memory_write calls count toward the cap and have no repeat identity', async () => {
+  const name = 'memory_write';
+  const calls = [
+    {
+      name,
+      id: 'call_malformed_1',
+      rawArgs: `{"changes":[{"kind":"add","text":"${BISCUIT}"}],"reason":`,
+    },
+    {
+      name,
+      id: 'call_malformed_2',
+      rawArgs: JSON.stringify([{ kind: 'forget', memoryId: 'm_Biscuit' }]),
+    },
+    { name, id: 'call_empty_object', args: {} },
+    { name, id: 'call_malformed_3', rawArgs: `"${BISCUIT}"` },
+    { name, id: 'call_valid_capped', args: addMemory(BISCUIT) },
+  ];
+  const wire = modelWire((_body, count) => {
+    const tool = calls[count - 1];
+    return tool ? modelReply('', { tool }) : modelReply('Finished the turn.');
+  });
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  const id = await app.create(REAL_MODEL);
+  await say(app, id, await app.connect(id), 'Try several tool calls.');
+  const outcome = wire.calls[calls.length];
+  const schemaError = '<harness>\n[error] changes: expected an array.\n</harness>';
+  expect(calls.map(({ id: callId }) => toolReply(outcome, callId))).toEqual([
+    schemaError,
+    schemaError,
+    schemaError,
+    schemaError,
+    capMessage,
+  ]);
+  const piResults = piEntries(app.piPath(id)).filter(({ record }) =>
+    record.includes('pi.tool-result'),
+  );
+  expect(piResults).toHaveLength(calls.length);
+  expect(JSON.stringify(piResults)).not.toContain('Biscuit');
+  expect(rows(app, 'SELECT * FROM memory_tool_results')).toEqual([]);
+  expect(app.logs.join('\n')).not.toContain('Biscuit');
+});
+
+test('memory_write accepts an ID-only correction after an unknown memory refusal', async () => {
+  const wire = modelWire((_body, count) =>
+    count <= 2
+      ? modelReply('', {
+          tool: {
+            name: 'memory_write',
+            id: `call_correction_${count}`,
+            args: {
+              changes: [
+                { kind: 'change', memoryId: count === 1 ? 'm_missing' : known.id, text: BISCUIT },
+              ],
+            },
+          },
+        })
+      : modelReply('Finished the turn.'),
+  );
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  await app.settings({ memory: { askFirst: false } });
+  const known = await app.add('My cat is called Crumpet.');
+  const id = await app.create(REAL_MODEL);
+  await say(app, id, await app.connect(id), 'Correct the stored name.');
+  expect(toolReply(wire.calls[2], 'call_correction_1')).toBe('Unknown memory');
+  expect(toolReply(wire.calls[2], 'call_correction_2')).toStartWith(`Saved as ${known.id}.`);
+  expect((await app.view()).items).toMatchObject([{ id: known.id, text: BISCUIT }]);
+});
+
+test('successful memory writes do not fill the failure quota', async () => {
+  const texts = [
+    'Keeps a bicycle in the shed.',
+    'Prefers to answer email in the morning.',
+    'Takes the train to the studio.',
+    'Keeps gardening notes in a small notebook.',
+    'Uses a ceramic mug for tea.',
+  ];
+  const wire = modelWire((_body, count) => {
+    const text = texts[count - 1];
+    return text
+      ? modelReply('', {
+          tool: { name: 'memory_write', id: `call_success_${count}`, args: addMemory(text) },
+        })
+      : modelReply('Finished the turn.');
+  });
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  await app.settings({ memory: { askFirst: false } });
+  const id = await app.create(REAL_MODEL);
+  await say(app, id, await app.connect(id), 'Save these five details.');
+  expect((await app.view()).items.map(({ text }) => text).sort()).toEqual(texts.toSorted());
+  expect(toolReply(wire.calls[5], 'call_success_5')).toStartWith('Saved as ');
+});
+
+test('Pi ending a reply clears the recorded memory failures before any later call', async () => {
+  const guard = memoryTool.createMemoryWriteGuard();
+  const afterFailure = spyOn(guard, 'afterFailure');
+  const endRun = spyOn(guard, 'endRun');
+  const factory = spyOn(memoryTool, 'createMemoryWriteGuard').mockReturnValue(guard);
+  const args = { changes: [{ kind: 'change', text: BISCUIT }] };
+  const wire = modelWire((_body, count) => {
+    if (count === 1) return modelReply('', { tool: { name: 'memory_write', args } });
+    const first = afterFailure.mock.calls[0]?.[0];
+    expect(first).toBeDefined();
+    expect(guard.beforeCall(first, args)).toBe(repeatMessage);
+    return modelReply('Finished the turn.');
+  });
+  try {
+    const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+    const id = await app.create(REAL_MODEL);
+    await say(app, id, await app.connect(id), 'Try writing a memory.');
+    expect(afterFailure).toHaveBeenCalledTimes(1);
+    const first = afterFailure.mock.calls[0]?.[0];
+    expect(first).toBeDefined();
+    expect(endRun).toHaveBeenCalledWith(first);
+    // Probe the same run key so a lazy reset on a newer key can't hide retained state.
+    expect(guard.beforeCall(first, args)).toBeUndefined();
+  } finally {
+    factory.mockRestore();
+  }
+});
+
+test('memory_write starts a fresh failure counter for a back-to-back queued reply', async () => {
+  const firstReplyDone = Promise.withResolvers<Response>();
+  const firstReplyWaiting = Promise.withResolvers<undefined>();
+  const args = { changes: [{ kind: 'change', text: BISCUIT }] };
+  const wire = modelWire((_body, count) => {
+    if (count <= 4)
+      return modelReply('', {
+        tool: { id: `call_queued_first_${count}`, name: 'memory_write', args },
+      });
+    if (count === 5) {
+      firstReplyWaiting.resolve(undefined);
+      return firstReplyDone.promise;
+    }
+    if (count === 6)
+      return modelReply('', { tool: { name: 'memory_write', id: 'call_queued_second', args } });
+    return modelReply('Finished the second reply.');
+  });
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  const id = await app.create(REAL_MODEL);
+  const events = await app.connect(id);
+  await app.send(id, 'Start the first reply.');
+  await firstReplyWaiting.promise;
+  const before = events.events.length;
+  try {
+    const queuedId = await app.send(id, 'Queue a second reply.');
+    await events.until(
+      (event) => event.type === 'live' && event.live.running && event.queued.length === 1,
+      2_000,
+    );
+    firstReplyDone.resolve(modelReply('Finished the first reply.'));
+    await answerAfter(events, queuedId, before);
+  } finally {
+    firstReplyDone.resolve(modelReply('Finished the first reply.'));
+  }
+  expect(toolReply(wire.calls[4], 'call_queued_first_4')).toBe(repeatMessage);
+  expect(toolReply(wire.calls[6], 'call_queued_second')).toBe(
+    'changes[0]: a change or forget needs memoryId from the memory list.',
+  );
+  expect(rows(app, 'SELECT tool_call_id FROM memory_tool_results')).toHaveLength(2);
+});
+
+test.each(['own id', 'empty merges'] as const)(
+  'memory_write treats %s as a plain change',
+  async (variant) => {
+    const wire = modelWire((_body, count) =>
+      count === 1
+        ? modelReply('', {
+            tool: {
+              name: 'memory_write',
+              args: {
+                changes: [
+                  {
+                    kind: 'change',
+                    memoryId,
+                    text: BISCUIT,
+                    merges: variant === 'own id' ? [memoryId] : [],
+                  },
+                ],
+              },
+            },
+          })
+        : modelReply('Finished the turn.'),
+    );
+    const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+    await app.settings({ memory: { askFirst: false } });
+    const { id: memoryId } = await app.add('My cat is called Crumpet.');
+    const id = await app.create(REAL_MODEL);
+    await say(app, id, await app.connect(id), 'Update my memory.');
+    expect((await app.view()).items).toMatchObject([{ id: memoryId, text: BISCUIT }]);
+    expect(rows(app, 'SELECT * FROM memory_cards')).toEqual([]);
+    expect(toolReply(wire.calls[1], 'call_fixture')).toBe(
+      `Saved as ${memoryId}. The person sees a note and can undo it.`,
+    );
   },
 );
 
@@ -404,15 +860,68 @@ test('Memory rules use configured limits and the catalog and explain cards and a
     whether something is worth keeping or whether it’s still true, set askFirst and give a short
     reason. The person then decides."
   `);
-  const tool = createMemoryTool(
-    { propose: () => ({ refused: 'memory_off' }) },
-    topics,
-    DEFAULT_MEMORY_LIMITS,
+});
+
+test('the outgoing model request carries a flat memory_write schema and its field guidance', async () => {
+  const wire = modelWire();
+  const app = await startMemoryApp({ useOpenRouter: true, overrides: { fetch: wire.fetch } });
+  const id = await app.create(REAL_MODEL);
+  await say(app, id, await app.connect(id), 'What memory tools are available?');
+  const tool = wire.calls[0]?.tools?.find(
+    ({ function: fn }) => fn.name === 'memory_write',
+  )?.function;
+  const schema = tool?.parameters;
+  expect(tool?.description).toEndWith(
+    'To change a memory, send its memoryId and its full new text.',
   );
-  expect(z.toJSONSchema(tool.parameters)).toMatchObject({
+  expect(JSON.stringify(schema)).not.toMatch(/"(anyOf|oneOf)"/u);
+  expect(schema).toMatchObject({
+    type: 'object',
+    required: ['changes'],
     properties: {
       changes: {
-        items: { properties: { topics: { items: { enum: topics.map(({ id }) => id) } } } },
+        items: {
+          type: 'object',
+          required: ['kind'],
+          properties: {
+            kind: {
+              description:
+                'add: a new memory. change: new wording for an existing memory. forget: remove one.',
+            },
+            text: {
+              description:
+                'Required for add and change: the full wording of the memory, one short sentence. Leave out for forget.',
+            },
+            memoryId: {
+              description:
+                "Required for change and forget: the memory's id from the list, like m_12.",
+            },
+            topics: {
+              description:
+                'Choose 1–3 topics for an add. Omit on a change to keep the current topics.',
+              items: {
+                enum: [
+                  'personal',
+                  'family',
+                  'work',
+                  'home',
+                  'health',
+                  'money',
+                  'interests',
+                  'preferences',
+                ],
+              },
+            },
+            merges: {
+              description:
+                "Only to combine memories: the ids of the OTHER memories folded into this change. Never this memory's own id.",
+            },
+          },
+        },
+      },
+      makesRoomFor: {
+        description:
+          'In a tidy-up, the position (counting from 0) of the item in changes that the other changes make room for, usually the add.',
       },
     },
   });
