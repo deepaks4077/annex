@@ -97,6 +97,7 @@ export const RefusalCode = z.enum([
   'unknown_topic',
   'unknown_memory',
   'no_longer_exists',
+  'no_change',
   'memory_full',
   'still_too_full',
   'too_many_open_cards',

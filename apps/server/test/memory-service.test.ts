@@ -1248,6 +1248,185 @@ test('rule table: a tidy-up creates one card with every applicable reason', () =
   expect(memory.view().items).toHaveLength(2);
 });
 
+test('a full-memory tidy-up keeps only the real add and merge and re-indexes makesRoomFor', () => {
+  using fixture = setup();
+  const { memory, settings, windows } = fixture;
+  settings.askFirst = false;
+  const first = add(memory, 'Walks home on weekday afternoons.', ['health']);
+  const second = add(memory, 'Likes to keep reference books nearby.', ['work', 'interests']);
+  const target = add(memory, 'Stores sketches and diagrams at home.');
+  const merged = add(memory, 'Keeps paper sketches in the cabinet. '.repeat(7));
+  show(memory, 'before');
+  windows.set(DEFAULT, memory.usage().tokens * 20);
+  expect(propose(memory, { changes: [suggestion] }, 'full')).toMatchObject({
+    refused: 'memory_full',
+  });
+  const card = suggest(memory, {
+    changes: [
+      { kind: 'change', memoryId: first.id, text: first.text },
+      {
+        kind: 'change',
+        memoryId: target.id,
+        text: 'Keeps sketches and diagrams at home.',
+        merges: [merged.id],
+      },
+      { kind: 'change', memoryId: second.id, text: second.text, topics: second.topics },
+      suggestion,
+    ],
+    makesRoomFor: 3,
+  });
+  expect(card).toMatchObject({
+    kind: 'tidy-up',
+    makesRoomFor: 'i_3',
+    sensitive: false,
+    items: [
+      { kind: 'change', itemId: 'i_1', memoryId: target.id, mergedFrom: [merged.id] },
+      { kind: 'forget', itemId: 'i_2', memoryId: merged.id },
+      { kind: 'add', itemId: 'i_3', text: suggestion.text },
+    ],
+  });
+  expect(memory.decide(FIRST, card.id, { revision: card.revision, accept: true })).toMatchObject({
+    ok: true,
+  });
+  expect(memory.view().items).toContainEqual(first);
+  expect(memory.view().items).toContainEqual(second);
+  expect(memory.usage().tokens).toBeLessThanOrEqual(memory.usage().limitTokens);
+});
+
+test('a single no-op returns a stored text-free refusal that survives restart', () => {
+  using temp = tempDatabase();
+  const refusal = { refused: 'no_change' } as const;
+  let item: MemoryItem;
+  {
+    using first = setup({ path: temp.path });
+    const { memory } = first;
+    item = add(memory, 'Keeps a travel journal for long trips.');
+    show(memory, 'before');
+    const before = memory.view();
+    expect(
+      propose(memory, {
+        changes: [{ kind: 'change', memoryId: item.id, text: item.text }],
+      }),
+    ).toEqual(refusal);
+    expect(first.db.query('SELECT result FROM memory_tool_results').all()).toEqual([
+      { result: JSON.stringify(refusal) },
+    ]);
+    expect(memory.view()).toEqual(before);
+    expect(memory.conversationState(FIRST)).toEqual({ cards: [], lines: [] });
+  }
+  using second = setup({ path: temp.path });
+  second.settings.enabled = false;
+  expect(propose(second.memory, { changes: [] })).toEqual(refusal);
+  expect(second.memory.view().items).toEqual([item]);
+  expect(second.memory.conversationState(FIRST)).toEqual({ cards: [], lines: [] });
+});
+
+test('a merge keeps its change and forget even when the surviving text is identical', () => {
+  using fixture = setup();
+  const { memory, settings } = fixture;
+  settings.askFirst = false;
+  const target = add(memory, 'Stores sketches and diagrams at home.');
+  const merged = add(memory, 'Stores sketches in the hall.');
+  show(memory, 'before');
+  const card = suggest(memory, {
+    changes: [{ kind: 'change', memoryId: target.id, text: target.text, merges: [merged.id] }],
+  });
+  expect(card).toMatchObject({
+    kind: 'tidy-up',
+    items: [
+      { kind: 'change', memoryId: target.id, text: target.text, mergedFrom: [merged.id] },
+      { kind: 'forget', memoryId: merged.id },
+    ],
+  });
+});
+
+test('a topic-only change is kept when it changes the primary topic', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const item = add(memory, 'Keeps reference books nearby.', ['work', 'interests']);
+  show(memory, 'before');
+  const card = suggest(memory, {
+    changes: [
+      { kind: 'change', memoryId: item.id, text: item.text, topics: ['interests', 'work'] },
+    ],
+  });
+  expect(card).toMatchObject({
+    kind: 'single',
+    items: [{ kind: 'change', memoryId: item.id, text: item.text, topics: ['interests', 'work'] }],
+  });
+});
+
+test('a tidy-up loses makesRoomFor when its target is dropped', () => {
+  using fixture = setup();
+  const { memory } = fixture;
+  const unchanged = add(memory, 'Keeps reference books nearby.');
+  const forgotten = add(memory, 'Stores sketches in the hall.');
+  show(memory, 'before');
+  const card = suggest(memory, {
+    changes: [
+      suggestion,
+      { kind: 'change', memoryId: unchanged.id, text: unchanged.text },
+      { kind: 'forget', memoryId: forgotten.id },
+    ],
+    makesRoomFor: 1,
+  });
+  expect(card).not.toHaveProperty('makesRoomFor');
+  expect(card).toMatchObject({
+    kind: 'tidy-up',
+    items: [
+      { kind: 'add', itemId: 'i_1' },
+      { kind: 'forget', itemId: 'i_2', memoryId: forgotten.id },
+    ],
+  });
+});
+
+test.each(['add', 'change', 'forget'] as const)(
+  'a tidy-up reduced to one %s follows the ordinary automatic-save rule',
+  (kind) => {
+    using fixture = setup();
+    const { memory, settings } = fixture;
+    settings.askFirst = false;
+    const unchanged = add(memory, 'Keeps reference books nearby.', ['health']);
+    const target = add(memory, 'Stores sketches in the hall.');
+    show(memory, 'before');
+    const operations: Record<typeof kind, MemoryWriteInput['changes'][number]> = {
+      add: suggestion,
+      change: { kind: 'change', memoryId: target.id, text: 'Stores sketches in the hallway.' },
+      forget: { kind: 'forget', memoryId: target.id },
+    };
+    const result = propose(memory, {
+      changes: [{ kind: 'change', memoryId: unchanged.id, text: unchanged.text }, operations[kind]],
+      makesRoomFor: 1,
+    });
+    if (!('saved' in result)) throw new Error('Expected an automatic save');
+    if (kind !== 'add') expect(result.saved).toBe(target.id);
+    expect(memory.conversationState(FIRST).cards).toEqual([]);
+    expect(autoLine(memory)).toMatchObject({ action: kind, memoryId: result.saved });
+    expect(memory.view().items).toContainEqual(unchanged);
+  },
+);
+
+test('a tidy-up reduced to one change uses the single-change token limit', () => {
+  using fixture = setup();
+  const { memory, windows } = fixture;
+  const unchanged = add(memory, 'Keeps reference books nearby.');
+  const shortened = add(memory, 'Stores watercolour sketches in the hall. '.repeat(5));
+  show(memory, 'before');
+  const before = memory.usage().tokens;
+  windows.set(DEFAULT, 20 * 20);
+  const result = propose(memory, {
+    changes: [
+      { kind: 'change', memoryId: unchanged.id, text: unchanged.text },
+      { kind: 'change', memoryId: shortened.id, text: 'Stores sketches in the hall.' },
+    ],
+  });
+  expect(result).toMatchObject({ refused: 'memory_full', limit: 20 });
+  if (!('wouldUse' in result)) throw new Error('Expected projected token usage');
+  expect(result.wouldUse).toBeLessThan(before);
+  expect(result.wouldUse).toBeGreaterThan(result.limit);
+  expect(memory.conversationState(FIRST).cards).toEqual([]);
+});
+
 test('rule table: Ask before saving creates a card for each single operation', () => {
   using fixture = setup();
   const { memory } = fixture;
@@ -2057,6 +2236,14 @@ test('a real memory ID is unknown to a conversation that has never seen it', () 
   const before = memory.view();
   expect(
     propose(memory, { changes: [{ kind: 'forget', memoryId: item.id }] }, 'unknown', SECOND),
+  ).toEqual({ refused: 'unknown_memory' });
+  expect(
+    propose(
+      memory,
+      { changes: [{ kind: 'change', memoryId: item.id, text: item.text }] },
+      'unknown-unchanged',
+      SECOND,
+    ),
   ).toEqual({ refused: 'unknown_memory' });
   expect(memory.conversationState(SECOND)).toEqual({ cards: [], lines: [] });
   expect(memory.view()).toEqual(before);

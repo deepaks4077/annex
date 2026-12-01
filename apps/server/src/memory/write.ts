@@ -103,21 +103,32 @@ export function expandWrite(
   const parsed = writeInput.safeParse(raw);
   if (!parsed.success || !parsed.data.changes.length) return badInput;
   const { changes, reason, makesRoomFor, askFirst } = parsed.data;
-  const tidy = changes.length > 1 || changes.some((item) => item.merges !== undefined);
-  if (makesRoomFor !== undefined && (!tidy || makesRoomFor >= changes.length)) return badInput;
-  const expandedCount = changes.reduce((n, item) => n + 1 + (item.merges?.length ?? 0), 0);
-  if (expandedCount > MAX_CARD_ITEMS) return { refused: 'card_too_large' };
-
   const expanded: typeof changes = [];
-  let roomItem: string | undefined;
-  for (const [index, item] of changes.entries()) {
-    if (index === makesRoomFor) roomItem = cardItemId(expanded.length);
+  for (const item of changes) {
     expanded.push(item);
     for (const id of item.merges ?? []) expanded.push({ kind: 'forget', memoryId: id });
   }
+  const roomTarget = makesRoomFor === undefined ? undefined : changes[makesRoomFor];
+  if (makesRoomFor !== undefined && (!roomTarget || expanded.length === 1)) return badInput;
+
+  const remaining = expanded.filter((item) => {
+    if (item.kind !== 'change' || item.merges !== undefined || !Object.hasOwn(known, item.memoryId))
+      return true;
+    const current = memories.get(item.memoryId);
+    if (!current || item.text.trim() !== current.text) return true;
+    return (
+      item.topics !== undefined &&
+      (item.topics.length !== current.topics.length ||
+        item.topics.some((topic, index) => topic !== current.topics[index]))
+    );
+  });
+  if (!remaining.length) return { refused: 'no_change' };
+  if (remaining.length > MAX_CARD_ITEMS) return { refused: 'card_too_large' };
+  const tidy = remaining.length > 1;
+  const roomIndex = roomTarget === undefined ? -1 : remaining.indexOf(roomTarget);
 
   const targets = new Set<string>();
-  for (const { memoryId } of expanded) {
+  for (const { memoryId } of remaining) {
     if (memoryId === undefined) continue;
     if (targets.has(memoryId)) return badInput;
     targets.add(memoryId);
@@ -131,7 +142,7 @@ export function expandWrite(
   const items: MemoryCardItem[] = [];
   const inheritedTopics = new Set<string>();
   let stale = false;
-  for (const [position, item] of expanded.entries()) {
+  for (const [position, item] of remaining.entries()) {
     const itemId = cardItemId(position);
     if (item.kind === 'add') {
       const content = validate(item.text, item.topics);
@@ -159,7 +170,7 @@ export function expandWrite(
   return {
     items,
     inheritedTopics,
-    makesRoomFor: roomItem,
+    makesRoomFor: tidy && roomIndex >= 0 ? cardItemId(roomIndex) : undefined,
     askFirst: askFirst === true,
     reason,
     tidy,

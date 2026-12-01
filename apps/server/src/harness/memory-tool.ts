@@ -53,6 +53,7 @@ export function createMemoryTool(
     unknown_topic: unknownTopic,
     unknown_memory: 'Unknown memory',
     no_longer_exists: 'No longer exists',
+    no_change: 'Nothing to change: those memories already say that.',
     too_many_open_cards: 'Too many open memory cards',
     card_too_large: 'Memory card is too large',
     bad_input: INVALID_MEMORY_ARGUMENTS,
