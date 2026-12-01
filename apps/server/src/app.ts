@@ -14,7 +14,7 @@ import { migrateSnapshot } from './files/shared-snapshot.ts';
 import type { ZipConverter } from './files/shared-download.ts';
 import { tarToZip } from './files/zip/index.ts';
 import { realSharePath, resolveSharePolicy } from './runtime/share-paths.ts';
-import type { AppSettings } from '@alexagent/protocol';
+import { DEFAULT_MEMORY_LIMITS, type AppSettings } from '@alexagent/protocol';
 import { Budget, migrateBudget } from './conversations/budget.ts';
 import {
   addOpenRouter,
@@ -22,8 +22,10 @@ import {
   type InstructionsInput,
   createScriptedModels,
   HarnessPool,
+  memoryExtraReserve,
 } from './harness/index.ts';
 import { LaunchAuth } from './http/auth.ts';
+import { tokenLimit } from './memory/blocks.ts';
 import { migrateMemory } from './memory/migrate.ts';
 import { createMemoryService } from './memory/service.ts';
 import {
@@ -292,9 +294,10 @@ export async function createAlexAgent(
   const now = overrides.now;
   const clock = now ? () => now().getTime() : undefined;
   const memoryNow = now ?? (() => new Date());
+  const memoryLimits = 'memoryLimits' in config ? config.memoryLimits : DEFAULT_MEMORY_LIMITS;
   const memory = createMemoryService({
     db,
-    limits: 'memoryLimits' in config ? config.memoryLimits : undefined,
+    limits: memoryLimits,
     settings: () => ({
       enabled: userSettings.get<boolean>('user.memoryEnabled') ?? true,
       askFirst: userSettings.get<boolean>('user.memoryAskFirst') ?? true,
@@ -366,6 +369,13 @@ export async function createAlexAgent(
     idleCloseMs: config.idleCloseMs,
     retryBaseDelayMs: config.retryBaseDelayMs,
     compactionRoomCap: config.compactionRoomCap,
+    compactionExtraReserve: ({ provider, id }) => {
+      const contextWindow = models.getModel(provider, id)?.contextWindow;
+      if (!contextWindow) return 0;
+      const total = tokenLimit(memoryLimits, registry.contextWindow(`${provider}/${id}`));
+      return memoryExtraReserve(total, contextWindow, config.compactionRoomCap);
+    },
+    memory,
     onReport: ({ kind }) => log('harness report', { kind }),
     instructionsOf: (id) => renderInstructions(instructionsInputOf(id)),
     sharesFor: (id, requestId) => shares.messageShares(id, requestId),
