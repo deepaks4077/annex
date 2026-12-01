@@ -313,6 +313,10 @@ function CanAndCant({ view, ctl }: StepProps) {
               Run programs in <b>its own computer</b>
             </li>
             <li>Search the web, if you turn it on</li>
+            <li>
+              Alex can suggest things to remember about you. You approve each one, and can turn this
+              off in Settings.
+            </li>
           </ul>
         </div>
         <div className="su-card">

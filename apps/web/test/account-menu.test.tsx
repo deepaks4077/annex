@@ -331,6 +331,13 @@ test('privacy explains local data, private hosts, conditional search and no tele
   expect(html).not.toMatch(/sign[ -]?out|log[ -]?out/i);
 });
 
+test('Privacy includes the approved wording for memory and custom instructions', () => {
+  const html = render(<PrivacyScreen onDone={noop} />).replaceAll('&#x27;', "'");
+  expect(html).toContain(
+    "Your custom instructions and your memories (the ones you approve, add yourself, or let Alex save on its own) are stored on this Mac and sent to the AI service with your messages. Alex's web searches use words Alex writes; it's told to keep private details out of them. Forgetting a memory erases it from your memory list and from new conversations. A conversation keeps what you and Alex said in it, including memories Alex suggested or mentioned there, until you delete it. Your Mac's own backups, such as Time Machine, may keep older copies.",
+  );
+});
+
 test('mask and initials helpers handle missing keys, long secrets, whitespace and Unicode', () => {
   expect(maskedKey()).toBe('');
   expect(maskedKey('')).toBe('');

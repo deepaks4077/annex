@@ -1,4 +1,13 @@
-import { createContext, useContext, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   AssistantRuntimeProvider,
   AttachmentPrimitive,
@@ -16,7 +25,9 @@ import {
 import {
   MAX_MESSAGE_LENGTH,
   MAX_MESSAGE_SHARES,
+  type AppSettings,
   type MacEntry,
+  type MemoryLine,
   type SendMessageRequest,
 } from '@alexagent/protocol';
 import {
@@ -24,10 +35,14 @@ import {
   type ConversationState,
   type TimelineEntry,
 } from '../../state/conversation-state.ts';
+import { conversationStore, settingsStore } from '../../state/stores.ts';
 import { Markdown } from '../../shared/Markdown.tsx';
 import { STARTER_IDEAS } from '../../setup/flow.ts';
 import { NO_PROVIDER_TEXT } from '../../setup/Banners.tsx';
 import { ApprovalCard } from './ApprovalCard.tsx';
+import { AutomaticMemoryLine } from './AutomaticMemoryLine.tsx';
+import { MemoryCard, type CardDrafts } from './MemoryCard.tsx';
+import { useMemory, type MemoryPageState } from './use-memory.ts';
 import { ActivityLine } from './ActivityLine.tsx';
 import { SHARE_LABEL, ShareDialog } from './ShareDialog.tsx';
 import { Icon, type IconName } from './Icon.tsx';
@@ -55,6 +70,8 @@ type Props = {
   agentName: string;
   modelName: string;
   status: string;
+  settings: AppSettings | undefined;
+  onOpenMemory: () => void;
   /** An approval is waiting: the status line turns ember. */
   waiting?: boolean;
   /** No AI service is set up yet (AM-6): nothing can be sent. */
@@ -62,6 +79,14 @@ type Props = {
 };
 const SendActions = createContext<Pick<Props, 'retry' | 'discard'>>({ retry() {}, discard() {} });
 const Presentation = createContext({ agentName: 'Alex', modelName: '' });
+const MemoryPresentation = createContext<{
+  available: boolean;
+  enabled: boolean;
+  catalog: MemoryPageState;
+  drafts: CardDrafts;
+  onOpenMemory: () => void;
+  refreshSnapshot: (line: MemoryLine) => void;
+} | null>(null);
 
 export function StudioThread({
   state,
@@ -74,6 +99,8 @@ export function StudioThread({
   agentName,
   modelName,
   status,
+  settings,
+  onOpenMemory,
   waiting = false,
   noProvider,
 }: Props) {
@@ -81,6 +108,15 @@ export function StudioThread({
   const sendingShares = useRef(false);
   const [shareStatus, setShareStatus] = useState<'sending' | 'starting' | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [drafts] = useState<CardDrafts>(() => new Map());
+  const hasOpenCard = state.memoryCards.some(({ status }) => status === 'open');
+  const catalog = useMemory(hasOpenCard, undefined, settings);
+  useEffect(() => {
+    if (!hasOpenCard) return;
+    const refresh = () => void settingsStore.refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [hasOpenCard]);
   const grouped = useMemo(() => {
     const groups = groupActivity(entries);
     return groups.map((entry, index) =>
@@ -158,7 +194,21 @@ export function StudioThread({
                     send={send}
                   />
                 )}
-                <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
+                <MemoryPresentation.Provider
+                  value={{
+                    available: state.connection === 'live' && !state.memoryUnavailable,
+                    enabled: settings?.memory.enabled ?? catalog.view?.enabled ?? true,
+                    catalog,
+                    drafts,
+                    onOpenMemory,
+                    refreshSnapshot: (line) => {
+                      if (state.conversation)
+                        conversationStore(state.conversation.id).refreshSnapshot(line);
+                    },
+                  }}
+                >
+                  <ThreadPrimitive.Messages>{() => <StudioMessage />}</ThreadPrimitive.Messages>
+                </MemoryPresentation.Provider>
                 {state.live.summarizing && (
                   <div className="st-note st-summarizing" role="status">
                     {state.live.summarizing.waiting
@@ -246,6 +296,32 @@ function StudioMessage() {
     (s) => s.message.role === 'user' && s.message.attachments.length > 0,
   );
   const { retry, discard } = useContext(SendActions);
+  const memory = useContext(MemoryPresentation);
+  if (memory && entry?.kind === 'memoryCard') {
+    const store = conversationStore(entry.card.conversationId);
+    return (
+      <MessagePrimitive.Root className="st-tool-message">
+        <MemoryCard
+          {...memory}
+          card={entry.card}
+          isCurrentCard={() => store.isCurrentMemoryCard(entry.card)}
+          onCard={(card, previous) => store.receiveMemoryCard(card, previous)}
+        />
+      </MessagePrimitive.Root>
+    );
+  }
+  if (memory && entry?.kind === 'memoryAuto') {
+    return (
+      <MessagePrimitive.Root className="st-tool-message">
+        <AutomaticMemoryLine
+          line={entry.line}
+          available={memory.available}
+          onOpenMemory={memory.onOpenMemory}
+          onRefresh={() => memory.refreshSnapshot(entry.line)}
+        />
+      </MessagePrimitive.Root>
+    );
+  }
   const tool =
     entry?.kind === 'step' ||
     entry?.kind === 'activity' ||

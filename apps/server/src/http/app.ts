@@ -35,7 +35,7 @@ import { Conflict, NotFound, type ConversationService } from '../conversations/s
 import { SharedDownloadFailed } from '../files/shared-download.ts';
 import type { SharedFiles } from '../files/shared-files.ts';
 import type { SandboxFeed } from '../conversations/sandbox-feed.ts';
-import { ConversationBroken, type HarnessPool } from '../harness/index.ts';
+import { ConversationBroken, type HarnessPool, type ProjectedView } from '../harness/index.ts';
 import type { MemoryPersonApi } from '../memory/types.ts';
 import { redactedJson } from '../runtime/log.ts';
 import { MacPermissionDenied, MacPrivateFolder, type MacFiles } from '../runtime/mac-files.ts';
@@ -143,9 +143,14 @@ export function createHttpApp(deps: HttpDeps): Hono {
     }
     const stream =
       url.pathname === '/api/events' || /^\/api\/conversations\/[^/]+\/events$/.test(url.pathname);
-    // Static assets and SSE reconnects must not keep an unattended tab signed in.
+    const memoryRecovery =
+      c.req.method === 'GET' &&
+      url.searchParams.get('includeLines') === '1' &&
+      /^\/api\/conversations\/[^/]+\/memory-cards$/.test(url.pathname);
+    // Background reads must not keep an unattended tab signed in.
     const counted =
       !stream &&
+      !memoryRecovery &&
       (url.pathname.startsWith('/api/') ||
         (c.req.method === 'GET' && !url.pathname.startsWith('/assets/')));
     c.header('Cache-Control', 'no-store');
@@ -300,7 +305,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
 
   // ----- live updates -----
 
-  // A memory error can include private text. Keep the stream open with empty memory state.
+  // A memory error can include private text. Record only the fixed code.
   function readMemory<T>(read: () => T): T | undefined {
     try {
       return read();
@@ -392,42 +397,58 @@ export function createHttpApp(deps: HttpDeps): Hono {
       const unsubSandbox = sandbox.subscribe(id, (view) => {
         if (snapshotSent) emit({ type: 'sandbox', sandbox: view });
       });
-      const unsubMemory = readMemory<() => void>(() =>
-        memory.subscribe(id, (event) => {
-          if (!snapshotSent || !unsubMemory) return;
-          if ('card' in event) emit({ type: 'memory.card', card: event.card });
-          else emit({ type: 'memory.line', line: event.line });
-        }),
-      );
+      const subscribeMemory = () =>
+        readMemory<() => void>(() =>
+          memory.subscribe(id, (event) => {
+            if (!snapshotSent || !unsubMemory) return;
+            if ('card' in event) {
+              if (event.card.conversationId === id) emit({ type: 'memory.card', card: event.card });
+            } else emit({ type: 'memory.line', line: event.line });
+          }),
+        );
+      let unsubMemory = subscribeMemory();
+      let memoryRetry: ReturnType<typeof setTimeout> | undefined;
+      let latestView: ProjectedView | undefined;
+      function sendSnapshot(view: ProjectedView) {
+        const memoryState = unsubMemory
+          ? readMemory(() => memory.conversationState(id))
+          : undefined;
+        emit({
+          type: 'snapshot',
+          protocolVersion: PROTOCOL_VERSION,
+          conversation: service.get(id),
+          items: view.items,
+          hasEarlier: view.hasEarlier,
+          live: view.live,
+          queued: view.queued,
+          pendingApprovals: approvals.list(id, 'pending'),
+          sandbox: sandbox.view(id),
+          memoryCards: memoryState?.cards.filter((card) => card.conversationId === id) ?? [],
+          memoryLines: memoryState?.lines ?? [],
+          ...(memoryState ? {} : { memoryUnavailable: true }),
+        });
+      }
+      function retryMemorySubscription(delay: number) {
+        memoryRetry = setTimeout(() => {
+          unsubMemory = subscribeMemory();
+          if (!unsubMemory) retryMemorySubscription(Math.min(delay * 2, 10_000));
+          // A new subscription may have missed changes after the browser's recovery read.
+          else if (latestView) sendSnapshot(latestView);
+        }, delay);
+      }
       let lease: Awaited<ReturnType<HarnessPool['lease']>> | undefined;
       let stopWatch: (() => Promise<void>) | undefined;
       try {
         lease = await pool.lease(id);
         const sent = new Set<string>();
         let lastLive = '';
-        let first = true;
         stopWatch = await lease.harness.watch((view) => {
+          latestView = view;
           const liveKey = JSON.stringify([view.live, view.queued]);
-          if (first) {
-            first = false;
+          if (!snapshotSent) {
             for (const item of view.items) sent.add(item.id);
             lastLive = liveKey;
-            const memoryState = unsubMemory
-              ? readMemory(() => memory.conversationState(id))
-              : undefined;
-            emit({
-              type: 'snapshot',
-              protocolVersion: PROTOCOL_VERSION,
-              conversation: service.get(id),
-              items: view.items,
-              hasEarlier: view.hasEarlier,
-              live: view.live,
-              queued: view.queued,
-              pendingApprovals: approvals.list(id, 'pending'),
-              sandbox: sandbox.view(id),
-              memoryCards: memoryState?.cards ?? [],
-              memoryLines: memoryState?.lines ?? [],
-            });
+            sendSnapshot(view);
             snapshotSent = true;
             return;
           }
@@ -441,6 +462,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
             emit({ type: 'live', live: view.live, queued: view.queued });
           }
         });
+        if (!unsubMemory) retryMemorySubscription(500);
         await closed;
       } catch (error) {
         if (!(error instanceof ConversationBroken)) throw error;
@@ -448,6 +470,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
         close();
       } finally {
         snapshotSent = false;
+        clearTimeout(memoryRetry);
         unsubDeleted();
         unsubList();
         unsubApprovals();

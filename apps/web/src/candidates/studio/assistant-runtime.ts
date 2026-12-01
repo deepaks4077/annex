@@ -8,6 +8,14 @@ export type RuntimeEntry = TimelineEntry | (ActivityEntry & { answerRunning?: bo
 /** A projection only: the existing SSE store owns IDs, pending sends, commits and tool execution. */
 export function convertEntry(entry: RuntimeEntry): ThreadMessageLike {
   const base = { id: entry.key, metadata: { custom: { entry } } };
+  if (entry.kind === 'memoryCard' || entry.kind === 'memoryAuto') {
+    return {
+      ...base,
+      role: 'assistant',
+      content: [],
+      status: { type: 'complete', reason: 'stop' },
+    };
+  }
   if (entry.kind === 'memory') {
     const { added, changed, forgotten } = entry.line;
     const counts = [

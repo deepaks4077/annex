@@ -55,6 +55,9 @@ describe('the screens, in order', () => {
     expect(html).toContain('What Alex can and can&#x27;t do');
     expect(html).toContain('Step 2 of 7');
     expect(html).toContain('Change the original files in folders you share');
+    expect(html).toContain(
+      'Alex can suggest things to remember about you. You approve each one, and can turn this off in Settings.',
+    );
     expect(html).toContain('Alex can make mistakes');
     expect(buttons(html)).toEqual(['Back', 'I understand']);
   });

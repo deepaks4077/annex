@@ -9,6 +9,7 @@ import {
   type ConversationEvent,
   type ConversationSummary,
   type LiveState,
+  type MemoryCard,
   type MemoryLine,
   type Message,
   type MessageShare,
@@ -44,13 +45,21 @@ export type ConversationState = {
   approvals: Approval[];
   /** The conversation's sandbox, or null before its first step. */
   sandbox: SandboxView | null;
-  memoryLines: ChangedMemoryLine[];
+  memoryCards: MemoryCard[];
+  memoryLines: MemoryLine[];
+  memoryUnavailable: boolean;
+  /** Open cards from the snapshot can show before their tool anchors are loaded. */
+  snapshotCardIds: ReadonlySet<string>;
 };
 
 export type ChangedMemoryLine = Extract<MemoryLine, { kind: 'changed' }>;
 
 function hasCounts(line: MemoryLine): line is ChangedMemoryLine {
   return line.kind === 'changed' && line.added + line.changed + line.forgotten > 0;
+}
+
+export function isMemoryStep(step: Step): boolean {
+  return step.tool === 'memory_write';
 }
 
 export const initialState: ConversationState = {
@@ -63,11 +72,16 @@ export const initialState: ConversationState = {
   pending: [],
   approvals: [],
   sandbox: null,
+  memoryCards: [],
   memoryLines: [],
+  memoryUnavailable: false,
+  snapshotCardIds: new Set(),
 };
 
 export type Action =
   | { type: 'event'; event: ConversationEvent }
+  | { type: 'memory-card-read'; card: MemoryCard; previous: MemoryCard }
+  | { type: 'memory-catch-up'; memory?: { cards: MemoryCard[]; lines: MemoryLine[] } }
   | { type: 'connection'; connection: Connection }
   | { type: 'send'; pending: PendingSend }
   | { type: 'send-accepted'; requestId: string }
@@ -121,7 +135,33 @@ export function reduce(state: ConversationState, action: Action): ConversationSt
       return { ...state, pending: state.pending.filter((p) => p.requestId !== action.requestId) };
     case 'event':
       return applyEvent(state, action.event);
+    case 'memory-catch-up':
+      return action.memory
+        ? { ...state, ...memoryState(action.memory.cards, action.memory.lines) }
+        : { ...state, memoryUnavailable: true };
+    case 'memory-card-read': {
+      const { card, previous } = action;
+      if (
+        card.id !== previous.id ||
+        card.revision < previous.revision ||
+        !state.memoryCards.includes(previous)
+      )
+        return state;
+      return {
+        ...state,
+        memoryCards: state.memoryCards.map((current) => (current === previous ? card : current)),
+      };
+    }
   }
+}
+
+function memoryState(cards: MemoryCard[], lines: MemoryLine[]) {
+  return {
+    memoryUnavailable: false,
+    memoryCards: cards,
+    memoryLines: lines,
+    snapshotCardIds: new Set(cards.map(({ id }) => id)),
+  };
 }
 
 function applyEvent(state: ConversationState, event: ConversationEvent): ConversationState {
@@ -139,7 +179,9 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
         pending: prune(state.pending, event.items, event.queued),
         approvals: event.pendingApprovals,
         sandbox: event.sandbox,
-        memoryLines: event.memoryLines.filter(hasCounts),
+        ...(event.memoryUnavailable
+          ? { memoryUnavailable: true }
+          : memoryState(event.memoryCards, event.memoryLines)),
       };
     case 'item': {
       if (state.items.some((i) => i.id === event.item.id)) return state;
@@ -165,13 +207,21 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
     }
     case 'sandbox':
       return { ...state, sandbox: event.sandbox };
-    case 'memory.card':
-      return state;
+    case 'memory.card': {
+      const card = event.card;
+      const current = state.memoryCards.find(({ id }) => id === card.id);
+      if (current && current.revision >= card.revision) return state;
+      return {
+        ...state,
+        memoryCards: current
+          ? state.memoryCards.map((previous) => (previous.id === card.id ? card : previous))
+          : [...state.memoryCards, card],
+      };
+    }
     case 'memory.line': {
       const line = event.line;
-      if (line.kind !== 'changed') return state;
       const others = state.memoryLines.filter((previous) => previous.id !== line.id);
-      return { ...state, memoryLines: hasCounts(line) ? [...others, line] : others };
+      return { ...state, memoryLines: [...others, line] };
     }
     case 'deleted':
       return { ...state, connection: 'deleted' };
@@ -182,6 +232,8 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
 export type TimelineEntry =
   | { kind: 'message'; key: string; message: Message }
   | { kind: 'memory'; key: string; line: ChangedMemoryLine }
+  | { kind: 'memoryCard'; key: string; card: MemoryCard }
+  | { kind: 'memoryAuto'; key: string; line: Extract<MemoryLine, { kind: 'auto' }> }
   | { kind: 'queued'; key: string; text: string; shares?: MessageShare[] }
   | { kind: 'pending'; key: string; pending: PendingSend }
   | { kind: 'live'; key: string; text: string | null }
@@ -191,23 +243,43 @@ export type TimelineEntry =
   | { kind: 'approval'; key: string; approval: Approval };
 
 export function timeline(state: ConversationState): TimelineEntry[] {
-  const memoryByRequest = new Map(state.memoryLines.map((line) => [line.requestId, line]));
+  const memoryByRequest = new Map(
+    state.memoryLines.filter(hasCounts).map((line) => [line.requestId, line]),
+  );
+  const cardsByCall = new Map(state.memoryCards.map((card) => [card.toolCallId, card]));
+  const autoByCall = new Map(
+    state.memoryLines.flatMap((line) => (line.kind === 'auto' ? [[line.toolCallId, line]] : [])),
+  );
   const out: TimelineEntry[] = [];
+  const anchored = new Set<string>();
+  const addCard = (card: MemoryCard) =>
+    out.push({ kind: 'memoryCard', key: `card-${card.id}`, card });
+  const addMemoryAt = (toolCallId: string) => {
+    if (anchored.has(toolCallId)) return;
+    anchored.add(toolCallId);
+    const card = cardsByCall.get(toolCallId);
+    const line = autoByCall.get(toolCallId);
+    if (card) addCard(card);
+    if (line) out.push({ kind: 'memoryAuto', key: `memory-${line.id}`, line });
+  };
   for (const message of state.items) {
     if (message.role === 'user' && message.requestId) {
       const line = memoryByRequest.get(message.requestId);
       if (line) out.push({ kind: 'memory', key: `memory-${line.id}`, line });
     }
-    out.push({ kind: 'message', key: message.id, message });
+    if (message.step && isMemoryStep(message.step)) addMemoryAt(message.step.toolCallId);
+    else out.push({ kind: 'message', key: message.id, message });
   }
   if (state.live.running) {
     // Saved steps can arrive before the live event clears their provisional copies.
     const savedSteps = new Set(state.items.flatMap((m) => (m.step ? [m.step.toolCallId] : [])));
-    for (const step of state.live.steps)
-      if (!savedSteps.has(step.toolCallId))
-        out.push({ kind: 'step', key: `s-${step.toolCallId}`, step });
+    for (const step of state.live.steps) {
+      if (savedSteps.has(step.toolCallId)) continue;
+      if (isMemoryStep(step)) addMemoryAt(step.toolCallId);
+      else out.push({ kind: 'step', key: `s-${step.toolCallId}`, step });
+    }
     // While a step runs there's nothing to say yet, so the "Thinking…" line is left out.
-    if (state.live.text !== null || state.live.steps.length === 0)
+    if (state.live.text !== null || state.live.steps.every(isMemoryStep))
       out.push({ kind: 'live', key: 'live', text: state.live.text });
   }
   for (const a of state.approvals) out.push({ kind: 'approval', key: `a-${a.id}`, approval: a });
@@ -222,6 +294,14 @@ export function timeline(state: ConversationState): TimelineEntry[] {
     if (p.state !== 'failed' && p.waitingForAnswer && state.live.running)
       out.push({ kind: 'queued', key: `p-${p.requestId}`, text: p.content });
     else out.push({ kind: 'pending', key: `p-${p.requestId}`, pending: p });
+  }
+  for (const card of state.memoryCards) {
+    if (
+      card.status === 'open' &&
+      state.snapshotCardIds.has(card.id) &&
+      !anchored.has(card.toolCallId)
+    )
+      addCard(card);
   }
   return out;
 }

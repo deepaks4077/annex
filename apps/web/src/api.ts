@@ -1,13 +1,15 @@
-import type {
-  ApiError,
-  AppSettings,
-  Approval,
-  ConversationSummary,
-  CreateConversationRequest,
-  ModelId,
-  SendMessageRequest,
-  SendMessageResponse,
-  SharedListing,
+import {
+  MemoryCard,
+  MemoryLine,
+  type ApiError,
+  type AppSettings,
+  type Approval,
+  type ConversationSummary,
+  type CreateConversationRequest,
+  type ModelId,
+  type SendMessageRequest,
+  type SendMessageResponse,
+  type SharedListing,
 } from '@alexagent/protocol';
 
 export class ApiFailure extends Error {
@@ -79,6 +81,16 @@ export async function call<T>(
 export const api = {
   /** What this launch offers: models, web search, spending limits. */
   settings: () => call<AppSettings>('GET', '/api/settings'),
+  async conversationMemory(id: string, signal: AbortSignal) {
+    const path = `/api/conversations/${encodeURIComponent(id)}/memory-cards?includeLines=1`;
+    const state = await call<unknown>('GET', path, undefined, { signal });
+    if (!state || typeof state !== 'object' || !('cards' in state) || !('lines' in state))
+      throw new Error('Invalid conversation memory response');
+    return {
+      cards: MemoryCard.array().parse(state.cards),
+      lines: MemoryLine.array().parse(state.lines),
+    };
+  },
   create: (body: CreateConversationRequest = {}) =>
     call<ConversationSummary>('POST', '/api/conversations', body),
   rename: (id: string, title: string) =>

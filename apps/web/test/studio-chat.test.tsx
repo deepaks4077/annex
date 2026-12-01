@@ -32,7 +32,9 @@ import {
   type MacEntry,
   type MacListing,
   type MacSearch,
+  type MemoryCard,
   type MemoryItem,
+  type MemoryLine,
   type SendMessageRequest,
 } from '@alexagent/protocol';
 import {
@@ -138,10 +140,9 @@ async function openChat(
   return c;
 }
 
-test('memory events leave the conversation page and list unchanged', async () => {
+test('memory events wait for their tool anchors and leave conversation attention unchanged', async () => {
   const existing = 'This existing message stays visible.';
   const c = await openChat({ items: [message('assistant', existing)] });
-  const before = win.document.body.textContent;
   await act(async () => {
     server.emitList({ type: 'memory', revision: 1, count: 1 });
     server.emit(c.id, {
@@ -174,7 +175,9 @@ test('memory events leave the conversation page and list unchanged', async () =>
   });
   await settle();
   expect(win.document.body.textContent).toContain(existing);
-  expect(win.document.body.textContent).toBe(before);
+  expect(log()).not.toContain('Memory card example');
+  expect(log()).not.toContain('Memory line example');
+  expect(page()).not.toContain('Needs you');
 });
 
 test('a legacy list snapshot shows the reload prompt in the sidebar', async () => {
@@ -368,6 +371,33 @@ async function press(target: Element, key: string, options: { shiftKey?: boolean
   });
   await settle();
   return event;
+}
+
+// happy-dom dispatches key events without the browser's focus and activation defaults.
+async function tabToNextControl() {
+  const active = document.activeElement ?? document.body;
+  if ((await press(active, 'Tab')).defaultPrevented) return;
+  const controls = document.querySelectorAll<HTMLElement>(
+    'button, input, textarea, a[href], [tabindex]',
+  );
+  const next = [...controls].find(
+    (node) =>
+      (active.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 &&
+      node.tabIndex >= 0 &&
+      !node.matches(':disabled') &&
+      isShown(node),
+  );
+  await act(async () => next?.focus());
+}
+
+async function pressFocusedButton(key: 'Enter' | ' ') {
+  const active = document.activeElement;
+  if (!(active instanceof win.HTMLButtonElement)) throw new Error('Expected a focused button');
+  const button = active as unknown as HTMLButtonElement;
+  const down = await press(button, key);
+  const up = new win.KeyboardEvent('keyup', { key, bubbles: true, cancelable: true });
+  await act(async () => button.dispatchEvent(up as unknown as Event));
+  if (!down.defaultPrevented && (key === 'Enter' || !up.defaultPrevented)) await click(button);
 }
 
 async function click(target: HTMLButtonElement) {
@@ -2220,4 +2250,749 @@ describe('summarizing older messages (harness.md §10.4, CP-1)', () => {
     expect(log()).toContain('Instructions updated: folder Receipts added');
     expect(buttons(/Instructions updated/)).toHaveLength(0);
   });
+});
+
+const memoryAnchor = (id: string, status: 'ok' | 'running' = 'ok') =>
+  step(id, 'memory', { tool: 'memory_write', status });
+
+function cardProposal(conversationId: string, patch: Partial<MemoryCard> = {}): MemoryCard {
+  return {
+    id: 'card-preview',
+    toolCallId: 'tool-memory',
+    conversationId,
+    revision: 1,
+    kind: 'single',
+    webPage: false,
+    sensitive: false,
+    flaggedByAlex: false,
+    status: 'open',
+    items: [
+      { itemId: 'card-item', kind: 'add', text: 'My cat is called Biscuit.', topics: ['home'] },
+    ],
+    ...patch,
+  };
+}
+
+type AutoLine = Extract<MemoryLine, { kind: 'auto' }>;
+const autoSave = (patch: Partial<AutoLine> = {}): AutoLine => ({
+  kind: 'auto',
+  action: 'add',
+  id: 'line-preview',
+  toolCallId: 'tool-auto-memory',
+  memoryId: 'cat-memory',
+  state: 'saved',
+  text: 'Prefers short answers.',
+  undoId: 'undo-memory',
+  undoUntil: new Date(Date.now() + 30_000).toISOString(),
+  ...patch,
+});
+
+const decidePath = (card: MemoryCard) =>
+  '/api/conversations/' + card.conversationId + '/memory-cards/' + card.id + '/decide';
+
+function cardEditor() {
+  const box = win.document.querySelector('[role="group"][aria-label^="Memory,"] textarea');
+  if (!(box instanceof win.HTMLTextAreaElement)) throw new Error('Expected a memory editor');
+  return box as unknown as HTMLTextAreaElement;
+}
+
+test('Memory cards and saves replace the hidden step during streaming and after a stop or model error', async () => {
+  const c = conversation('memory-placement');
+  const proposal = cardProposal(c.id);
+  const line = autoSave();
+  const before = message('assistant', 'Before the memory tool.');
+  const stopped = message('assistant', 'Stopped after saving.', { status: 'stopped' });
+  const failed = message('assistant', 'Failed after saving.', { status: 'error' });
+  await openChat({ items: [before], live: running() }, c);
+  await serverSays(c, { type: 'memory.card', card: proposal });
+  await serverSays(c, { type: 'memory.line', line });
+  expect(log()).not.toContain('Biscuit');
+  expect(log()).not.toContain('Prefers short answers.');
+  await serverSays(c, {
+    type: 'live',
+    queued: [],
+    live: running({
+      steps: [
+        memoryAnchor(proposal.toolCallId, 'running'),
+        memoryAnchor(line.toolCallId, 'running'),
+      ],
+      text: 'Still working.',
+    }),
+  });
+  expectInOrder(
+    before.text,
+    'Biscuit',
+    'Saved to memory: “Prefers short answers.”',
+    'Still working.',
+  );
+  expect(page()).not.toContain('used its computer');
+  expect(page()).not.toContain('working in its computer');
+  expect(page()).not.toContain('Needs you');
+  await serverSays(c, { type: 'item', item: stepMessage(memoryAnchor(proposal.toolCallId)) });
+  await serverSays(c, { type: 'item', item: stepMessage(memoryAnchor(line.toolCallId)) });
+  expect(count('Biscuit')).toBe(1);
+  expect(count('Prefers short answers.')).toBe(1);
+  await serverSays(c, { type: 'item', item: stopped });
+  await serverSays(c, { type: 'live', live: IDLE_LIVE, queued: [] });
+  expectInOrder('Biscuit', 'Prefers short answers.', stopped.text, 'Stopped early');
+  await serverSays(c, { type: 'item', item: failed });
+  expectInOrder('Biscuit', 'Prefers short answers.', failed.text);
+});
+
+test('A snapshot places open cards after newer items, then moves them once when older anchors load', async () => {
+  const c = conversation('memory-old-anchors');
+  const proposal = cardProposal(c.id);
+  const auto = autoSave();
+  const recent = message('assistant', 'A more recent answer.');
+  const older = message('assistant', 'An older answer.');
+  await openChat(
+    { items: [recent], hasEarlier: true, memoryCards: [proposal], memoryLines: [auto] },
+    c,
+  );
+  expectInOrder(recent.text, 'Biscuit');
+  expect(log()).not.toContain('Prefers short answers.');
+  await act(async () =>
+    server.snapshot(c, {
+      items: [
+        older,
+        stepMessage(memoryAnchor(proposal.toolCallId)),
+        stepMessage(memoryAnchor(auto.toolCallId)),
+        recent,
+      ],
+      memoryCards: [proposal],
+      memoryLines: [auto],
+    }),
+  );
+  await settle();
+  expectInOrder(older.text, 'Biscuit', 'Prefers short answers.', recent.text);
+  expect(count('Biscuit')).toBe(1);
+  expect(count('Prefers short answers.')).toBe(1);
+});
+
+test('A snapshot without earlier history shows its open card before a late live anchor', async () => {
+  const c = conversation('memory-late-snapshot-anchor');
+  const card = cardProposal(c.id);
+  const recent = message('user', 'Please remember this.');
+  const liveText = 'I am still writing.';
+  await openChat(
+    {
+      hasEarlier: false,
+      items: [recent],
+      live: running({ text: liveText }),
+      memoryCards: [card],
+    },
+    c,
+  );
+  expectInOrder(recent.text, liveText, 'Biscuit');
+  await serverSays(c, {
+    type: 'live',
+    queued: [],
+    live: running({ text: liveText, steps: [memoryAnchor(card.toolCallId, 'running')] }),
+  });
+  expectInOrder(recent.text, 'Biscuit', liveText);
+  expect(count('Biscuit')).toBe(1);
+});
+
+test('A late failed decision cannot disable a newer revision or trigger an old refresh', async () => {
+  const c = conversation('memory-late-decision-failure');
+  const card = cardProposal(c.id);
+  const held = Promise.withResolvers<Reply>();
+  const fresh: MemoryCard = {
+    ...card,
+    revision: 2,
+    items: [{ itemId: 'card-item', kind: 'add', text: 'The cat answers to another name.' }],
+  };
+  server.memoryWrite = () => held.promise;
+  server.memoryCardRead = () => ({ status: 200, body: [fresh] });
+  const readPath = '/api/conversations/' + c.id + '/memory-cards';
+  await openChat({ memoryCards: [card], items: [stepMessage(memoryAnchor(card.toolCallId))] }, c);
+  try {
+    await wait(505);
+    await click(button('Save'));
+    expect(server.sent('POST', decidePath(card))[0]?.body).toEqual({ revision: 1, accept: true });
+    await serverSays(c, { type: 'memory.card', card: fresh });
+    await wait(505);
+    await act(async () => held.resolve({ status: 500 }));
+    await settle();
+    expect(server.sent('GET', readPath)).toHaveLength(0);
+    expect(button('Save').disabled).toBe(false);
+    expect(log()).toContain('The cat answers to another name.');
+    server.memoryWrite = () => ({ status: 422, body: { refused: 'memory_full' } });
+    await click(button('Save'));
+    expect(server.sent('POST', decidePath(card))[1]?.body).toEqual({ revision: 2, accept: true });
+  } finally {
+    held.resolve({ status: 500 });
+  }
+});
+
+test.each(['add', 'change', 'forget'] as const)(
+  'A text-free automatic %s update uses the same since-forgotten label and removes Undo',
+  async (action) => {
+    const c = conversation('memory-auto-wording-' + action);
+    const line = autoSave({ action, text: 'Uses the Biscuit recipe.' });
+    await openChat({ memoryLines: [line], items: [stepMessage(memoryAnchor(line.toolCallId))] }, c);
+    expect(log()).toContain('Uses the Biscuit recipe.');
+    expect(button('Undo')).toBeDefined();
+    await serverSays(c, {
+      type: 'memory.line',
+      line: { ...line, state: 'expired', text: undefined, undoId: undefined, undoUntil: undefined },
+    });
+    expect(log()).toContain('Saved to memory · since forgotten');
+    expect(log()).not.toContain('Biscuit');
+    expect(buttons('Undo')).toHaveLength(0);
+  },
+);
+
+test('A new card supports delayed keyboard-safe editing of text and topics, and shrinks after saving', async () => {
+  const c = conversation('memory-edit-card');
+  const proposal = cardProposal(c.id);
+  server.memory.topics = [
+    { id: 'home', name: 'Home', description: 'Household', sort: 1, sensitive: false },
+    { id: 'family', name: 'Family', description: 'Family and pets', sort: 2, sensitive: false },
+  ];
+  await openChat(
+    { memoryCards: [proposal], items: [stepMessage(memoryAnchor(proposal.toolCallId))] },
+    c,
+  );
+  expect(win.document.querySelector('[role="group"][aria-label="Memory, new"]')).not.toBeNull();
+  expect(log()).toContain('From this conversation');
+  expect(button('Save').disabled).toBe(true);
+  await click(button('Save'));
+  expect(server.sent('POST', decidePath(proposal))).toHaveLength(0);
+  await wait(505);
+  expect(button('Save').disabled).toBe(false);
+  await act(async () => button('Shared').focus());
+  for (let count = 0; count < 10 && document.activeElement !== button('Save'); count++)
+    await tabToNextControl();
+  expect(document.activeElement).toBe(button('Save'));
+  await tabToNextControl();
+  expect(document.activeElement).toBe(button('Edit'));
+  await pressFocusedButton(' ');
+  const editor = cardEditor();
+  await type(editor, 'My cat Biscuit comes when called.');
+  await act(async () => editor.focus());
+  await press(editor, 'Enter');
+  expect(server.sent('POST', decidePath(proposal))).toHaveLength(0);
+  const family = [...win.document.querySelectorAll('fieldset label')]
+    .find((label) => label.textContent.trim() === 'Family')
+    ?.querySelector('input');
+  if (!family) throw new Error('Missing Family topic');
+  await act(async () => family.click());
+  server.memoryWrite = () => ({
+    status: 200,
+    body: {
+      ok: true,
+      card: {
+        ...proposal,
+        revision: 2,
+        status: 'accepted',
+        items: [{ itemId: 'card-item', kind: 'add' }],
+      },
+    },
+  });
+  await act(async () => family.focus());
+  await tabToNextControl();
+  expect(document.activeElement).toBe(button('Save'));
+  await pressFocusedButton('Enter');
+  expect(server.sent('POST', decidePath(proposal))).toHaveLength(0);
+  await pressFocusedButton(' ');
+  expect(server.sent('POST', decidePath(proposal)).map(({ body }) => body)).toEqual([
+    {
+      revision: 1,
+      accept: true,
+      items: [
+        {
+          itemId: 'card-item',
+          include: true,
+          text: 'My cat Biscuit comes when called.',
+          topics: ['home', 'family'],
+        },
+      ],
+    },
+  ]);
+  expect(log()).toContain('Saved to memory');
+  expect(log()).not.toContain('Biscuit');
+  await click(button('Open memory'));
+  expect(
+    win.document.querySelector('a[href="#settings-memory"]')?.getAttribute('aria-current'),
+  ).toBe('location');
+});
+
+test.each(['Save', 'Forget', 'Save all'] as const)(
+  'Enter does not accept focused %s and Space still accepts after the card delay',
+  async (label) => {
+    const c = conversation('memory-keyboard-' + label.toLowerCase().replace(' ', '-'));
+    const card = cardProposal(c.id);
+    if (label === 'Forget') {
+      card.items = [{ itemId: 'forget-item', kind: 'forget', oldText: 'Prefers trains.' }];
+    } else if (label === 'Save all') {
+      card.kind = 'tidy-up';
+      card.items.push({ itemId: 'second-item', kind: 'add', text: 'Prefers trains.' });
+    }
+    await openChat({ memoryCards: [card], items: [stepMessage(memoryAnchor(card.toolCallId))] }, c);
+    server.memoryWrite = () => ({ status: 422, body: { refused: 'memory_full' } });
+    expect(button(label).disabled).toBe(true);
+    await wait(505);
+    await act(async () => button(label).focus());
+    await pressFocusedButton('Enter');
+    expect(server.sent('POST', decidePath(card))).toHaveLength(0);
+    await pressFocusedButton(' ');
+    expect(server.sent('POST', decidePath(card)).map(({ body }) => body)).toEqual([
+      { revision: 1, accept: true },
+    ]);
+  },
+);
+
+test('Change, forget and flagged cards show the reason, old text and web-page warning', async () => {
+  const c = conversation('memory-named-states');
+  const change = cardProposal(c.id, {
+    id: 'change',
+    toolCallId: 'change-call',
+    webPage: true,
+    flaggedByAlex: true,
+    sensitive: true,
+    reason: 'It may be a one-off.',
+    items: [
+      {
+        itemId: 'change-item',
+        kind: 'change',
+        oldText: 'Lives in Pune.',
+        text: 'Lives in Mumbai.',
+        topics: ['personal'],
+      },
+    ],
+  });
+  const forget = cardProposal(c.id, {
+    id: 'forget',
+    toolCallId: 'forget-call',
+    items: [{ itemId: 'forget-item', kind: 'forget', oldText: 'Trains for a half marathon.' }],
+  });
+  await openChat(
+    {
+      memoryCards: [change, forget],
+      items: [
+        stepMessage(memoryAnchor(change.toolCallId)),
+        stepMessage(memoryAnchor(forget.toolCallId)),
+      ],
+    },
+    c,
+  );
+  expect(win.document.querySelector('del')?.textContent).toBe('Lives in Pune.');
+  expect(log()).toContain('Lives in Mumbai.');
+  expect(log()).toContain('It may be a one-off.');
+  expect(log()).toContain('This includes a sensitive topic.');
+  expect(log()).toContain(
+    'Alex read a web page in this conversation. Make sure this is something you told it.',
+  );
+  expect(buttons('No thanks')[0]?.classList.contains('st-primary')).toBe(true);
+  expect(button('Forget').classList.contains('st-danger')).toBe(true);
+  expect(buttons('Edit')).toHaveLength(1);
+  await serverSays(c, { type: 'memory.card', card: { ...forget, revision: 2, webPage: true } });
+  expect(button('Forget').classList.contains('st-danger')).toBe(false);
+  expect(button('Forget').classList.contains('st-memory-danger')).toBe(true);
+  await serverSays(c, {
+    type: 'memory.card',
+    card: {
+      ...forget,
+      status: 'declined',
+      revision: 3,
+      items: [{ itemId: 'forget-item', kind: 'forget' }],
+    },
+  });
+  expect(log()).toContain('Kept');
+  expect(log()).not.toContain('half marathon');
+});
+
+test('Tidy-up shows merged old text and submits the reviewed selections with the shown revision', async () => {
+  const c = conversation('memory-tidy-card');
+  const proposal = cardProposal(c.id, {
+    kind: 'tidy-up',
+    makesRoomFor: 'add',
+    items: [
+      {
+        itemId: 'change',
+        kind: 'change',
+        memoryId: 'a',
+        oldText: 'Prefers short answers.',
+        text: 'Prefers short answers and lists.',
+        mergedFrom: ['b'],
+      },
+      { itemId: 'forget', kind: 'forget', memoryId: 'b', oldText: 'Likes short lists.' },
+      { itemId: 'add', kind: 'add', text: 'Is learning Portuguese.' },
+    ],
+  });
+  await openChat(
+    { memoryCards: [proposal], items: [stepMessage(memoryAnchor(proposal.toolCallId))] },
+    c,
+  );
+  expect(log()).toContain('To make room for “Is learning Portuguese.”');
+  expect([...win.document.querySelectorAll('del')].map((el) => el.textContent)).toEqual([
+    'Prefers short answers.',
+    'Likes short lists.',
+  ]);
+  expect(button('Save all').classList.contains('st-danger')).toBe(true);
+  await wait(505);
+  await click(button('Review each'));
+  const forget = [...win.document.querySelectorAll('label')]
+    .find((label) => label.textContent.trim() === 'Forget')
+    ?.querySelector('input');
+  if (!forget) throw new Error('Missing Forget selection');
+  await act(async () => forget.click());
+  expect(button('Save').classList.contains('st-primary')).toBe(true);
+  server.memoryWrite = () => ({ status: 422, body: { refused: 'still_too_full' } });
+  await click(button('Save'));
+  expect(server.sent('POST', decidePath(proposal))[0]?.body).toEqual({
+    revision: 1,
+    accept: true,
+    items: [
+      { itemId: 'change', include: true },
+      { itemId: 'forget', include: false },
+      { itemId: 'add', include: true },
+    ],
+  });
+  expect(log()).toContain('Still too full: remove or shorten one more.');
+  server.memoryWrite = () => ({ status: 422, body: { refused: 'memory_full' } });
+  await click(button('Save'));
+  expect(log()).toContain('Memory is full. Ask Alex to tidy up, or make room on the Memory page.');
+  expect(button('Open memory')).toBeDefined();
+});
+
+test('An old tab receives the refreshed card, keeps its typing and ignores earlier revisions', async () => {
+  const c = conversation('memory-stale-card');
+  const card = cardProposal(c.id, {
+    items: [
+      {
+        itemId: 'change',
+        kind: 'change',
+        oldText: 'Biscuit lives in Pune.',
+        text: 'Biscuit lives in Mumbai.',
+      },
+    ],
+  });
+  await openChat({ memoryCards: [card], items: [stepMessage(memoryAnchor(card.toolCallId))] }, c);
+  await wait(505);
+  await click(button('Edit'));
+  await type(cardEditor(), 'My cat currently lives with me.');
+  const fresh: MemoryCard = {
+    ...card,
+    revision: 2,
+    items: [
+      {
+        itemId: 'change',
+        kind: 'change',
+        oldText: 'My cat has moved before.',
+        text: 'My cat lives in Mumbai.',
+      },
+    ],
+  };
+  server.memoryWrite = () => ({ status: 409, body: { conflict: true, card: fresh } });
+  await click(button('Save'));
+  expect(log()).toContain('This card changed. Review it before deciding.');
+  expect(log()).not.toContain('Biscuit');
+  expect(cardEditor().value).toBe('My cat currently lives with me.');
+  expect(button('Save').disabled).toBe(true);
+  await serverSays(c, { type: 'memory.card', card });
+  expect(log()).not.toContain('Biscuit');
+  const gone: MemoryCard = {
+    ...card,
+    revision: 3,
+    status: 'gone',
+    items: [{ itemId: 'change', kind: 'change' }],
+  };
+  await serverSays(c, { type: 'memory.card', card: gone });
+  expect(log()).toContain('This memory no longer exists');
+  expect(buttons('Save')).toHaveLength(0);
+});
+
+test('A failed card refresh hides unverified private text and keeps typing for retry', async () => {
+  const c = conversation('memory-refresh-failure');
+  const card = cardProposal(c.id, {
+    items: [
+      {
+        itemId: 'change',
+        kind: 'change',
+        oldText: 'Biscuit lives in Pune.',
+        text: 'Biscuit lives in Mumbai.',
+      },
+    ],
+  });
+  const typed = 'Keep my own edit through the refresh.';
+  const chatDraft = 'Keep my unsent message too.';
+  await openChat({ memoryCards: [card], items: [stepMessage(memoryAnchor(card.toolCallId))] }, c);
+  await wait(505);
+  await click(button('Edit'));
+  await type(cardEditor(), typed);
+  await type(box(), chatDraft);
+  server.memoryWrite = () => ({
+    status: 500,
+    body: { error: { message: 'Biscuit should stay private.' } },
+  });
+  server.memoryCardRead = () => ({ status: 500 });
+  await click(button('Save'));
+  expect(log()).toContain('Couldn’t check this memory card.');
+  expect(log()).not.toContain('Biscuit');
+  expect(box().value).toBe(chatDraft);
+  // A projection can refresh the old wording without revising the stored card.
+  server.memoryCardRead = () => ({
+    status: 200,
+    body: [
+      {
+        ...card,
+        items: [
+          {
+            itemId: 'change',
+            kind: 'change',
+            oldText: 'The cat recently moved.',
+            text: 'Biscuit lives in Mumbai.',
+          },
+        ],
+      },
+    ],
+  });
+  await click(button('Retry'));
+  expect(cardEditor().value).toBe(typed);
+  expect(log()).not.toContain('Biscuit lives in Pune.');
+  expect(document.querySelector('del')?.textContent).toBe('The cat recently moved.');
+  expect(box().value).toBe(chatDraft);
+});
+
+test('An automatic line shows its action, expires Undo on time, and drops forgotten text on update', async () => {
+  const c = conversation('memory-auto-expiry');
+  const changed = autoSave({
+    action: 'change',
+    text: 'Lives in Mumbai.',
+    undoUntil: new Date(Date.now() + 800).toISOString(),
+  });
+  const forgot = autoSave({
+    id: 'line-forgot',
+    action: 'forget',
+    toolCallId: 'tool-forgot',
+    text: 'A forgotten plan to visit Lisbon.',
+    undoId: 'undo-forgot',
+    undoUntil: changed.undoUntil,
+  });
+  await openChat(
+    {
+      memoryLines: [changed, forgot],
+      items: [
+        stepMessage(memoryAnchor(changed.toolCallId)),
+        stepMessage(memoryAnchor(forgot.toolCallId)),
+      ],
+    },
+    c,
+  );
+  expect(log()).toContain('Changed in memory: “Lives in Mumbai.”');
+  expect(log()).toContain('Forgot: “A forgotten plan to visit Lisbon.”');
+  expect(buttons('Undo')).toHaveLength(2);
+  await wait(810);
+  expect(buttons('Undo')).toHaveLength(0);
+  expect(log()).toContain('Lives in Mumbai.');
+  expect(log()).toContain('Saved to memory · since forgotten');
+  expect(log()).not.toContain('A forgotten plan to visit Lisbon.');
+  await serverSays(c, {
+    type: 'memory.line',
+    line: { ...changed, state: 'expired', text: undefined, undoId: undefined },
+  });
+  expect(count('Saved to memory · since forgotten')).toBe(2);
+  expect(log()).not.toContain('Lives in Mumbai.');
+});
+
+test('Undo sends the line’s exact token and a streamed outcome removes the saved text', async () => {
+  const c = conversation('memory-undo-line');
+  const line = autoSave();
+  await openChat({ memoryLines: [line], items: [stepMessage(memoryAnchor(line.toolCallId))] }, c);
+  server.memoryWrite = () => {
+    server.emit(c.id, {
+      type: 'memory.line',
+      line: { ...line, state: 'undone', text: undefined, undoId: undefined },
+    });
+    return { status: 200, body: { ok: true } };
+  };
+  await click(button('Undo'));
+  expect(server.sent('POST', '/api/memory/undo/undo-memory')).toHaveLength(1);
+  expect(log()).toContain('Memory save undone');
+  expect(log()).not.toContain('Prefers short answers.');
+  expect(buttons('Undo')).toHaveLength(0);
+});
+
+test('The account menu count follows a reconnected list snapshot and links to Memory', async () => {
+  const c = await openChat();
+  await click(button(/^You/));
+  expect(button('Memory: 0 things')).toBeDefined();
+  const source = FakeEventSource.open.find(({ url }) => url === '/api/events');
+  if (!source) throw new Error('Missing list stream');
+  await act(async () => source.disconnect());
+  await act(async () => server.emitList({ type: 'memory', revision: 8, count: 12 }));
+  expect(button('Memory: 0 things')).toBeDefined();
+  await act(async () => source.reconnect());
+  await act(async () =>
+    server.emitList({
+      type: 'snapshot',
+      protocolVersion: PROTOCOL_VERSION,
+      conversations: [c],
+      memory: { revision: 8, count: 12 },
+    }),
+  );
+  expect(button('Memory: 12 things').getAttribute('role')).toBe('menuitem');
+  await act(async () => server.emitList({ type: 'memory', revision: 9, count: 1 }));
+  await click(button('Memory: 1 thing'));
+  expect(
+    win.document.querySelector('a[href="#settings-memory"]')?.getAttribute('aria-current'),
+  ).toBe('location');
+});
+
+test('A reconnected snapshot replaces missed card and automatic-save events', async () => {
+  const c = conversation('memory-reconnected');
+  const proposal = cardProposal(c.id);
+  const line = autoSave();
+  const items = [
+    stepMessage(memoryAnchor(proposal.toolCallId)),
+    stepMessage(memoryAnchor(line.toolCallId)),
+  ];
+  await openChat({ memoryCards: [proposal], memoryLines: [line], items }, c);
+  await type(box(), 'This unsent chat message stays here.');
+  const path = '/api/conversations/' + c.id + '/events';
+  const source = FakeEventSource.open.find(({ url }) => url === path);
+  if (!source) throw new Error('Missing conversation stream');
+  await act(async () => source.onerror?.(new win.Event('error') as unknown as Event));
+  expect(log()).not.toContain('Biscuit');
+  expect(log()).not.toContain('Prefers short answers.');
+  expect(log()).toContain('Checking this memory card…');
+  expect(log()).toContain('Checking automatic memory save…');
+  await wait(505);
+  const card: MemoryCard = {
+    ...proposal,
+    revision: 2,
+    status: 'accepted',
+    items: [{ itemId: 'card-item', kind: 'add' }],
+  };
+  await act(async () =>
+    server.snapshot(c, {
+      memoryCards: [card],
+      memoryLines: [{ ...line, state: 'expired', text: undefined, undoId: undefined }],
+      items,
+    }),
+  );
+  await settle();
+  expectInOrder('Saved to memory', 'since forgotten');
+  expect(log()).not.toContain('Biscuit');
+  expect(log()).not.toContain('Prefers short answers.');
+  expect(buttons('Undo')).toHaveLength(0);
+  expect(box().value).toBe('This unsent chat message stays here.');
+});
+
+function connectedStream(id: string) {
+  const source = FakeEventSource.open.find(
+    ({ url }) => url === '/api/conversations/' + id + '/events',
+  );
+  if (!source) throw new Error('Missing conversation stream');
+  return source;
+}
+
+test('Repeated memory recovery failures leave saved messages and live conversation updates visible', async () => {
+  const c = conversation('memory-degraded-chat');
+  const path = '/api/conversations/' + c.id + '/memory-cards?includeLines=1';
+  const saved = message('assistant', 'The saved answer still appears.');
+  server.conversationMemoryRead = () => ({ status: 503 });
+  await openChat({ items: [saved], memoryUnavailable: true }, c);
+  const source = connectedStream(c.id);
+  expect(log()).toContain(saved.text);
+  expect(server.sent('GET', path)).toHaveLength(1);
+  const working = 'The new reply is streaming.';
+  await serverSays(c, { type: 'live', live: running({ text: working }), queued: [] });
+  expectInOrder(saved.text, working);
+  await wait(505);
+  expect(server.sent('GET', path)).toHaveLength(2);
+  const next = message('assistant', 'The new reply has arrived.');
+  await serverSays(c, { type: 'item', item: next });
+  await serverSays(c, { type: 'live', live: IDLE_LIVE, queued: [] });
+  expectInOrder(saved.text, next.text);
+  expect(connectedStream(c.id)).toBe(source);
+  expect(box().disabled).toBe(false);
+});
+
+test('An incomplete memory snapshot preserves the editor and recovers its card and line over HTTP', async () => {
+  const c = conversation('memory-degraded-recovery');
+  const card = cardProposal(c.id);
+  const line = autoSave();
+  const items = [
+    stepMessage(memoryAnchor(card.toolCallId)),
+    stepMessage(memoryAnchor(line.toolCallId)),
+  ];
+  await openChat({ memoryCards: [card], memoryLines: [line], items }, c);
+  await wait(505);
+  const edit = buttons('Edit').find((button) => button.closest('[aria-label="Memory, new"]'));
+  if (!edit) throw new Error('Missing card Edit button');
+  await click(edit);
+  await type(cardEditor(), 'Keep the text I wrote.');
+  await type(box(), 'Keep my chat draft too.');
+  const source = connectedStream(c.id);
+  await act(async () => source.disconnect());
+  await wait(505);
+  const reconnected = connectedStream(c.id);
+  let reads = 0;
+  const fresh = { ...line, text: 'Prefers one short paragraph.' };
+  server.conversationMemoryRead = () =>
+    ++reads === 1 ? { status: 503 } : { status: 200, body: { cards: [card], lines: [fresh] } };
+  await act(async () => server.snapshot(c, { memoryUnavailable: true, items }));
+  await settle();
+  expect(log()).toContain('Checking this memory card…');
+  expect(log()).toContain('Checking automatic memory save…');
+  expect(log()).not.toContain('Biscuit');
+  expect(reads).toBe(1);
+  const received = message('assistant', 'This arrived while memory was recovering.');
+  await serverSays(c, { type: 'item', item: received });
+
+  await wait(505);
+  expect(reads).toBe(2);
+  expect(cardEditor().value).toBe('Keep the text I wrote.');
+  expect(box().value).toBe('Keep my chat draft too.');
+  expectInOrder('Prefers one short paragraph.', received.text);
+  expect(log()).not.toContain('Prefers short answers.');
+  expect(connectedStream(c.id)).toBe(reconnected);
+});
+
+test('A repaired memory subscription preserves streamed chat and supersedes an in-flight recovery read', async () => {
+  const c = conversation('memory-repaired-subscription');
+  const card = cardProposal(c.id);
+  const line = autoSave();
+  const items = [
+    stepMessage(memoryAnchor(card.toolCallId)),
+    stepMessage(memoryAnchor(line.toolCallId)),
+  ];
+  const held = Promise.withResolvers<Reply>();
+  server.conversationMemoryRead = () => held.promise;
+  await openChat({ memoryUnavailable: true, items }, c);
+  const received = message('assistant', 'This update already arrived on the conversation stream.');
+  try {
+    await serverSays(c, { type: 'item', item: received });
+    const current = { ...line, text: 'Prefers short paragraphs.' };
+    await act(async () =>
+      server.snapshot(c, { memoryCards: [card], memoryLines: [current], items }),
+    );
+    expectInOrder('Prefers short paragraphs.', received.text);
+    await act(async () => held.resolve({ status: 200, body: { cards: [], lines: [line] } }));
+    await settle();
+    expectInOrder('Biscuit', 'Prefers short paragraphs.', received.text);
+    expect(log()).not.toContain('Prefers short answers.');
+  } finally {
+    held.resolve({ status: 503 });
+  }
+});
+
+test('Memory off disables the card until the current setting enables it again', async () => {
+  const c = conversation('memory-card-off');
+  const card = cardProposal(c.id);
+  server.settings.memory.enabled = false;
+  server.memory.enabled = false;
+  await openChat({ memoryCards: [card], items: [stepMessage(memoryAnchor(card.toolCallId))] }, c);
+  await wait(505);
+  expect(log()).toContain('Memory is off');
+  for (const name of ['Save', 'Edit', 'No thanks']) expect(button(name).disabled).toBe(true);
+  server.settings.memory.enabled = true;
+  server.memory.enabled = true;
+  await act(async () => win.dispatchEvent(new win.Event('focus')));
+  await settle();
+  expect(log()).not.toContain('Memory is off');
+  expect(button('Save').disabled).toBe(false);
 });

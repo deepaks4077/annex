@@ -1,5 +1,9 @@
 import {
+  DecideResult,
+  MemoryCard,
   PersonChangeResult,
+  UndoResult,
+  type CardDecisionRequest,
   type MemoryLimits,
   type MemoryView,
   type ModelInfo,
@@ -18,6 +22,34 @@ export type MemoryPageData = MemoryView & {
 
 export const memoryApi = {
   read: (signal: AbortSignal) => call<MemoryPageData>('GET', '/api/memory', undefined, { signal }),
+  async cards(conversationId: string): Promise<MemoryCard[]> {
+    const result: unknown = await call('GET', memoryCardsPath(conversationId));
+    if (!Array.isArray(result)) throw new Error('Invalid memory cards response');
+    return result.map((card: unknown) => MemoryCard.parse(card));
+  },
+  async decide(conversationId: string, cardId: string, decision: CardDecisionRequest) {
+    const path = `${memoryCardsPath(conversationId)}/${encodeURIComponent(cardId)}/decide`;
+    try {
+      return DecideResult.parse(await call('POST', path, decision));
+    } catch (error) {
+      if (error instanceof ApiFailure && [400, 404, 409, 422].includes(error.status)) {
+        const result = DecideResult.safeParse(error.payload);
+        if (result.success) return result.data;
+      }
+      throw error;
+    }
+  },
+  async undo(undoId: string) {
+    try {
+      return UndoResult.parse(await call('POST', `/api/memory/undo/${encodeURIComponent(undoId)}`));
+    } catch (error) {
+      if (error instanceof ApiFailure && error.status === 422) {
+        const result = UndoResult.safeParse(error.payload);
+        if (result.success) return result.data;
+      }
+      throw error;
+    }
+  },
   forgetAll: (revision: number) =>
     call<undefined>(
       'POST',
@@ -50,6 +82,8 @@ export const memoryApi = {
     }
   },
 };
+
+const memoryCardsPath = (id: string) => `/api/conversations/${encodeURIComponent(id)}/memory-cards`;
 
 export function memoryModelWarning(
   memory: MemoryPageData | undefined,

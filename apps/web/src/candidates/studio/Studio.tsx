@@ -4,7 +4,7 @@
  */
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react';
 import { type ModelInfo, type AppSettings, type ConversationSummary } from '@alexagent/protocol';
-import { failureText } from '../../state/conversation-state.ts';
+import { failureText, isMemoryStep } from '../../state/conversation-state.ts';
 import { conversationStore } from '../../state/stores.ts';
 import {
   actions,
@@ -278,6 +278,7 @@ export function Studio() {
               openrouter={account.openrouter}
               tinyfish={account.tinyfish}
               settings={settings}
+              memoryCount={list.memory?.count}
               modelName={
                 account.models.find((model) => model.id === settings?.defaultModel)?.label ??
                 settings?.defaultModel ??
@@ -401,6 +402,7 @@ export function Studio() {
             provider={account.openrouter}
             onKey={() => setKeyService('openrouter')}
             onDeleted={() => select(null)}
+            onOpenMemory={() => openSettings('memory')}
             onModels={() => {
               setModelConversation({ id: current.id, model: current.model });
               void account.readModels();
@@ -587,6 +589,7 @@ function Chat({
   provider,
   onKey,
   onModels,
+  onOpenMemory,
 }: {
   c: ConversationSummary;
   listOutdated: boolean;
@@ -600,6 +603,7 @@ function Chat({
   provider: KeyCard;
   onKey: () => void;
   onModels: () => void;
+  onOpenMemory: () => void;
 }) {
   const noProvider = !setupStatus || needsProvider(setupStatus);
   const { state, entries, send, stop, retry, discard } = useConversation(c.id);
@@ -621,9 +625,12 @@ function Chat({
   const agentName = settings?.agentName ?? 'Alex';
   const modelName = models.find((model) => model.id === c.model)?.label ?? c.model;
   const waiting = state.approvals.length > 0;
+  const stepRunning = state.live.steps.some(
+    (step) => step.status === 'running' && !isMemoryStep(step),
+  );
   const status = state.approvals.length
     ? `${agentName} is waiting for your approval`
-    : state.live.steps.some((step) => step.status === 'running')
+    : stepRunning
       ? `${agentName} is working in its computer…`
       : running
         ? `${agentName} is writing…`
@@ -640,7 +647,7 @@ function Chat({
               id={c.id}
               agentName={agentName}
               sandbox={state.sandbox}
-              stepRunning={state.live.steps.some((step) => step.status === 'running')}
+              stepRunning={stepRunning}
             />
             {settings && (
               <span
@@ -741,6 +748,8 @@ function Chat({
           agentName={agentName}
           modelName={modelName}
           status={status}
+          settings={settings}
+          onOpenMemory={onOpenMemory}
           waiting={waiting}
           noProvider={noProvider}
         />

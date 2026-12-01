@@ -9,7 +9,9 @@ import {
   PROTOCOL_VERSION,
   type AppSettings,
   type ConversationSummary,
+  type MemoryCard,
   type MemoryCount,
+  type MemoryLine,
   type SendMessageRequest,
 } from '@alexagent/protocol';
 import { api, ApiFailure } from '../api.ts';
@@ -186,6 +188,7 @@ export class ListStore extends Emitter<ListState> {
     };
     source.onerror = () => this.set({ ...this.state, online: false });
     source.onmessage = (m: MessageEvent<string>) => {
+      if (this.source !== source) return;
       const payload: unknown = JSON.parse(m.data);
       // List snapshots before v11 had no version field.
       if (isOutdatedSnapshot(payload, true)) {
@@ -266,6 +269,8 @@ export class ConversationStore extends Emitter<ConversationState> {
   private refs = 0;
   private viewEpoch = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private memoryRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private memoryRecovery: AbortController | undefined;
   private backoffMs = 500;
   private readonly posting = new Set<string>();
 
@@ -290,31 +295,57 @@ export class ConversationStore extends Emitter<ConversationState> {
       if (--this.refs !== 0) return;
       this.viewEpoch++;
       this.disconnect();
+      if (this.state.connection === 'live')
+        this.dispatch({ type: 'connection', connection: 'reconnecting' });
     };
   }
 
   private connect(): void {
     const source = new EventSource(`/api/conversations/${this.id}/events`);
+    let incompleteSnapshot = false;
     this.source = source;
     source.onopen = () => {
       this.backoffMs = 500;
     };
     source.onmessage = (m: MessageEvent<string>) => {
+      if (this.source !== source) return;
       const payload: unknown = JSON.parse(m.data);
       const parsed = ConversationEvent.safeParse(payload);
       if (!parsed.success) {
-        if (isOutdatedSnapshot(payload))
+        if (isOutdatedSnapshot(payload)) {
+          this.stopMemoryRecovery();
           this.dispatch({ type: 'connection', connection: 'outdated' });
+        }
         return;
       }
       if (this.state.connection === 'outdated' && parsed.data.type !== 'snapshot') return;
-      this.dispatch({ type: 'event', event: parsed.data });
-      if (parsed.data.type === 'deleted') this.disconnect();
+      const event = parsed.data;
+      if (event.type === 'snapshot') {
+        this.stopMemoryRecovery();
+        if (incompleteSnapshot && event.protocolVersion === PROTOCOL_VERSION) {
+          // The same stream repaired its memory subscription. Its chat deltas already arrived.
+          this.dispatch({
+            type: 'memory-catch-up',
+            ...(event.memoryUnavailable
+              ? {}
+              : {
+                  memory: { cards: event.memoryCards, lines: event.memoryLines },
+                }),
+          });
+        } else this.dispatch({ type: 'event', event });
+        incompleteSnapshot = this.state.connection === 'live' && event.memoryUnavailable === true;
+        if (incompleteSnapshot) this.recoverMemory();
+        return;
+      }
+      this.dispatch({ type: 'event', event });
+      if (event.type === 'deleted') this.disconnect();
     };
     source.onerror = () => {
       // Reconnect ourselves with backoff (0.5 s → 10 s); every connect starts with a fresh snapshot.
       source.close();
       if (this.source !== source) return;
+      source.onmessage = null;
+      this.stopMemoryRecovery();
       this.dispatch({ type: 'connection', connection: 'reconnecting' });
       this.reconnectTimer = setTimeout(() => {
         if (this.source === source) this.connect();
@@ -325,8 +356,59 @@ export class ConversationStore extends Emitter<ConversationState> {
 
   private disconnect(): void {
     clearTimeout(this.reconnectTimer);
+    this.stopMemoryRecovery();
     this.source?.close();
     this.source = undefined;
+  }
+
+  private recoverMemory(): void {
+    const request = new AbortController();
+    this.memoryRecovery = request;
+    const read = async (delay: number) => {
+      const { memoryCards, memoryLines } = this.state;
+      try {
+        const memory = await api.conversationMemory(this.id, request.signal);
+        if (request.signal.aborted) return;
+        // A memory delta received during the read may be newer than its response.
+        if (memoryCards === this.state.memoryCards && memoryLines === this.state.memoryLines) {
+          this.memoryRecovery = undefined;
+          this.dispatch({ type: 'memory-catch-up', memory });
+          return;
+        }
+      } catch (error) {
+        if (
+          request.signal.aborted ||
+          (error instanceof ApiFailure && [401, 404].includes(error.status))
+        )
+          return;
+      }
+      this.memoryRetryTimer = setTimeout(() => void read(Math.min(delay * 2, 10_000)), delay);
+    };
+    void read(500);
+  }
+
+  private stopMemoryRecovery(): void {
+    clearTimeout(this.memoryRetryTimer);
+    this.memoryRecovery?.abort();
+    this.memoryRecovery = undefined;
+  }
+
+  isCurrentMemoryCard(card: MemoryCard): boolean {
+    return this.state.memoryCards.includes(card);
+  }
+
+  receiveMemoryCard(card: MemoryCard, previous?: MemoryCard): void {
+    if (card.conversationId !== this.id || this.state.connection !== 'live') return;
+    if (previous) this.dispatch({ type: 'memory-card-read', card, previous });
+    else this.dispatch({ type: 'event', event: { type: 'memory.card', card } });
+  }
+
+  refreshSnapshot(line: MemoryLine): void {
+    if (!this.source || this.state.connection !== 'live') return;
+    if (!this.state.memoryLines.includes(line)) return;
+    this.dispatch({ type: 'connection', connection: 'reconnecting' });
+    this.disconnect();
+    this.connect();
   }
 
   send(

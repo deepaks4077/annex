@@ -16,6 +16,7 @@ import {
   type ListEvent,
   type LiveState,
   type Message,
+  type MemoryCard,
   type MemoryLine,
   type ModelInfo,
   type ProvidersResponse,
@@ -32,6 +33,7 @@ import type { MemoryPageData } from '../src/candidates/studio/memory-client.ts';
 /** The browser's EventSource, replaced: the test decides what the server streams. */
 export class FakeEventSource {
   static open: FakeEventSource[] = [];
+  private connected = true;
   onopen: ((event: Event) => void) | null = null;
   onmessage: ((event: MessageEvent<string>) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
@@ -41,9 +43,19 @@ export class FakeEventSource {
     FakeEventSource.open.push(this);
   }
   close(): void {
+    this.connected = false;
     FakeEventSource.open = FakeEventSource.open.filter((source) => source !== this);
   }
+  disconnect(): void {
+    this.connected = false;
+    this.onerror?.(new Event('error'));
+  }
+  reconnect(): void {
+    this.connected = true;
+    this.onopen?.(new Event('open'));
+  }
   push(data: unknown): void {
+    if (!this.connected) return;
     this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent<string>);
   }
 }
@@ -139,8 +151,10 @@ export class FakeServer {
     used: { tokens: 0, limitTokens: DEFAULT_MEMORY_LIMITS.maxTokens },
     limits: { ...DEFAULT_MEMORY_LIMITS },
   };
-  memoryWrite?: (request: RecordedRequest) => Reply;
+  memoryWrite?: (request: RecordedRequest) => Reply | Promise<Reply>;
   memoryRead?: () => Reply | Promise<Reply>;
+  memoryCardRead?: () => Reply | Promise<Reply>;
+  conversationMemoryRead?: () => Reply | Promise<Reply>;
   files?: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>;
   shared: SharedListing = { entries: [], clearsAt: null };
   /** What setup still needs: `provider` is the "no AI service set up" state. */
@@ -189,7 +203,9 @@ export class FakeServer {
       queued?: QueuedMessage[];
       approvals?: Approval[];
       sandbox?: SandboxView;
+      memoryCards?: MemoryCard[];
       memoryLines?: MemoryLine[];
+      memoryUnavailable?: true;
       hasEarlier?: boolean;
     } = {},
   ): void {
@@ -203,8 +219,9 @@ export class FakeServer {
       queued: state.queued ?? [],
       pendingApprovals: state.approvals ?? [],
       sandbox: state.sandbox ?? null,
-      memoryCards: [],
+      memoryCards: state.memoryCards ?? [],
       memoryLines: state.memoryLines ?? [],
+      memoryUnavailable: state.memoryUnavailable,
     });
   }
 
@@ -241,6 +258,10 @@ export class FakeServer {
       return { status: 200, body: { models: this.models } };
     if (method === 'GET' && path === '/api/memory')
       return this.memoryRead?.() ?? { status: 200, body: this.memory };
+    if (method === 'GET' && path.endsWith('/memory-cards'))
+      return this.memoryCardRead?.() ?? { status: 200, body: [] };
+    if (method === 'GET' && path.endsWith('/memory-cards?includeLines=1'))
+      return this.conversationMemoryRead?.() ?? { status: 200, body: { cards: [], lines: [] } };
     if (method === 'GET' && path === '/api/providers')
       return {
         status: 200,
@@ -294,8 +315,10 @@ export class FakeServer {
         ? await this.files(new URL(path, 'http://localhost'), init?.signal)
         : this.memoryWrite &&
             method !== 'GET' &&
-            (path.startsWith('/api/memory') || path === '/api/settings')
-          ? this.memoryWrite(request)
+            (path.startsWith('/api/memory') ||
+              path.includes('/memory-cards/') ||
+              path === '/api/settings')
+          ? await this.memoryWrite(request)
           : await this.route(method, path);
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,

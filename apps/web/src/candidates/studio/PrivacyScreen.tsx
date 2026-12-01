@@ -53,6 +53,16 @@ export function PrivacyScreen({ onDone }: { onDone: () => void }) {
           Without a key, nothing is sent. Alex can read search results, but cannot open web pages or
           download files.
         </p>
+        <h2>Custom instructions and memories</h2>
+        <p>
+          Your custom instructions and your memories (the ones you approve, add yourself, or let
+          Alex save on its own) are stored on this Mac and sent to the AI service with your
+          messages. Alex's web searches use words Alex writes; it's told to keep private details out
+          of them. Forgetting a memory erases it from your memory list and from new conversations. A
+          conversation keeps what you and Alex said in it, including memories Alex suggested or
+          mentioned there, until you delete it. Your Mac's own backups, such as Time Machine, may
+          keep older copies.
+        </p>
         <h2>What Annex never does</h2>
         <ul>
           <li>Send usage data or crash reports to the people who make Annex.</li>

@@ -20,6 +20,7 @@ export type AccountMenuProps = {
   openrouter: KeyCard;
   tinyfish: KeyCard;
   settings: AppSettings | undefined;
+  memoryCount?: number | undefined;
   modelName: string;
   version: string;
   theme: PaperTheme;
@@ -312,6 +313,11 @@ export function AccountMenuContent(props: AccountMenuProps) {
           onClick={() => props.onSettings('spending')}
         >
           Today: {budget ? `${money(budget.todayUsd)} of ${money(budget.dailyCapUsd)}` : 'Loading…'}
+        </MenuItem>
+        <MenuItem icon="sparkle" onClick={() => props.onSettings('memory')}>
+          {props.memoryCount === undefined
+            ? 'Memory'
+            : `Memory: ${props.memoryCount} ${props.memoryCount === 1 ? 'thing' : 'things'}`}
         </MenuItem>
       </div>
       <div className="st-account-group">

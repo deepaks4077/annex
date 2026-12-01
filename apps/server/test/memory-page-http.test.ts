@@ -4,6 +4,7 @@ import { inspect } from 'node:util';
 import {
   DEFAULT_MEMORY_LIMITS,
   ListEvent,
+  type MemoryCard,
   type MemoryItem,
   type MemoryLine,
   type MemoryView,
@@ -40,7 +41,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function fixture() {
+async function fixture(now = () => Date.now()) {
   const runtimeDir = mkdtempSync('/tmp/mc');
   madeTempDirs.add(runtimeDir);
   const log = mock<Log>();
@@ -49,28 +50,75 @@ async function fixture() {
     log,
   );
   cleanup.push(() => agent.close({ drainMs: 0 }));
-  const auth = new LaunchAuth({ db: agent.db, secret: 'FAKE-memory-launch-link' });
+  const auth = new LaunchAuth({ db: agent.db, secret: 'FAKE-memory-launch-link', now });
   const apply = mock<MemoryPersonApi['apply']>(() => ({ ok: true, item }));
   let view: MemoryView = { revision: 2, items: [item] };
-  let lines: MemoryLine[] = [];
+  const cards = new Map<string, MemoryCard>();
+  const lines = new Map<string, { conversationId: string; line: MemoryLine }>();
   const changeListeners = new Set<Parameters<MemoryPersonApi['onChange']>[0]>();
-  const lineListeners = new Map<string, Parameters<MemoryPersonApi['subscribe']>[1]>();
+  const listeners = new Map<string, Set<Parameters<MemoryPersonApi['subscribe']>[1]>>();
+  const emit = (id: string, event: { card: MemoryCard } | { line: MemoryLine }) => {
+    for (const listener of listeners.get(id) ?? []) listener(event);
+  };
+  const recordCard = (card: MemoryCard) => {
+    cards.set(card.id, card);
+    emit(card.conversationId, { card });
+  };
+  const decide = mock<MemoryPersonApi['decide']>((id, cardId, decision) => {
+    const card = cards.get(cardId);
+    if (!card || card.conversationId !== id) return { refused: 'no_longer_exists' };
+    if (decision.revision !== card.revision) return { conflict: true, card };
+    const updated: MemoryCard = {
+      ...card,
+      revision: card.revision + 1,
+      status: decision.accept ? 'accepted' : 'declined',
+      reason: undefined,
+      items: card.items.map(({ oldText: _old, text: _text, ...item }) => item),
+    };
+    recordCard(updated);
+    return { ok: true, card: updated };
+  });
+  const undo = mock<MemoryPersonApi['undo']>((id) => {
+    for (const [lineId, { conversationId, line }] of lines) {
+      if (line.kind !== 'auto' || line.undoId !== id || line.state !== 'saved') continue;
+      if (!line.undoUntil || now() >= Date.parse(line.undoUntil))
+        return { refused: 'no_longer_exists' };
+      const updated: MemoryLine = {
+        ...line,
+        state: 'undone',
+        text: undefined,
+        undoId: undefined,
+        undoUntil: undefined,
+      };
+      lines.set(lineId, { conversationId, line: updated });
+      emit(conversationId, { line: updated });
+      return { ok: true };
+    }
+    return { refused: 'no_longer_exists' };
+  });
   const forgetAll = mock<MemoryPersonApi['forgetAll']>(() => {
     view = { revision: view.revision + 1, items: [] };
   });
   const memory: MemoryPersonApi = {
-    decide: () => ({ refused: 'bad_input' }),
-    undo: () => ({ refused: 'bad_input' }),
+    decide,
+    undo,
     usage: () => ({ tokens: 82, limitTokens: 3200 }),
     view: () => view,
     topics: () => [home],
     apply,
     forgetAll,
-    conversationState: () => ({ cards: [], lines }),
+    conversationState: (id) => ({
+      cards: [...cards.values()].filter(({ conversationId }) => conversationId === id),
+      lines: [...lines.values()]
+        .filter(({ conversationId }) => conversationId === id)
+        .map(({ line }) => line),
+    }),
     subscribe(id, listener) {
-      lineListeners.set(id, listener);
+      const active = listeners.get(id) ?? new Set();
+      listeners.set(id, active);
+      active.add(listener);
       return () => {
-        lineListeners.delete(id);
+        active.delete(listener);
       };
     },
     onChange(listener) {
@@ -110,16 +158,21 @@ async function fixture() {
   if (!cookie) throw new Error('Expected a browser session');
   return {
     apply,
+    decide,
+    undo,
+    card: recordCard,
     forgetAll,
     log,
+    memory,
+    sessionIdleMs: auth.sessionIdleMs,
     service: agent.service,
     changed(next: MemoryView) {
       view = next;
       for (const listener of changeListeners) listener(view);
     },
     line(id: string, line: MemoryLine) {
-      lines = [...lines, line];
-      lineListeners.get(id)?.({ line });
+      lines.set(line.id, { conversationId: id, line });
+      emit(id, { line });
     },
     request(
       method: string,
@@ -427,4 +480,329 @@ test('Memory streams send live revisions and restore lines in a new snapshot', a
   expect(await reopened.until((event) => event.type === 'snapshot')).toMatchObject({
     memoryLines: [line],
   });
+});
+
+const proposal = (conversationId: string): MemoryCard => ({
+  id: 'c_test',
+  conversationId,
+  toolCallId: 'call_test',
+  revision: 2,
+  kind: 'single',
+  webPage: false,
+  sensitive: false,
+  flaggedByAlex: true,
+  reason: 'Biscuit came up once.',
+  status: 'open',
+  items: [
+    { itemId: 'item_test', kind: 'add', text: 'My cat is called Biscuit.', topics: ['home'] },
+  ],
+});
+
+test.each(['conversationState', 'subscribe'] as const)(
+  'Conversation catch-up stays connected on a failed memory %s and recovers both records',
+  async (method) => {
+    const app = await fixture();
+    const { id } = app.service.create();
+    const card = proposal(id);
+    const line: MemoryLine = {
+      kind: 'auto',
+      action: 'add',
+      id: 'line-reconnect',
+      toolCallId: 'line-anchor',
+      memoryId: 'memory-reconnect',
+      state: 'expired',
+      text: 'Uses the blue folder for receipts.',
+    };
+    const path = '/api/conversations/' + id + '/events';
+    app.card(card);
+    app.line(id, line);
+    const initial = openEvents(app.request('GET', path));
+    cleanup.push(initial.close);
+    expect(await initial.until((event) => event.type === 'snapshot')).toMatchObject({
+      memoryCards: [card],
+      memoryLines: [line],
+    });
+    initial.close();
+
+    app.log.mockClear();
+    const fail = () => {
+      throw new Error('Biscuit must stay out of the logs.');
+    };
+    if (method === 'conversationState')
+      spyOn(app.memory, 'conversationState').mockImplementationOnce(fail);
+    else spyOn(app.memory, 'subscribe').mockImplementationOnce(fail);
+    const degraded = openEvents(app.request('GET', path));
+    cleanup.push(degraded.close);
+    expect(await degraded.until((event) => event.type === 'snapshot')).toMatchObject({
+      memoryUnavailable: true,
+      memoryCards: [],
+      memoryLines: [],
+    });
+    expect(app.log.mock.calls).toEqual([['memory_unavailable']]);
+
+    const recovery = await app.request(
+      'GET',
+      '/api/conversations/' + id + '/memory-cards?includeLines=1',
+    );
+    expect(recovery.status).toBe(200);
+    expect(await recovery.json()).toEqual({ cards: [card], lines: [line] });
+    if (method === 'subscribe') {
+      expect(
+        await degraded.until((event) => event.type === 'snapshot' && !event.memoryUnavailable),
+      ).toMatchObject({
+        memoryCards: [card],
+        memoryLines: [line],
+      });
+    }
+    const updated = { ...card, revision: card.revision + 1 };
+    app.card(updated);
+    expect(await degraded.until((event) => event.type === 'memory.card')).toEqual({
+      type: 'memory.card',
+      card: updated,
+    });
+  },
+);
+
+test('Saved messages and live updates arrive even when every conversation memory read fails', async () => {
+  const app = await fixture();
+  const { id } = app.service.create();
+  const path = '/api/conversations/' + id;
+  const initial = openEvents(app.request('GET', path + '/events'));
+  cleanup.push(initial.close);
+  await initial.until((event) => event.type === 'snapshot');
+  const send = async (content: string) => {
+    const result = await app.request('POST', path + '/messages', {
+      content,
+      requestId: crypto.randomUUID(),
+    });
+    expect(result.status).toBe(202);
+  };
+  await send('Message saved before the outage.');
+  await initial.until((event) => event.type === 'item' && event.item.role === 'assistant');
+  initial.close();
+
+  spyOn(app.memory, 'conversationState').mockImplementation(() => {
+    throw new Error('Biscuit must stay out of the logs.');
+  });
+  const degraded = openEvents(app.request('GET', path + '/events'));
+  cleanup.push(degraded.close);
+  const snapshot = await degraded.until((event) => event.type === 'snapshot');
+  if (snapshot.type !== 'snapshot') throw new Error('Expected a conversation snapshot');
+  expect(snapshot.memoryUnavailable).toBe(true);
+  expect(
+    snapshot.items.some(
+      ({ role, text }) => role === 'user' && text === 'Message saved before the outage.',
+    ),
+  ).toBe(true);
+  const memoryPath = path + '/memory-cards?includeLines=1';
+  for (const _ of [1, 2]) expect((await app.request('GET', memoryPath)).status).toBe(500);
+  await send('Message sent while memory is unavailable.');
+  expect(
+    await degraded.until((event) => event.type === 'item' && event.item.role === 'user'),
+  ).toMatchObject({
+    item: { text: 'Message sent while memory is unavailable.' },
+  });
+  await degraded.until((event) => event.type === 'item' && event.item.role === 'assistant');
+  expect(inspect(app.log.mock.calls)).not.toContain('Biscuit');
+});
+
+test('A background memory recovery read does not extend a signed-in session', async () => {
+  let now = Date.now();
+  const app = await fixture(() => now);
+  const { id } = app.service.create();
+  const path = '/api/conversations/' + id + '/memory-cards';
+  now += app.sessionIdleMs - 1;
+  const recovery = await app.request('GET', path + '?includeLines=1');
+  expect(recovery.status).toBe(200);
+  expect(recovery.headers.has('set-cookie')).toBe(false);
+  now++;
+  expect((await app.request('GET', path + '?includeLines=1')).status).toBe(401);
+});
+
+test('Card and Undo HTTP routes enforce sign-in, same origin and conversation ownership', async () => {
+  const app = await fixture();
+  const { id } = app.service.create();
+  const other = app.service.create();
+  const card = proposal(id);
+  app.card(card);
+  const cards = `/api/conversations/${id}/memory-cards`;
+  const decision = { revision: card.revision, accept: true };
+  for (const [method, path, body] of [
+    ['GET', cards, undefined],
+    ['GET', cards + '?includeLines=1', undefined],
+    ['POST', `${cards}/${card.id}/decide`, decision],
+    ['POST', '/api/memory/undo/undo_test', undefined],
+  ] as const) {
+    const signedOut = await app.request(method, path, body, { cookie: false });
+    expect(signedOut.status).toBe(401);
+    expect(await signedOut.text()).not.toContain('Biscuit');
+    expect((await app.request(method, path, body, { origin: 'http://other.invalid' })).status).toBe(
+      403,
+    );
+    if (method === 'POST')
+      expect((await app.request(method, path, body, { origin: false })).status).toBe(403);
+  }
+  expect(await (await app.request('GET', cards, undefined, { origin: false })).json()).toEqual([
+    card,
+  ]);
+  const otherPath = `/api/conversations/${other.id}/memory-cards`;
+  expect(await (await app.request('GET', otherPath)).json()).toEqual([]);
+  const wrong = await app.request('POST', `${otherPath}/${card.id}/decide`, decision);
+  expect(wrong.status).toBe(404);
+  expect(await wrong.text()).not.toContain('Biscuit');
+  expect(app.decide).not.toHaveBeenCalled();
+  expect(app.undo).not.toHaveBeenCalled();
+});
+
+test('Card decisions reject malformed edits and stale revisions, then stream a text-free outcome to both tabs', async () => {
+  const app = await fixture();
+  const { id } = app.service.create();
+  const card = proposal(id);
+  app.card(card);
+  const open = () => {
+    const stream = openEvents(app.request('GET', `/api/conversations/${id}/events`));
+    cleanup.push(stream.close);
+    return stream;
+  };
+  const first = open();
+  const second = open();
+  for (const stream of [first, second])
+    expect(await stream.until((e) => e.type === 'snapshot')).toMatchObject({ memoryCards: [card] });
+
+  const path = `/api/conversations/${id}/memory-cards/${card.id}/decide`;
+  const request = { revision: card.revision, accept: true };
+  const edit = { itemId: 'item_test', include: true };
+  for (const [body, status, refused] of [
+    [{ ...request, items: null }, 400, 'bad_input'],
+    [{ ...request, items: [{ ...edit, text: null }] }, 400, 'bad_input'],
+    [
+      {
+        ...request,
+        revision: 1,
+        items: Array.from({ length: 21 }, (_, i) => ({ ...edit, itemId: String(i) })),
+      },
+      400,
+      'bad_input',
+    ],
+    [{ ...request, items: [edit, edit] }, 400, 'bad_input'],
+    [{ ...request, items: [{ ...edit, topics: ['home', 'home'] }] }, 422, 'bad_input'],
+    [{ ...request, items: [{ ...edit, topics: ['unknown'] }] }, 422, 'unknown_topic'],
+    [{ ...request, items: [{ ...edit, text: 'tiny' }] }, 422, 'too_short'],
+    [{ ...request, items: [{ ...edit, text: 'X'.repeat(301) }] }, 422, 'too_long'],
+  ] as const) {
+    const response = await app.request('POST', path, body);
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({ refused });
+  }
+  expect(app.decide).not.toHaveBeenCalled();
+  const stale = await app.request('POST', path, { ...request, revision: 1 });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({ conflict: true, card });
+  const valid = {
+    ...request,
+    items: [{ ...edit, text: 'Biscuit is the name of my cat.', topics: ['home'] }],
+  };
+  const response = await app.request('POST', path, valid);
+  expect(response.status).toBe(200);
+  expect(app.decide.mock.calls.at(-1)).toEqual([id, card.id, valid]);
+  const { reason: _reason, ...cardWithoutReason } = card;
+  const decided: MemoryCard = {
+    ...cardWithoutReason,
+    revision: 3,
+    status: 'accepted',
+    items: [{ itemId: 'item_test', kind: 'add', topics: ['home'] }],
+  };
+  expect(await response.json()).toEqual({ ok: true, card: decided });
+  for (const stream of [first, second]) {
+    const event = await stream.until((e) => e.type === 'memory.card');
+    expect(event).toEqual({ type: 'memory.card', card: decided });
+    expect(JSON.stringify(event)).not.toContain('Biscuit');
+  }
+  const reopened = open();
+  const snapshot = await reopened.until((e) => e.type === 'snapshot');
+  expect(snapshot).toMatchObject({ memoryCards: [decided] });
+  expect(JSON.stringify(snapshot)).not.toContain('Biscuit');
+  expect(inspect(app.log.mock.calls)).not.toContain('Biscuit');
+});
+
+test('Undo is delegated, refuses expiry at 30 seconds, and catches up from the snapshot', async () => {
+  const start = Date.parse('2026-11-30T00:00:00Z');
+  let now = start;
+  const app = await fixture(() => now);
+  const { id } = app.service.create();
+  const path = `/api/conversations/${id}/events`;
+  const live = openEvents(app.request('GET', path));
+  cleanup.push(live.close);
+  await live.until((event) => event.type === 'snapshot');
+  const line: MemoryLine = {
+    kind: 'auto',
+    id: 'line_test',
+    action: 'add',
+    toolCallId: 'call_test',
+    memoryId: 'm_test',
+    state: 'saved',
+    undoId: 'undo_test',
+    undoUntil: new Date(start + 30_000).toISOString(),
+    text: 'My cat is called Biscuit.',
+  };
+  app.line(id, line);
+  app.line(id, { ...line, id: 'line_late', undoId: 'undo_late' });
+  expect(await live.until((e) => e.type === 'memory.line')).toEqual({ type: 'memory.line', line });
+  now = start + 29_999;
+  expect(await (await app.request('POST', '/api/memory/undo/undo_test')).json()).toEqual({
+    ok: true,
+  });
+  const undone = await live.until(
+    (e) => e.type === 'memory.line' && e.line.kind === 'auto' && e.line.state === 'undone',
+  );
+  expect(JSON.stringify(undone)).not.toContain('Biscuit');
+  now++;
+  const expired = await app.request('POST', '/api/memory/undo/undo_late');
+  expect(expired.status).toBe(422);
+  expect(await expired.json()).toEqual({ refused: 'no_longer_exists' });
+  const reopened = openEvents(app.request('GET', path));
+  cleanup.push(reopened.close);
+  expect(await reopened.until((e) => e.type === 'snapshot')).toMatchObject({
+    memoryLines: [
+      expect.objectContaining({ id: 'line_test', state: 'undone' }),
+      expect.objectContaining({ id: 'line_late' }),
+    ],
+  });
+});
+
+test('Unexpected card and Undo errors never expose Biscuit in an error, log or record note', async () => {
+  const app = await fixture();
+  const { id } = app.service.create();
+  const card = proposal(id);
+  app.card(card);
+  const fail = () => {
+    throw new Error('My cat is called Biscuit.');
+  };
+  app.decide.mockImplementationOnce(fail);
+  app.undo.mockImplementationOnce(fail);
+  app.log.mockClear();
+  const log = spyOn(console, 'error').mockImplementation(() => undefined);
+  try {
+    for (const response of [
+      await app.request('POST', `/api/conversations/${id}/memory-cards/${card.id}/decide`, {
+        revision: card.revision,
+        accept: true,
+      }),
+      await app.request('POST', '/api/memory/undo/undo_test'),
+    ]) {
+      expect(response.status).toBe(500);
+      expect(await response.text()).not.toContain('Biscuit');
+    }
+    expect(app.log.mock.calls).toEqual([['memory_unavailable'], ['memory_unavailable']]);
+    expect(log).not.toHaveBeenCalled();
+    const stream = openEvents(app.request('GET', `/api/conversations/${id}/events`));
+    cleanup.push(stream.close);
+    const snapshot = await stream.until((e) => e.type === 'snapshot');
+    if (snapshot.type !== 'snapshot') throw new Error('Expected conversation snapshot');
+    expect(JSON.stringify(snapshot.items.filter(({ role }) => role === 'note'))).not.toContain(
+      'Biscuit',
+    );
+  } finally {
+    log.mockRestore();
+  }
 });

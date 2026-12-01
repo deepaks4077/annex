@@ -384,6 +384,8 @@ export const ConversationEvent = z.discriminatedUnion('type', [
     sandbox: SandboxView.nullable(),
     memoryCards: z.array(MemoryCard),
     memoryLines: z.array(MemoryLine),
+    /** The conversation is available, but these two memory arrays are incomplete. */
+    memoryUnavailable: z.literal(true).optional(),
   }),
   z.object({ type: z.literal('item'), item: Message }),
   /** The sandbox changed (sent from the SandboxManager's `onStatusChange`). */

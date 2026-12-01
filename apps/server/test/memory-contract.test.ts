@@ -282,7 +282,7 @@ test('both streams read empty state from the Memory stub and deletion calls its 
 });
 
 test.each(['reads', 'subscriptions'] as const)(
-  'memory %s can fail without logging text or breaking either stream',
+  'memory %s can fail without logging text or breaking the list stream',
   async (source) => {
     const marker = 'private memory failure marker';
     const fail = () => {
@@ -291,21 +291,10 @@ test.each(['reads', 'subscriptions'] as const)(
     const log = mock<Log>(() => undefined);
     const agent = await openAgent(tempDir(), {}, log);
     const { id } = agent.service.create();
-    if (source === 'reads') {
-      spyOn(agent.memory, 'view').mockImplementation(fail);
-      spyOn(agent.memory, 'conversationState').mockImplementation(fail);
-    } else {
-      spyOn(agent.memory, 'onChange').mockImplementation(fail);
-      spyOn(agent.memory, 'subscribe').mockImplementation(fail);
-    }
+    if (source === 'reads') spyOn(agent.memory, 'view').mockImplementation(fail);
+    else spyOn(agent.memory, 'onChange').mockImplementation(fail);
     const errors = spyOn(console, 'error').mockImplementation(() => undefined);
     try {
-      const conversation = agent.events(id);
-      expect(await conversation.until(() => true)).toMatchObject({
-        type: 'snapshot',
-        memoryCards: [],
-        memoryLines: [],
-      });
       const list = await agent.listEvents();
       expect(await list.next()).toMatchObject({
         type: 'snapshot',
@@ -313,12 +302,8 @@ test.each(['reads', 'subscriptions'] as const)(
       });
       await agent.service.update(id, { title: 'Still connected' });
       const summary = { id, title: 'Still connected' };
-      expect(await conversation.until(({ type }) => type === 'conversation')).toMatchObject({
-        conversation: summary,
-      });
       expect(await list.next()).toMatchObject({ type: 'upsert', conversation: summary });
       expect(log.mock.calls.filter(([code]) => code === 'memory_unavailable')).toEqual([
-        ['memory_unavailable'],
         ['memory_unavailable'],
       ]);
       expect(Bun.inspect(log.mock.calls)).not.toContain(marker);
